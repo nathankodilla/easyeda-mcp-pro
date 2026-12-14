@@ -27,11 +27,11 @@ These tools are profile-gated. Set the `TOOL_PROFILE` environment variable to en
 | `easyeda_canvas_locate`                            | `core`         | `low`    | Zoom canvas to x/y (PCB/footprint: mil; schematic/symbol: 0.01 inch). scaleRatio 200 means 200%. Returned viewport bounds use requested document units only when center-based 1x/10x scaling is verified; otherwise the unit is unverified. Changes the user's viewport.                                                     |
 | `easyeda_catalog_list`                             | `pro`          | `low`    | List devices cached by easyeda_catalog_verify_device, with their validation status and provenance. Optionally filter by status (resolved/partial/unresolved). This is a local cache only — never redistributed.                                                                                                              |
 | `easyeda_catalog_verify_device`                    | `pro`          | `medium` | Resolve an LCSC part number into a catalog device entry (keyless LCSC metadata plus an EasyEDA symbol/footprint reference, if already known locally), validate it, and write it to the local device cache (confirmWrite required). Does NOT verify pin/pad geometry — see docs/catalog-ingestion.md.                         |
-| `easyeda_compare_designs`                          | `full`         | `low`    | Compare two netlists, schematics or PCBs with the native comparison tool. Differences are capped at 500 items with a truncated flag; a failed comparison is reported as an error, never as identical designs. Read-only.                                                                                                     |
+| `easyeda_compare_designs`                          | `full`         | `low`    | Compare two netlists, schematics or PCBs with the native comparison tool. Differences are capped at 500 items with a truncated flag; a failed comparison is an error, and an empty netlist diff is identical only if both documents read back. Read-only.                                                                    |
 | `easyeda_component_probe`                          | `dev`          | `low`    | Inspect live schematic component objects, including available methods and state getter values, to validate EasyEDA runtime mappings.                                                                                                                                                                                         |
 | `easyeda_design_rules_lookup`                      | `core`         | `low`    | Look up bounded trace/current, clearance, routing, decoupling, bulk capacitance and DFM guidance. Source-declared isolation, creepage and ESD/EMC review reports warnings or UNKNOWN, never safety certification.                                                                                                            |
 | `easyeda_document_activate`                        | `core`         | `low`    | Open if needed and focus one schematic page or PCB of the active project by document UUID, then verify the focus by read-back. Changes only UI focus, never design data.                                                                                                                                                     |
-| `easyeda_drc_details`                              | `full`         | `low`    | Run a detailed native PCB DRC or read the last result and return per-violation details in mil, paged up to 500 per call. Incomplete, still-checking or failed-rule results are reported as complete=false and never as a pass. Requires the PCB to be focused.                                                               |
+| `easyeda_drc_details`                              | `full`         | `low`    | Run a detailed native PCB DRC or read the last result and return per-violation details (positions in mil), paged up to 500 per call. Incomplete, still-checking or failed-rule results are reported as complete=false and never as a pass. Requires the PCB to be focused.                                                   |
 | `easyeda_drc_run`                                  | `core`         | `medium` | Run EasyEDA Pro's native PCB DRC and refresh its visible DRC panel. Requires a PCB document to be focused; otherwise returns an indeterminate not_available result with an actionable focus error. Returns coarse severity counts; per-violation detail stays in EasyEDA Pro.                                                |
 | `easyeda_engineering_review`                       | `core`         | `low`    | Read PCB inspection evidence and summarize existing constraint rules with stable findings, source provenance and explicit unknowns. Does not execute ERC, DRC, design writes or exports, and cannot approve fabrication.                                                                                                     |
 | `easyeda_erc_run`                                  | `core`         | `medium` | Run native schematic ERC and supplement aggregate counts with inferred_floating_pins. Requires a focused schematic. Explicit focused is supported; page/all_pages fail closed on EasyEDA Pro 3.2.149. Native counts remain authoritative; unavailable focus returns not_available.                                           |
@@ -60,8 +60,8 @@ These tools are profile-gated. Set the `TOOL_PROFILE` environment variable to en
 | `easyeda_library_footprint_add_primitives`         | `full`         | `high`   | Add pads, lines, arcs and text to the footprint open in the focused editor tab. Preview first; apply requires confirmWrite. Lengths in mil or mm, converted to mil. Re-checks focus before every write, reads back pad number, position, shape and hole, and deletes created primitives on mismatch or failure.              |
 | `easyeda_library_footprint_wizard`                 | `full`         | `high`   | Regenerate the footprint open in the focused editor tab with the native footprint wizard (lengths in mm). Destructive: the wizard clears the canvas first. Preview first; apply requires confirmWrite. A false native result is unknown: a pending confirmation dialog may still regenerate; read back before any retry.     |
 | `easyeda_library_get_item`                         | `full`         | `low`    | Read one library item by kind, uuid and libraryUuid through the native get call. Optionally include footprint or symbol geometry. Read-only; reports not found instead of guessing.                                                                                                                                          |
-| `easyeda_library_get_source`                       | `full`         | `low`    | Export the 3.0 document source of a library footprint or symbol into the artifact folder with its SHA-256, or inline up to 256 KiB. Use the hash as expectedBaseSha256 for easyeda_library_update_source. Changes no design data.                                                                                            |
-| `easyeda_library_import`                           | `full`         | `high`   | Preview or import an .elibz/.elibz2 library file (optionally converted from Altium or T/DISA first) into a personal/team library or a project library. Apply needs confirmWrite, reads every new item back and never retries after a timeout.                                                                                |
+| `easyeda_library_get_source`                       | `full`         | `low`    | Export a footprint or symbol 3.0 document source with its SHA-256 (expectedBaseSha256 for easyeda_library_update_source). delivery file writes a new artifact in ARTIFACT_DIR/library-source; inline returns up to 256 KiB. No design changes. Symbol reads time out on API 0.4.33 (native never settles).                   |
+| `easyeda_library_import`                           | `full`         | `high`   | Preview or import an .elibz/.elibz2 library file (optionally converted from Altium or T/DISA first) into a personal/team library or a project library; same-name items are overwritten. Apply needs confirmWrite, reads every new item back (overwrites stay unverified) and never retries after a timeout.                  |
 | `easyeda_library_link_3d_model`                    | `full`         | `medium` | Link an existing library 3D model to a footprint or device, or clear a device link. No offset or rotation API exists. Apply needs confirmWrite true; read-back checks the link and that name, symbol, footprint and thumbnail were preserved.                                                                                |
 | `easyeda_library_list_libraries`                   | `full`         | `low`    | List the personal, project and system library UUIDs plus all named libraries known to the editor, using native library list getters. Read-only; use the UUIDs as libraryUuid in other library tools.                                                                                                                         |
 | `easyeda_library_manage_item`                      | `full`         | `high`   | Preview or delete, copy or rename a library footprint, symbol, device, 3D model, reuse module or panel library. Apply needs confirmWrite; delete also needs confirmName equal to the current name. Every write is read back with get and never retried.                                                                      |
@@ -70,7 +70,7 @@ These tools are profile-gated. Set the `TOOL_PROFILE` environment variable to en
 | `easyeda_library_symbol_add_primitives`            | `full`         | `high`   | Add pins, rectangles, text, circles and polygons to the symbol open in the focused editor tab (schematic canvas units, unconverted). Preview first; apply requires confirmWrite. Re-checks focus before every write, reads back pin numbers, and deletes created primitives on mismatch; a text rollback stays partial.      |
 | `easyeda_library_symbol_wizard`                    | `full`         | `high`   | Regenerate the symbol open in the focused editor tab with the native DIP, QFP or SIP symbol wizard. Destructive: the wizard clears the current sub-part first. Preview first; apply requires confirmWrite. Success requires pins to be read back afterwards.                                                                 |
 | `easyeda_library_update_device_metadata`           | `core`         | `medium` | Preview/apply string-valued Personal Device properties with explicit thumbnail reinsertion. Requires preview fingerprint, image hash and confirmWrite. Verifies saved metadata, identical image bytes and preserved fields. Limited to exact EasyEDA versions 3.2.206 and 4.1.126; never infers engineering approval.        |
-| `easyeda_library_update_source`                    | `full`         | `high`   | Preview or replace the document source of a library footprint or symbol from an artifact file or text. Apply needs confirmWrite and expectedBaseSha256 matching the current source, writes a backup first, then re-reads the source and compares hashes.                                                                     |
+| `easyeda_library_update_source`                    | `full`         | `high`   | Preview or replace the document source of a library footprint or symbol from an artifact file or text. Apply needs confirmWrite and expectedBaseSha256 matching the current source, writes a backup first, then re-reads the source and compares hashes. Symbols need a source read, which times out on API 0.4.33.          |
 | `easyeda_library_upload_3d_model`                  | `full`         | `high`   | Preview or upload a STEP, STL or OBJ model into a 3D model library from a file inside the artifact folder or base64 content. Apply needs confirmWrite, refuses oversized or hash-mismatched input, reads each created model back and never retries after a timeout.                                                          |
 | `easyeda_live_smoke_report`                        | `dev`          | `low`    | Run a read-only live smoke report against the connected EasyEDA bridge and return status, API inventory, components, wires, and schematic nets in one response.                                                                                                                                                              |
 | `easyeda_live_write_regression`                    | `dev`          | `medium` | Exercise real schematic (and optionally PCB) write paths against the bridge — place, connect, wire, delete — reporting pass/fail per step, then clean up its own scratch primitives. Needs a test device from schematic_search_device and the matching tab focused.                                                          |
@@ -92,7 +92,7 @@ These tools are profile-gated. Set the `TOOL_PROFILE` environment variable to en
 | `easyeda_pcb_auto_job`                             | `full`         | `high`   | Start a beta PCB auto-route or auto-layout job (apply needs confirmWrite), or read its status, log or cancel it. Start records track/via counts or component positions; a finished status returns the before/after diff. Results are not reverted automatically.                                                             |
 | `easyeda_pcb_autoroute`                            | `pro`          | `high`   | Drive EasyEDA Pro's native autorouter (PCB_Document.autoRouting, @beta) after a pre-flight check on the verified focused project and PCB (boardData merged over bridge evidence; errors block, unknown checks block unless gateMode is 'warn'), then attach DRC and a constraint report (confirmWrite required).             |
 | `easyeda_pcb_clear_routing`                        | `full`         | `high`   | Preview or apply removal of all routed tracks and vias on the focused PCB. Apply needs confirmWrite and acknowledgeRoutingLoss, and compares track and via totals before and after. Only the all scope is exposed; routing is not recoverable here.                                                                          |
-| `easyeda_pcb_command_group`                        | `full`         | `medium` | Status, begin, commit, roll back, undo or redo a native PCB command group (pro-api-types@0.4.33, beta). Writes need mode apply and confirmWrite. Rollback and undo discard edits. forget clears a dangling server record only.                                                                                               |
+| `easyeda_pcb_command_group`                        | `full`         | `high`   | Status, begin, commit, roll back, undo or redo a native PCB command group (pro-api-types@0.4.33, beta). Writes need mode apply and confirmWrite. Rollback and undo discard edits. forget clears a dangling server record only.                                                                                               |
 | `easyeda_pcb_components`                           | `core`         | `low`    | List native PCB components, designators, footprints and positions. Requires exact active project UUID and a focused PCB document; mismatched or missing focus returns not_available, not a successful empty list.                                                                                                            |
 | `easyeda_pcb_constraint_check`                     | `core`         | `low`    | Run PCB constraint validation against the board design. Checks board outline, layer stackup, net classes, clearance rules, keepout areas, placement zones, mounting holes, fiducials, and manufacturing constraints.                                                                                                         |
 | `easyeda_pcb_constraint_report`                    | `core`         | `low`    | Generate a human-readable report explaining which PCB constraints were applied and which require manual review.                                                                                                                                                                                                              |
@@ -217,10 +217,10 @@ These tools are profile-gated. Set the `TOOL_PROFILE` environment variable to en
 
 | Parameter                   | Type                | Required | Description                                                                                                                                                                                                                                                                                                                                                                                                          |
 | --------------------------- | ------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `path`                      | `string`            | Yes      |                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `path`                      | `string`            | Yes      | Native EasyEDA API path, exactly Class.method with a DMT_/SCH_/PCB_/LIB_ class.                                                                                                                                                                                                                                                                                                                                      |
 | `args`                      | `any[]`             | Yes      | Positional EasyEDA API arguments. For documented IPCB_Polygon parameters on PCB_PrimitiveRegion/Pour/Fill/Polyline create or modify and PCB_PrimitiveImage.create, pass {$polygon: [...]} or {$complexPolygon: [[...], ...]}. File/Blob parameters of LIB_/PCB_/SCH_ methods take {$file: {base64, name, mimeType}} (inline, within the bridge payload size); serialized __class/__methods descriptors are rejected. |
 | `confirmWrite`              | `boolean`           | Yes      |                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| `saveFileResultAs`          | `string (optional)` | No       | When the native result is a file (returned as {$file: {base64, ...}}), write it to this path inside ARTIFACT_DIR and return its path and SHA-256 instead of the base64. Local server only.                                                                                                                                                                                                                           |
+| `saveFileResultAs`          | `string (optional)` | No       | When the native result is a file (returned as {$file: {base64, ...}}), write it to this new path inside ARTIFACT_DIR (an existing file is never overwritten: FILE_EXISTS) and return its path and SHA-256 instead of the base64. Local server only.                                                                                                                                                                  |
 | `includeMethods`            | `boolean`           | Yes      | Include native __methods metadata on every serialized object (false by default to avoid duplicate result bloat).                                                                                                                                                                                                                                                                                                     |
 | `maxDepth`                  | `number (optional)` | No       | Nesting depth of the returned result (default 5); deeper levels come back as "[MaxDepth]". DRC details (PCB_Drc.check with details) need about 8.                                                                                                                                                                                                                                                                    |
 | `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                                                                                                                                                                                                                                                                                   |
@@ -283,7 +283,7 @@ Returns a JSON object matching the schema:
 
 | Parameter        | Type                                         | Required | Description                                                                                                                                       |
 | ---------------- | -------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `path`           | `string`                                     | Yes      |                                                                                                                                                   |
+| `path`           | `string`                                     | Yes      | Native EasyEDA API path, exactly Class.method with a DMT_/SCH_/PCB_/LIB_ class.                                                                   |
 | `includeMethods` | `boolean`                                    | Yes      | Include native __methods metadata on every serialized object (false by default to avoid duplicate result bloat).                                  |
 | `maxDepth`       | `number (optional)`                          | No       | Nesting depth of the returned result (default 5); deeper levels come back as "[MaxDepth]". DRC details (PCB_Drc.check with details) need about 8. |
 | `args`           | `string` \| `number` \| `boolean` \| `any[]` | Yes      |                                                                                                                                                   |
@@ -869,7 +869,7 @@ Returns a JSON object matching the schema:
 
 **Profile:** `full` | **Risk Level:** `low`
 
-> Compare two netlists, schematics or PCBs with the native comparison tool. Differences are capped at 500 items with a truncated flag; a failed comparison is reported as an error, never as identical designs. Read-only.
+> Compare two netlists, schematics or PCBs with the native comparison tool. Differences are capped at 500 items with a truncated flag; a failed comparison is an error, and an empty netlist diff is identical only if both documents read back. Read-only.
 
 ### Input Parameters
 
@@ -890,6 +890,8 @@ Returns a JSON object matching the schema:
   total: number (optional);
   truncated: boolean;
   identical: boolean (optional);
+  documentsVerified: boolean (optional);
+  note: string (optional);
   differences: object[] (optional);
   data: any (optional);
   evidence: object;
@@ -1015,7 +1017,7 @@ Returns a JSON object matching the schema:
 
 **Profile:** `full` | **Risk Level:** `low`
 
-> Run a detailed native PCB DRC or read the last result and return per-violation details in mil, paged up to 500 per call. Incomplete, still-checking or failed-rule results are reported as complete=false and never as a pass. Requires the PCB to be focused.
+> Run a detailed native PCB DRC or read the last result and return per-violation details (positions in mil), paged up to 500 per call. Incomplete, still-checking or failed-rule results are reported as complete=false and never as a pass. Requires the PCB to be focused.
 
 ### Input Parameters
 
@@ -1048,7 +1050,7 @@ Returns a JSON object matching the schema:
   violations: object[];
   groups: object[] (optional);
   incompleteReasons: string[];
-  units: 'mil';
+  units: object;
   evidence: object;
   errors: string[];
 }
@@ -1058,6 +1060,7 @@ Returns a JSON object matching the schema:
 
 - `complete`: False whenever the result may omit violations.
 - `passed`: True only for a complete passed check; null if unknown.
+- `units`: Per-field units: the d.ts documents position in mil only; minDistance and clearance are native values in an undocumented unit.
 
 ---
 
@@ -1471,18 +1474,18 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter               | Type                                                                                                                                             | Required | Description                                                                      |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | -------- | -------------------------------------------------------------------------------- |
-| `kind`                  | `'project'` \| `'document'` \| `'schematic'` \| `'project_by_uuid'` \| `'device'` \| `'symbol'` \| `'footprint'` \| `'cbb'` \| `'panel_library'` | Yes      | What to export; project/document/schematic use the focused one.                  |
-| `uuid`                  | `string (optional)`                                                                                                                              | No       | Project, item or CBB UUID (kind dependent).                                      |
-| `uuids`                 | `string[] (optional)`                                                                                                                            | No       | Several library items of one kind.                                               |
-| `libraryUuid`           | `string (optional)`                                                                                                                              | No       | Library of the item; omitted means the system library.                           |
-| `fileName`              | `string (optional)`                                                                                                                              | No       |                                                                                  |
-| `fileType`              | `'epro'` \| `'epro2'` \| `'elibz'` \| `'elibz2' (optional)`                                                                                      | No       |                                                                                  |
-| `templateSchematicUuid` | `string (optional)`                                                                                                                              | No       | cbb only.                                                                        |
-| `templatePcbUuid`       | `string (optional)`                                                                                                                              | No       | cbb only.                                                                        |
-| `delivery`              | `'file'` \| `'inline' (optional)`                                                                                                                | No       | file writes inside ARTIFACT_DIR (local default); inline returns base64 (≤1 MiB). |
-| `filePath`              | `string (optional)`                                                                                                                              | No       | File delivery only: destination inside ARTIFACT_DIR.                             |
+| Parameter               | Type                                                                                                                                             | Required | Description                                                                                                                         |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `kind`                  | `'project'` \| `'document'` \| `'schematic'` \| `'project_by_uuid'` \| `'device'` \| `'symbol'` \| `'footprint'` \| `'cbb'` \| `'panel_library'` | Yes      | What to export; project/document/schematic use the focused one.                                                                     |
+| `uuid`                  | `string (optional)`                                                                                                                              | No       | Project, item or CBB UUID (kind dependent).                                                                                         |
+| `uuids`                 | `string[] (optional)`                                                                                                                            | No       | Several library items of one kind.                                                                                                  |
+| `libraryUuid`           | `string (optional)`                                                                                                                              | No       | Library of the item; omitted means the system library.                                                                              |
+| `fileName`              | `string (optional)`                                                                                                                              | No       |                                                                                                                                     |
+| `fileType`              | `'epro'` \| `'epro2'` \| `'elibz'` \| `'elibz2' (optional)`                                                                                      | No       |                                                                                                                                     |
+| `templateSchematicUuid` | `string (optional)`                                                                                                                              | No       | cbb only.                                                                                                                           |
+| `templatePcbUuid`       | `string (optional)`                                                                                                                              | No       | cbb only.                                                                                                                           |
+| `delivery`              | `'file'` \| `'inline' (optional)`                                                                                                                | No       | file writes inside ARTIFACT_DIR (local default); inline returns base64 (≤1 MiB).                                                    |
+| `filePath`              | `string (optional)`                                                                                                                              | No       | File delivery only: new destination inside ARTIFACT_DIR; an existing file is refused (FILE_EXISTS). Omitted: a free name is chosen. |
 
 ### Output Format
 
@@ -2115,7 +2118,7 @@ Returns a JSON object matching the schema:
 
 **Profile:** `full` | **Risk Level:** `low`
 
-> Export the 3.0 document source of a library footprint or symbol into the artifact folder with its SHA-256, or inline up to 256 KiB. Use the hash as expectedBaseSha256 for easyeda_library_update_source. Changes no design data.
+> Export a footprint or symbol 3.0 document source with its SHA-256 (expectedBaseSha256 for easyeda_library_update_source). delivery file writes a new artifact in ARTIFACT_DIR/library-source; inline returns up to 256 KiB. No design changes. Symbol reads time out on API 0.4.33 (native never settles).
 
 ### Input Parameters
 
@@ -2156,7 +2159,7 @@ Returns a JSON object matching the schema:
 
 **Profile:** `full` | **Risk Level:** `high`
 
-> Preview or import an .elibz/.elibz2 library file (optionally converted from Altium or T/DISA first) into a personal/team library or a project library. Apply needs confirmWrite, reads every new item back and never retries after a timeout.
+> Preview or import an .elibz/.elibz2 library file (optionally converted from Altium or T/DISA first) into a personal/team library or a project library; same-name items are overwritten. Apply needs confirmWrite, reads every new item back (overwrites stay unverified) and never retries after a timeout.
 
 ### Input Parameters
 
@@ -2542,7 +2545,7 @@ Returns a JSON object matching the schema:
 
 **Profile:** `full` | **Risk Level:** `high`
 
-> Preview or replace the document source of a library footprint or symbol from an artifact file or text. Apply needs confirmWrite and expectedBaseSha256 matching the current source, writes a backup first, then re-reads the source and compares hashes.
+> Preview or replace the document source of a library footprint or symbol from an artifact file or text. Apply needs confirmWrite and expectedBaseSha256 matching the current source, writes a backup first, then re-reads the source and compares hashes. Symbols need a source read, which times out on API 0.4.33.
 
 ### Input Parameters
 
@@ -2908,17 +2911,17 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                                                                                                                       | Required | Description                                                                                                                        |
-| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                                                                                                                   | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                  |
-| `layer`                     | `number`                                                                                                                                                   | Yes      | Fill layer: copper 1/2/15-44, silk/mask/paste/assembly 3-10, document 13, mechanical 14, custom 71-100, or 12 for a board cut-out. |
-| `polygon`                   | `number` \| `'L'` \| `'ARC'` \| `'CARC'` \| `'C'` \| `'R'` \| `'CIRCLE'[]` \| `number` \| `'L'` \| `'ARC'` \| `'CARC'` \| `'C'` \| `'R'` \| `'CIRCLE'[][]` | Yes      | One polygon source array, or an array of source arrays for a multi-contour polygon.                                                |
-| `net`                       | `string`                                                                                                                                                   | Yes      | Net name; empty for no net.                                                                                                        |
-| `fillMode`                  | `'solid'`                                                                                                                                                  | Yes      | EPCB_PrimitiveFillMode SOLID = 0; mesh and inner-plane modes are reserved natively.                                                |
-| `lineWidth`                 | `number (optional)`                                                                                                                                        | No       | Outline width in mil.                                                                                                              |
-| `confirmWrite`              | `'true' (optional)`                                                                                                                                        | No       | Must be the literal boolean true to allow mode=apply.                                                                              |
-| `expectedPcbUuid`           | `string (optional)`                                                                                                                                        | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                 |
-| `expectedSchematicPageUuid` | `string (optional)`                                                                                                                                        | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                              |
+| Parameter                   | Type                                                                       | Required | Description                                                                                                                                        |
+| --------------------------- | -------------------------------------------------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mode`                      | `'preview'` \| `'apply'`                                                   | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                  |
+| `layer`                     | `number`                                                                   | Yes      | Fill layer: copper 1/2/15-44, silk/mask/paste/assembly 3-10, document 13, mechanical 14, custom 71-100, or 12 for a board cut-out.                 |
+| `polygon`                   | `number` \| `'L'` \| `'ARC'` \| `'CARC'` \| `'C'` \| `'R'` \| `'CIRCLE'[]` | Yes      | One polygon source array in mil (single contour; IPCB_Polygon). Multi-contour sources are rejected: the native API accepts only IPCB_Polygon here. |
+| `net`                       | `string`                                                                   | Yes      | Net name; empty for no net.                                                                                                                        |
+| `fillMode`                  | `'solid'`                                                                  | Yes      | EPCB_PrimitiveFillMode SOLID = 0; mesh and inner-plane modes are reserved natively.                                                                |
+| `lineWidth`                 | `number (optional)`                                                        | No       | Outline width in mil.                                                                                                                              |
+| `confirmWrite`              | `'true' (optional)`                                                        | No       | Must be the literal boolean true to allow mode=apply.                                                                                              |
+| `expectedPcbUuid`           | `string (optional)`                                                        | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                 |
+| `expectedSchematicPageUuid` | `string (optional)`                                                        | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                              |
 
 ### Output Format
 
@@ -3521,7 +3524,7 @@ Returns a JSON object matching the schema:
 
 ## `easyeda_pcb_command_group`
 
-**Profile:** `full` | **Risk Level:** `medium`
+**Profile:** `full` | **Risk Level:** `high`
 
 > Status, begin, commit, roll back, undo or redo a native PCB command group (pro-api-types@0.4.33, beta). Writes need mode apply and confirmWrite. Rollback and undo discard edits. forget clears a dangling server record only.
 
@@ -6134,15 +6137,15 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                     | Required | Description                                                                           |
-| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
-| `action`                    | `'route'` \| `'layout'`  | Yes      |                                                                                       |
-| `uuids`                     | `string[] (optional)`    | No       | Object UUIDs to include; omitted means the whole page.                                |
-| `backupPage`                | `boolean`                | Yes      | Copy the page with DMT_Schematic.copySchematicPage before the write.                  |
-| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true to allow mode=apply.                                 |
-| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                     | Required | Description                                                                                                                                                   |
+| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                             |
+| `action`                    | `'route'` \| `'layout'`  | Yes      |                                                                                                                                                               |
+| `uuids`                     | `string[] (optional)`    | No       | Object UUIDs to include; omitted means the whole page.                                                                                                        |
+| `backupPage`                | `boolean`                | Yes      | Copy the page with DMT_Schematic.copySchematicPage before the write. The copy stays in the same schematic and duplicates designators: delete it after review. |
+| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true to allow mode=apply.                                                                                                         |
+| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                            |
+| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                         |
 
 ### Output Format
 
