@@ -1568,6 +1568,159 @@ describe('PCB Write Tools', () => {
     expect(result?.error).toContain('Inspect the active PCB before retrying');
   });
 
+  describe('easyeda_pcb_rebuild_copper strategy', () => {
+    const focusedPcb = { result: { documentType: 3, uuid: 'pcb-1' } };
+    const instanceReply = {
+      success: true,
+      matchedCount: 1,
+      attemptedCount: 1,
+      rebuiltCount: 1,
+      noCopperCount: 0,
+      transactionCovered: false,
+      planeZonesSupported: false,
+      results: [{ pourId: 'pour-1', pouredId: 'poured-1', status: 'rebuilt', verified: true }],
+    };
+    const classReply = {
+      strategy: 'ids',
+      complete: true,
+      capabilities: { rebuildByIds: true, rebuildByLayer: true, commandGroup: true },
+      results: [
+        { pourId: 'pour-1', status: 'rebuilt', fillCount: 2, pouredIds: ['poured-9'] },
+        { pourId: 'pour-2', status: 'no-copper', fillCount: 0, pouredIds: [] },
+      ],
+      collateralPourIds: [],
+    };
+
+    function routeBridge(handlers: Record<string, () => unknown>) {
+      bridgeCall.mockImplementation(async (method: string, params: { path?: string }) => {
+        if (method === 'api.call' && params?.path === 'DMT_SelectControl.getCurrentDocumentInfo')
+          return focusedPcb;
+        const handler = handlers[method];
+        if (!handler) throw new Error(`unexpected ${method}`);
+        return handler();
+      });
+    }
+
+    const methods = () => bridgeCall.mock.calls.map(([method]: [string]) => method);
+
+    it('auto uses the class-level ids rebuild for pourIds-only requests', async () => {
+      routeBridge({ 'pcb.rebuildPours': () => classReply });
+      const tool = registry.get('easyeda_pcb_rebuild_copper');
+      expect(tool?.version).toBe('1.1.0');
+      const result = await tool?.handler(context, {
+        pourIds: ['pour-1', 'pour-2'],
+        confirmWrite: true,
+      });
+      expect(methods()).toEqual(['api.call', 'pcb.rebuildPours']);
+      expect(bridgeCall.mock.calls[1][1]).toMatchObject({
+        strategy: 'ids',
+        pourIds: ['pour-1', 'pour-2'],
+        expectedPcbUuid: 'pcb-1',
+      });
+      expect(result).toMatchObject({
+        strategy: 'ids',
+        success: false,
+        matchedCount: 2,
+        attemptedCount: 2,
+        rebuiltCount: 1,
+        noCopperCount: 1,
+        transactionCovered: false,
+        results: [
+          { pourId: 'pour-1', pouredId: 'poured-9', status: 'rebuilt', verified: true },
+          { pourId: 'pour-2', pouredId: null, status: 'no-copper', verified: true },
+        ],
+        classRebuild: { writeOutcome: 'applied', complete: true },
+      });
+    });
+
+    it('auto falls back to the instance path when the class-level rebuild is unavailable', async () => {
+      routeBridge({
+        'pcb.rebuildPours': () => {
+          throw Object.assign(new Error('Missing native API: pour.rebuildCopperRegions.'), {
+            code: 'NATIVE_API_UNAVAILABLE',
+          });
+        },
+        'pcb.rebuildCopper': () => instanceReply,
+      });
+      const result = await registry
+        .get('easyeda_pcb_rebuild_copper')
+        ?.handler(context, { pourIds: ['pour-1'], confirmWrite: true });
+      expect(methods()).toEqual(['api.call', 'pcb.rebuildPours', 'pcb.rebuildCopper']);
+      expect(bridgeCall.mock.calls[2][1]).toEqual({ pourIds: ['pour-1'] });
+      expect(result).toMatchObject({ success: true, rebuiltCount: 1, strategy: 'instance' });
+      expect((result as { fallbackReason?: string }).fallbackReason).toContain(
+        'NATIVE_API_UNAVAILABLE',
+      );
+    });
+
+    it('auto does not fall back after a guard refusal or an ambiguous class rebuild', async () => {
+      routeBridge({
+        'pcb.rebuildPours': () => {
+          throw Object.assign(new Error('Bridge request timed out'), { code: 'BRIDGE_TIMEOUT' });
+        },
+      });
+      const result = await registry
+        .get('easyeda_pcb_rebuild_copper')
+        ?.handler(context, { pourIds: ['pour-1'], confirmWrite: true });
+      expect(methods()).toEqual(['api.call', 'pcb.rebuildPours']);
+      expect(result).toMatchObject({
+        success: false,
+        strategy: 'ids',
+        classRebuild: { writeOutcome: 'unknown' },
+      });
+    });
+
+    it('auto keeps the instance path when net or layer filters are combined with pourIds', async () => {
+      routeBridge({ 'pcb.rebuildCopper': () => instanceReply });
+      const result = await registry
+        .get('easyeda_pcb_rebuild_copper')
+        ?.handler(context, { pourIds: ['pour-1'], net: 'GND', confirmWrite: true });
+      expect(methods()).toEqual(['pcb.rebuildCopper']);
+      expect(result).toMatchObject({ success: true, strategy: 'instance' });
+    });
+
+    it('instance strategy never calls the class-level rebuild', async () => {
+      routeBridge({ 'pcb.rebuildCopper': () => instanceReply });
+      await registry
+        .get('easyeda_pcb_rebuild_copper')
+        ?.handler(context, { pourIds: ['pour-1'], strategy: 'instance', confirmWrite: true });
+      expect(methods()).toEqual(['pcb.rebuildCopper']);
+      expect(bridgeCall.mock.calls[0][1]).toEqual({ pourIds: ['pour-1'] });
+    });
+
+    it('layer strategy delegates to the class-level layer rebuild', async () => {
+      routeBridge({ 'pcb.rebuildPours': () => ({ ...classReply, strategy: 'layer' }) });
+      const result = await registry
+        .get('easyeda_pcb_rebuild_copper')
+        ?.handler(context, { layer: 2, strategy: 'layer', confirmWrite: true });
+      expect(bridgeCall.mock.calls[1][1]).toMatchObject({ strategy: 'layer', layer: 2 });
+      expect(result).toMatchObject({ strategy: 'layer', rebuiltCount: 1 });
+    });
+
+    it('refuses ids/layer strategies combined with unsupported filters without bridge calls', async () => {
+      const tool = registry.get('easyeda_pcb_rebuild_copper');
+      const ids = await tool?.handler(context, {
+        pourIds: ['pour-1'],
+        net: 'GND',
+        strategy: 'ids',
+        confirmWrite: true,
+      });
+      const layer = await tool?.handler(context, {
+        layer: 1,
+        pourIds: ['pour-1'],
+        strategy: 'layer',
+        confirmWrite: true,
+      });
+      expect((ids as { error?: string }).error).toContain('strategy ids needs pourIds only');
+      expect((layer as { error?: string }).error).toContain('strategy layer needs layer only');
+      expect(bridgeCall).not.toHaveBeenCalled();
+    });
+  });
+
+  it('easyeda_pcb_add_zone points callers to easyeda_pcb_add_pour for real pours', () => {
+    expect(registry.get('easyeda_pcb_add_zone')?.description).toContain('easyeda_pcb_add_pour');
+  });
+
   it('easyeda_pcb_add_zone previews a strictly typed rectangle without a bridge call or confirmation', async () => {
     const tool = registry.get('easyeda_pcb_add_zone');
     const request = {

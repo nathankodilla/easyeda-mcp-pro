@@ -15,6 +15,11 @@ import {
 import { getGlobalTransactionManager, type TransactionManager } from '../transactions/manager.js';
 import { callNative, nativeState } from './native-call.js';
 import {
+  handlePcbRebuildPours,
+  pcbRebuildPoursOutputSchema,
+  type PcbRebuildPoursOutput,
+} from './L1_pcb_pour.js';
+import {
   pcbZonePreviewSchema,
   pcbZoneRectangleSchema,
   previewPcbZone,
@@ -122,6 +127,15 @@ const pcbRebuildCopperInputSchema = z
       .union([z.literal(1), z.literal(2), z.number().int().min(15).max(44)])
       .optional()
       .describe('Optional copper-layer filter: TOP=1, BOTTOM=2, INNER_1..INNER_30=15..44.'),
+    strategy: z
+      .enum(['auto', 'ids', 'layer', 'instance'])
+      .default('auto')
+      .describe(
+        'auto (default): class-level rebuild by pourIds when only pourIds are given and the ' +
+          'extension supports it, else the per-instance path. ids: class rebuild of pourIds ' +
+          '(no net/layer filter). layer: class rebuild of one copper layer (layer only). ' +
+          'instance: legacy per-pour rebuild honouring the net/layer filters.',
+      ),
     confirmWrite: z
       .literal(true)
       .describe('Must be the literal boolean true (not the string "true") to allow this write.'),
@@ -147,7 +161,132 @@ const pcbRebuildCopperOutputSchema = z.object({
   planeZonesSupported: z.literal(false),
   results: z.array(pcbRebuildCopperItemSchema),
   error: z.string().optional(),
+  strategy: z.enum(['ids', 'layer', 'instance']).optional(),
+  fallbackReason: z.string().optional(),
+  classRebuild: pcbRebuildPoursOutputSchema.optional(),
 });
+type PcbRebuildCopperInput = z.infer<typeof pcbRebuildCopperInputSchema>;
+type PcbRebuildCopperOutput = z.infer<typeof pcbRebuildCopperOutputSchema>;
+type PcbRebuildCopperItem = z.infer<typeof pcbRebuildCopperItemSchema>;
+
+function failedRebuildCopper(
+  error: string,
+  extra: Partial<PcbRebuildCopperOutput> = {},
+): PcbRebuildCopperOutput {
+  return {
+    success: false,
+    matchedCount: 0,
+    attemptedCount: 0,
+    rebuiltCount: 0,
+    noCopperCount: 0,
+    transactionCovered: false,
+    planeZonesSupported: false,
+    results: [],
+    error,
+    ...extra,
+  };
+}
+
+/** Legacy per-instance path: bridge pcb.rebuildCopper (net/layer/pourIds filters). */
+async function rebuildCopperByInstance(
+  ctx: ToolContext,
+  input: PcbRebuildCopperInput,
+): Promise<PcbRebuildCopperOutput> {
+  const { confirmWrite: _confirmWrite, strategy: _strategy, ...bridgeParams } = input;
+  try {
+    return await ctx.bridge.call<Record<string, unknown>, PcbRebuildCopperOutput>(
+      'pcb.rebuildCopper',
+      bridgeParams,
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const timedOut = /timed?\s*out|timeout/i.test(message);
+    return failedRebuildCopper(
+      timedOut
+        ? `${message}. PCB copper rebuilds are not transaction-covered; the write outcome is unknown. Inspect the active PCB before retrying.`
+        : message,
+    );
+  }
+}
+
+function classRebuildItem(item: Record<string, unknown>, complete: boolean): PcbRebuildCopperItem {
+  const status = item.status === 'rebuilt' || item.status === 'no-copper' ? item.status : null;
+  const pouredIds = Array.isArray(item.pouredIds) ? item.pouredIds : [];
+  return {
+    pourId: typeof item.pourId === 'string' ? item.pourId : '',
+    pouredId: typeof pouredIds[0] === 'string' ? pouredIds[0] : null,
+    status: status ?? 'readback-missing',
+    verified: complete && status !== null,
+  };
+}
+
+/** Map a pcb.rebuildPours (class-level) result onto the legacy rebuild output. */
+function fromClassRebuild(
+  out: PcbRebuildPoursOutput,
+  strategy: 'ids' | 'layer',
+): PcbRebuildCopperOutput {
+  const results = (out.results ?? []).map((item) => classRebuildItem(item, out.complete === true));
+  const count = (status: PcbRebuildCopperItem['status']) =>
+    results.filter((item) => item.status === status).length;
+  return {
+    success: out.success,
+    matchedCount: results.length,
+    attemptedCount: out.writeOutcome === 'not_attempted' ? 0 : results.length,
+    rebuiltCount: count('rebuilt'),
+    noCopperCount: count('no-copper'),
+    transactionCovered: false,
+    planeZonesSupported: false,
+    results,
+    ...(out.errors.length > 0 ? { error: out.errors.join(' ') } : {}),
+    strategy,
+    classRebuild: out,
+  };
+}
+
+const CLASS_REBUILD_UNAVAILABLE =
+  /^(NATIVE_API_UNAVAILABLE|METHOD_NOT_FOUND|UNSUPPORTED_RUNTIME)\b|No EasyEDA API implementation found/i;
+
+/** The extension refused before any write because the class-level rebuild is missing. */
+function classRebuildUnavailable(out: PcbRebuildPoursOutput): boolean {
+  return (
+    out.writeOutcome === 'not_attempted' &&
+    out.errors.some((error) => CLASS_REBUILD_UNAVAILABLE.test(error))
+  );
+}
+
+function classStrategyProblem(input: PcbRebuildCopperInput): string | undefined {
+  const { strategy, pourIds, layer, net } = input;
+  if (strategy === 'ids' && (!pourIds || layer !== undefined || net !== undefined))
+    return 'strategy ids needs pourIds only (no layer or net filter).';
+  if (strategy === 'layer' && (layer === undefined || pourIds || net !== undefined))
+    return 'strategy layer needs layer only (no pourIds or net filter).';
+  return undefined;
+}
+
+export async function handlePcbRebuildCopper(
+  ctx: ToolContext,
+  params: unknown,
+): Promise<PcbRebuildCopperOutput> {
+  const parsed = pcbRebuildCopperInputSchema.safeParse(params);
+  if (!parsed.success) return failedRebuildCopper(parsed.error.message);
+  const input = parsed.data;
+  const problem = classStrategyProblem(input);
+  if (problem) return failedRebuildCopper(`INVALID_INPUT: ${problem}`);
+  if (input.strategy === 'layer') {
+    const out = await handlePcbRebuildPours(ctx, { strategy: 'layer', layer: input.layer });
+    return fromClassRebuild(out, 'layer');
+  }
+  const idsOnly = input.pourIds && input.layer === undefined && input.net === undefined;
+  if (input.strategy === 'instance' || !idsOnly) {
+    return { ...(await rebuildCopperByInstance(ctx, input)), strategy: 'instance' };
+  }
+  const out = await handlePcbRebuildPours(ctx, { strategy: 'ids', pourIds: input.pourIds });
+  if (input.strategy === 'auto' && classRebuildUnavailable(out)) {
+    const fallback = await rebuildCopperByInstance(ctx, input);
+    return { ...fallback, strategy: 'instance', fallbackReason: out.errors.join(' ') };
+  }
+  return fromClassRebuild(out, 'ids');
+}
 
 const failClosedPcbZoneInputSchema = z
   .object({
@@ -526,7 +665,8 @@ const failClosedPcbZoneTool = {
   description:
     'Preview a strictly typed rectangular native copper-zone create plan without any bridge writes. ' +
     'Apply remains unavailable pending complete capability, approval, read-back and recovery gates. ' +
-    'Existing zone write requests continue to fail closed.',
+    'Existing zone write requests continue to fail closed. To create a real filled copper pour, ' +
+    'use easyeda_pcb_add_pour.',
   ...failClosedPcbWriteMetadata,
   confirmationPolicy: 'apply-mode',
   version: '2.1.0',
@@ -1864,14 +2004,15 @@ function registerPcbWriteTools(
     description:
       'Rebuild existing copper with beta native API and Poured read-back. Requires confirmWrite; ' +
       'not transactional. Undefined after PCB edits? See per-pour recovery hint; save and reopen ' +
-      'the PCB tab, verify IDs/geometry, never bypass reconciliation lock. PlaneZone unsupported.',
+      'the PCB tab, verify IDs/geometry, never bypass reconciliation lock. PlaneZone unsupported. ' +
+      'strategy auto prefers the class-level rebuild (fills attributed per pour id) for pourIds.',
     profile: 'full',
     evidence: ['official-docs', 'pro-api-types', 'official-skill'],
     risk: 'high',
     confirmWrite: true,
     sideEffect: 'design-mutation',
     group: 'pcb-write',
-    version: '1.0.0',
+    version: '1.1.0',
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
@@ -1879,45 +2020,7 @@ function registerPcbWriteTools(
     },
     inputSchema: pcbRebuildCopperInputSchema,
     outputSchema: pcbRebuildCopperOutputSchema,
-    handler: async (ctx: ToolContext, params: unknown) => {
-      const parsed = pcbRebuildCopperInputSchema.safeParse(params);
-      if (!parsed.success) {
-        return {
-          success: false,
-          matchedCount: 0,
-          attemptedCount: 0,
-          rebuiltCount: 0,
-          noCopperCount: 0,
-          transactionCovered: false,
-          planeZonesSupported: false,
-          results: [],
-          error: parsed.error.message,
-        };
-      }
-      const { confirmWrite: _confirmWrite, ...bridgeParams } = parsed.data;
-      try {
-        return await ctx.bridge.call<
-          Record<string, unknown>,
-          z.infer<typeof pcbRebuildCopperOutputSchema>
-        >('pcb.rebuildCopper', bridgeParams);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        const timedOut = /timed?\s*out|timeout/i.test(message);
-        return {
-          success: false,
-          matchedCount: 0,
-          attemptedCount: 0,
-          rebuiltCount: 0,
-          noCopperCount: 0,
-          transactionCovered: false,
-          planeZonesSupported: false,
-          results: [],
-          error: timedOut
-            ? `${message}. PCB copper rebuilds are not transaction-covered; the write outcome is unknown. Inspect the active PCB before retrying.`
-            : message,
-        };
-      }
-    },
+    handler: (ctx: ToolContext, params: unknown) => handlePcbRebuildCopper(ctx, params),
   });
 
   registry.register(failClosedPcbZoneTool);
