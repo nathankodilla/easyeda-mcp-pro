@@ -28,7 +28,7 @@ import {
 } from '../library-authoring/editor-schemas.js';
 
 /** Footprint/symbol editor tools (easyeda_library_*), bridge library.editorState/editorApply.
- * The extension checks the focused editor tab before the first and after the last write. */
+ * The extension re-checks the focused editor tab before every native write and delete. */
 
 const EVIDENCE: ToolDefinition['evidence'] = ['pro-api-types', 'inferred'];
 const APPLY_TIMEOUT_MS = 60_000;
@@ -343,7 +343,7 @@ const WRITE_TOOLS: ToolDefinition[] = [
     name: 'easyeda_library_footprint_add_primitives',
     title: 'Add primitives to the focused footprint',
     description:
-      'Add pads, lines, arcs and text to the footprint open in the focused editor tab. Preview first; apply requires confirmWrite. Lengths in mil or mm, converted to mil. Checks focus before and after, reads back pad numbers and positions, and deletes created primitives on mismatch or failure.',
+      'Add pads, lines, arcs and text to the footprint open in the focused editor tab. Preview first; apply requires confirmWrite. Lengths in mil or mm, converted to mil. Re-checks focus before every write, reads back pad number, position, shape and hole, and deletes created primitives on mismatch or failure.',
     risk: 'high',
     destructive: false,
     idempotent: false,
@@ -363,7 +363,7 @@ const WRITE_TOOLS: ToolDefinition[] = [
     name: 'easyeda_library_footprint_wizard',
     title: 'Generate the focused footprint with the wizard',
     description:
-      'Regenerate the footprint open in the focused editor tab with the native footprint wizard (all lengths in mm). Destructive: the wizard clears the canvas first. Preview first; apply requires confirmWrite. A false native result is reported as not applied; it may be deferred by a confirmation dialog.',
+      'Regenerate the footprint open in the focused editor tab with the native footprint wizard (lengths in mm). Destructive: the wizard clears the canvas first. Preview first; apply requires confirmWrite. A false native result is unknown: a pending confirmation dialog may still regenerate; read back before any retry.',
     risk: 'high',
     destructive: true,
     idempotent: false,
@@ -380,7 +380,7 @@ const WRITE_TOOLS: ToolDefinition[] = [
     name: 'easyeda_library_symbol_add_primitives',
     title: 'Add primitives to the focused symbol',
     description:
-      'Add pins, rectangles, text, circles and polygons to the symbol open in the focused editor tab. Coordinates are schematic canvas units, passed through unconverted. Preview first; apply requires confirmWrite. Checks focus before and after, reads back pin numbers, and deletes created primitives on mismatch.',
+      'Add pins, rectangles, text, circles and polygons to the symbol open in the focused editor tab (schematic canvas units, unconverted). Preview first; apply requires confirmWrite. Re-checks focus before every write, reads back pin numbers, and deletes created primitives on mismatch; a text rollback stays partial.',
     risk: 'high',
     destructive: false,
     idempotent: false,

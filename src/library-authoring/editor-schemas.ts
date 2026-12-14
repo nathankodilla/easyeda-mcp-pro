@@ -114,7 +114,13 @@ export type NativeDescriptor = Record<string, unknown>;
 type Pad = z.infer<typeof padSmdSchema> | z.infer<typeof padThtSchema>;
 type Builder<K, P> = (p: Extract<P, { kind: K }>, unit: FootprintLengthUnit) => NativeDescriptor;
 
-function padDescriptor(p: Pad, unit: FootprintLengthUnit, layer: number, hole: unknown) {
+function padDescriptor(
+  p: Pad,
+  unit: FootprintLengthUnit,
+  layer: number,
+  hole: unknown,
+  extra = {},
+) {
   const w = toMil(p.w, unit);
   const h = toMil(p.h, unit);
   const pad =
@@ -131,7 +137,20 @@ function padDescriptor(p: Pad, unit: FootprintLengthUnit, layer: number, hole: u
     pad,
     hole,
     plated: p.kind === 'pad_tht' && p.plated,
+    ...extra,
   };
+}
+
+/** TPCB_PrimitivePadHole SLOT is [SLOT, diameter (slot width), length] and native clamps
+ * length < diameter up to the diameter, so w > h is sent as [SLOT, h, w] with the hole
+ * rotated 90 degrees relative to the pad (the w <= h case keeps holeRotation 0). */
+function holeDescriptor(hole: z.infer<typeof holeSchema>, unit: FootprintLengthUnit) {
+  if (hole.type === 'round') return { hole: ['ROUND', toMil(hole.d, unit)], holeRotation: 0 };
+  const w = toMil(hole.w, unit);
+  const h = toMil(hole.h, unit);
+  return w > h
+    ? { hole: ['SLOT', h, w], holeRotation: 90 }
+    : { hole: ['SLOT', w, h], holeRotation: 0 };
 }
 
 function segmentDescriptor(p: z.infer<typeof lineSchema>, unit: FootprintLengthUnit) {
@@ -148,15 +167,10 @@ function segmentDescriptor(p: z.infer<typeof lineSchema>, unit: FootprintLengthU
 
 const FOOTPRINT_BUILDERS: { [K in FootprintPrimitive['kind']]: Builder<K, FootprintPrimitive> } = {
   pad_smd: (p, unit) => padDescriptor(p, unit, p.layer === 'top' ? 1 : 2, null),
-  pad_tht: (p, unit) =>
-    padDescriptor(
-      p,
-      unit,
-      12,
-      p.hole.type === 'round'
-        ? ['ROUND', toMil(p.hole.d, unit)]
-        : ['SLOT', toMil(p.hole.w, unit), toMil(p.hole.h, unit)],
-    ),
+  pad_tht: (p, unit) => {
+    const { hole, holeRotation } = holeDescriptor(p.hole, unit);
+    return padDescriptor(p, unit, 12, hole, { holeRotation });
+  },
   line: (p, unit) => segmentDescriptor(p, unit),
   arc: (p, unit) => ({
     ...segmentDescriptor({ ...p, kind: 'line' }, unit),
@@ -270,14 +284,18 @@ export function toNativeSymbolPrimitive(primitive: SymbolPrimitive): NativeDescr
   };
 }
 
-// ── Wizards (mm, unconverted; field names follow ILIB_*WizardParams) ─────────
+// ── Wizards (mm, unconverted; field names and bounds follow ILIB_*WizardParams and
+// generateFootprintByWizard: pins 1-2000, rows/columns 1-200 with product <= 10000,
+// lengths 0-10000 mm). Every type is strict; 3D-only fields the runtime ignores are omitted.
 
 const mm = z.number().finite().min(0).max(10_000);
 const dimension = z.union([mm, z.tuple([mm, mm])]);
 const pins = z.number().int().min(1).max(2000);
 const gridPins = z.number().int().min(1).max(200);
 const firstPinAt = z.union([z.literal(0), z.literal(1)]);
-const wizardPadShape = z.enum(['ELLIPSE', 'RECT', 'OVAL']);
+// ELIB_FootprintWizardPadShape: through-hole wizards take ELLIPSE/RECT, SMD ones RECT/OVAL.
+const thtPadShape = z.enum(['ELLIPSE', 'RECT']).optional();
+const smdPadShape = z.enum(['RECT', 'OVAL']).optional();
 const pasteMask = z.union([
   z.literal(false),
   z.strictObject({
@@ -310,35 +328,15 @@ const wizardCommon = {
   height: mm.optional(),
 };
 const body = { bodyLength: dimension.optional(), bodyWidth: dimension.optional() };
+const lengthWidth = { pinLength: mm.optional(), pinWidth: mm.optional() };
 const leads = {
-  pinLength: mm.optional(),
-  pinWidth: mm.optional(),
+  ...lengthWidth,
   pinPitch: mm.optional(),
   customPasteMask: pasteMask.optional(),
   firstPinAt: firstPinAt.optional(),
 };
 const wizard = <T extends string, S extends z.ZodRawShape>(type: T, shape: S) =>
   z.strictObject({ type: z.literal(type), ...wizardCommon, ...shape });
-
-const OTHER_FOOTPRINT_WIZARDS = [
-  'Axial',
-  'ChipArray',
-  'Radial',
-  'DFN-4',
-  'E-Cap',
-  'Header-H',
-  'SOD',
-  'SOT223',
-  'TO-DPAK',
-] as const;
-const passthroughValue = z.union([
-  z.number().finite(),
-  z.string().max(255),
-  z.boolean(),
-  z.tuple([mm, mm]),
-  pasteMask,
-  thermalPad,
-]);
 
 export const footprintWizardParamsSchema = z
   .discriminatedUnion('type', [
@@ -350,7 +348,7 @@ export const footprintWizardParamsSchema = z
     }),
     wizard('SOIC_SOP', {
       pins: pins.optional(),
-      padShape: wizardPadShape.optional(),
+      padShape: smdPadShape,
       leadSpan: dimension.optional(),
       ...body,
       ...leads,
@@ -359,7 +357,7 @@ export const footprintWizardParamsSchema = z
     wizard('QFN', {
       rowsPins: gridPins.optional(),
       columnsPins: gridPins.optional(),
-      padShape: wizardPadShape.optional(),
+      padShape: smdPadShape,
       ...body,
       ...leads,
       thermalPad: thermalPad.optional(),
@@ -367,7 +365,7 @@ export const footprintWizardParamsSchema = z
     wizard('QFP', {
       rowsPins: gridPins.optional(),
       columnsPins: gridPins.optional(),
-      padShape: wizardPadShape.optional(),
+      padShape: smdPadShape,
       leadSpan: dimension.optional(),
       leadSpan2: dimension.optional(),
       ...body,
@@ -376,7 +374,7 @@ export const footprintWizardParamsSchema = z
     }),
     wizard('DIP', {
       pins: pins.refine((n) => n % 2 === 0, 'DIP pins must be even.').optional(),
-      padShape: wizardPadShape.optional(),
+      padShape: thtPadShape,
       leadSpan: mm.optional(),
       bodyLength: mm.optional(),
       bodyWidth: dimension.optional(),
@@ -393,7 +391,7 @@ export const footprintWizardParamsSchema = z
     wizard('Header-V', {
       rowsPins: gridPins.optional(),
       columnsPins: gridPins.optional(),
-      padShape: wizardPadShape.optional(),
+      padShape: thtPadShape,
       ...body,
       pinDiameter: dimension.optional(),
       pinPitch: mm.optional(),
@@ -409,10 +407,77 @@ export const footprintWizardParamsSchema = z
       customPasteMask: pasteMask.optional(),
       firstPinAt: firstPinAt.optional(),
     }),
-    z
-      .object({ type: z.enum(OTHER_FOOTPRINT_WIZARDS), ...wizardCommon })
-      .catchall(passthroughValue)
-      .refine((p) => Object.keys(p).length <= 32, 'Pass at most 32 wizard fields.'),
+    wizard('Axial', {
+      componentType: componentType.optional(),
+      padShape: thtPadShape,
+      pinPitch: mm.optional(),
+      ...body,
+      pinDiameter: dimension.optional(),
+    }),
+    wizard('ChipArray', {
+      componentType: componentType.optional(),
+      pins: pins.optional(),
+      ...body,
+      ...leads,
+    }),
+    wizard('Radial', {
+      componentType: componentType.optional(),
+      padShape: thtPadShape,
+      bodyDiameter: mm.optional(),
+      pinDiameter: dimension.optional(),
+      pinPitch: mm.optional(),
+      padExpansion: mm.optional(),
+    }),
+    wizard('DFN-4', {
+      ...body,
+      ...lengthWidth,
+      pinSpacing: mm.optional(),
+      pinPitch: mm.optional(),
+      customPasteMask: pasteMask.optional(),
+    }),
+    wizard('E-Cap', {
+      leadSpan: dimension.optional(),
+      ...body,
+      ...lengthWidth,
+      customPasteMask: pasteMask.optional(),
+    }),
+    wizard('Header-H', {
+      rowsPins: gridPins.optional(),
+      columnsPins: gridPins.optional(),
+      padShape: thtPadShape,
+      ...body,
+      pinDiameter: dimension.optional(),
+      pinWidth1: mm.optional(),
+      pinPitch: mm.optional(),
+      pinSpacing: mm.optional(),
+      pinLength: mm.optional(),
+    }),
+    wizard('SOD', {
+      padShape: smdPadShape,
+      leadSpan: dimension.optional(),
+      ...body,
+      ...lengthWidth,
+      customPasteMask: pasteMask.optional(),
+    }),
+    wizard('SOT223', {
+      pins: pins.optional(),
+      leadSpan: dimension.optional(),
+      ...body,
+      ...lengthWidth,
+      pinPitch: mm.optional(),
+      pinWidth1: mm.optional(),
+      customPasteMask: pasteMask.optional(),
+    }),
+    wizard('TO-DPAK', {
+      pins: pins.optional(),
+      leadSpan: dimension.optional(),
+      ...body,
+      ...lengthWidth,
+      pinPitch: mm.optional(),
+      pinLength1: dimension.optional(),
+      pinWidth1: dimension.optional(),
+      customPasteMask: pasteMask.optional(),
+    }),
   ])
   .refine(
     (p) => {
