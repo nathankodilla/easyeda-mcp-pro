@@ -23,9 +23,11 @@ import {
   DANGLING_GROUP_HINT,
   PCB_COMMAND_GROUP_PATHS,
   getOpenGroup,
+  isBeginInFlight,
   markDangling,
   recordBegin,
   recordClosed,
+  reserveGroup,
   type TrackedCommandGroup,
 } from './pcb-command-group.js';
 import { type ToolRegistry } from './registry.js';
@@ -181,6 +183,9 @@ function readGroupId(reply: unknown): string | undefined {
 
 // ── per-action planning ────────────────────────────────────────────────────
 
+const BEGIN_IN_FLIGHT =
+  'COMMAND_GROUP_BUSY: a command-group begin is in flight on this PCB; retry after it settles.';
+
 interface ActionPlan {
   step?: Step;
   problems: string[];
@@ -188,6 +193,7 @@ interface ActionPlan {
 
 function openGroupProblem(tracked: TrackedCommandGroup | undefined): string[] {
   if (!tracked) return [];
+  if (isBeginInFlight(tracked)) return [BEGIN_IN_FLIGHT];
   return [
     `COMMAND_GROUP_${tracked.state === 'dangling' ? 'DANGLING' : 'OPEN'}: a ${tracked.state} group ` +
       `"${tracked.name}" is tracked on this PCB; commit, roll back or forget it first.`,
@@ -205,6 +211,7 @@ function closeProblems(input: CommandGroupInput, tracked?: TrackedCommandGroup):
   if (tracked?.owner === 'internal' && tracked.state === 'open') {
     return ['COMMAND_GROUP_BUSY: a PCB write tool owns the open group; wait for it to finish.'];
   }
+  if (isBeginInFlight(tracked)) return [BEGIN_IN_FLIGHT];
   if (tracked?.state === 'open' && input.groupId && input.groupId !== tracked.groupId) {
     return [`GROUP_ID_MISMATCH: the tracked open group id is ${tracked.groupId ?? 'unknown'}.`];
   }
@@ -234,14 +241,22 @@ function planForget(_input: CommandGroupInput, tracked?: TrackedCommandGroup): A
   if (tracked.owner === 'internal' && tracked.state === 'open') {
     return { problems: ['COMMAND_GROUP_BUSY: a PCB write tool owns the open group right now.'] };
   }
+  if (isBeginInFlight(tracked)) return { problems: [BEGIN_IN_FLIGHT] };
   return { problems: [] };
 }
 
 // ── per-action apply ───────────────────────────────────────────────────────
 
 async function applyBegin(call: GroupCall, step: Step): Promise<CommandGroupOutput> {
+  // Same synchronous reservation as internal grouped writers (pcb-command-group.ts), taken
+  // before the native begin is sent; ambiguous failures below replace it with a dangling record.
+  const reservation = reserveGroup(call.pin.pinned.uuid, String(step.args[0]), 'external');
+  if (!reservation) return refuse(call, openGroupProblem(getOpenGroup(call.pin.pinned.uuid)));
   const result = await send(call, step);
-  if (result.kind === 'not_sent') return refuse(call, [describeEditError(result.error, step.path)]);
+  if (result.kind === 'not_sent') {
+    reservation.release();
+    return refuse(call, [describeEditError(result.error, step.path)]);
+  }
   if (result.kind === 'failed') {
     return unknownAfterFailure(call, step, describeEditError(result.error, step.path), true);
   }

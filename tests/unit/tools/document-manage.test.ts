@@ -13,12 +13,16 @@ function setup(handlers: Handlers) {
   const registry = new ToolRegistry();
   registerDocumentManageTools(registry);
   const paths: string[] = [];
+  const guards: Array<Record<string, unknown>> = [];
   const call = vi.fn(async (method: string, params: Record<string, unknown>) => {
     if (method !== 'api.call') throw new Error(`unexpected ${method}`);
-    expect(params).not.toHaveProperty('expectedPcbUuid');
-    expect(params).not.toHaveProperty('expectedSchematicPageUuid');
     const path = String(params.path);
+    if (!path.startsWith('DMT_Board.')) {
+      expect(params).not.toHaveProperty('expectedPcbUuid');
+      expect(params).not.toHaveProperty('expectedSchematicPageUuid');
+    }
     paths.push(path);
+    guards.push({ path, ...params });
     const handler = handlers[path];
     if (!handler) throw Object.assign(new Error('missing'), { code: 'METHOD_NOT_FOUND' });
     return { path, result: handler(params.args as unknown[], params) };
@@ -27,7 +31,7 @@ function setup(handlers: Handlers) {
   const run = (input: Record<string, unknown>) =>
     registry.get(NAME)!.handler(ctx, input) as Promise<Record<string, any>>;
   const writes = () => paths.filter((path) => WRITES.test(path));
-  return { registry, paths, run, writes };
+  return { registry, paths, guards, run, writes };
 }
 
 const common: Handlers = {
@@ -489,5 +493,117 @@ describe('reorder_pages', () => {
       status: 'applied',
       readBack: { order: ['c', 'a', 'b'] },
     });
+  });
+});
+
+describe('board project pin (name-based writes)', () => {
+  const boardDelete = {
+    kind: 'board',
+    action: 'delete',
+    boardName: 'B1',
+    confirmName: 'B1',
+    ...APPLY,
+  } as const;
+
+  it('carries the preflight project and focused document guard into the native write', async () => {
+    const boards = [{ name: 'B1' }, { name: 'B2' }];
+    const { run, guards } = setup({
+      ...common,
+      'DMT_SelectControl.getCurrentDocumentInfo': () => ({
+        documentType: 3,
+        uuid: 'pcb-other',
+        parentProjectUuid: 'proj',
+      }),
+      'DMT_Board.getAllBoardsInfo': () => boards,
+      'DMT_Board.deleteBoard': () => {
+        boards.shift();
+        return true;
+      },
+    });
+    const out = await run(boardDelete);
+    expect(out).toMatchObject({ status: 'applied', writeOutcome: 'applied' });
+    const write = guards.find((g) => g.path === 'DMT_Board.deleteBoard');
+    expect(write).toMatchObject({ expectedProjectUuid: 'proj', expectedPcbUuid: 'pcb-other' });
+  });
+
+  it('refuses with not_attempted when the project changed before the write', async () => {
+    let project = 'proj';
+    const { run, writes } = setup({
+      ...common,
+      'DMT_Project.getCurrentProjectInfo': () => ({ uuid: project }),
+      'DMT_Board.getAllBoardsInfo': () => {
+        project = 'other';
+        return [{ name: 'B1' }];
+      },
+      'DMT_Board.deleteBoard': () => true,
+    });
+    const out = await run(boardDelete);
+    expect(writes()).toEqual([]);
+    expect(out).toMatchObject({
+      writeOutcome: 'not_attempted',
+      errorCode: 'TARGET_PROJECT_MISMATCH',
+    });
+  });
+
+  it('maps an extension guard refusal to not_attempted', async () => {
+    const { run } = setup({
+      ...common,
+      'DMT_SelectControl.getCurrentDocumentInfo': () => ({
+        documentType: 1,
+        uuid: 'page-x',
+        parentProjectUuid: 'proj',
+      }),
+      'DMT_Board.getAllBoardsInfo': () => [{ name: 'B1' }],
+      'DMT_Board.deleteBoard': () => {
+        throw Object.assign(new Error('other project'), { code: 'TARGET_PROJECT_MISMATCH' });
+      },
+    });
+    const out = await run(boardDelete);
+    expect(out).toMatchObject({
+      writeOutcome: 'not_attempted',
+      errorCode: 'TARGET_PROJECT_MISMATCH',
+    });
+  });
+
+  it('refuses when the project is unreadable and warns when no document anchors it', async () => {
+    const unreadable = setup({
+      ...common,
+      'DMT_Project.getCurrentProjectInfo': () => null,
+      'DMT_Board.getAllBoardsInfo': () => [{ name: 'B1' }],
+    });
+    const a = await unreadable.run(boardDelete);
+    expect(a).toMatchObject({ writeOutcome: 'not_attempted', errorCode: 'PROJECT_UNKNOWN' });
+    expect(unreadable.writes()).toEqual([]);
+    const boards = [{ name: 'B1' }];
+    const loose = setup({
+      ...common,
+      'DMT_Board.getAllBoardsInfo': () => boards,
+      'DMT_Board.deleteBoard': () => {
+        boards.pop();
+        return true;
+      },
+    });
+    const b = await loose.run(boardDelete);
+    expect(b.status).toBe('applied');
+    expect(b.warnings.join(' ')).toMatch(/re-check/);
+    const write = loose.guards.find((g) => g.path === 'DMT_Board.deleteBoard');
+    expect(write).not.toHaveProperty('expectedProjectUuid');
+  });
+
+  it('does not trust a read-back taken after the project switched', async () => {
+    let project = 'proj';
+    const boards = [{ name: 'B1' }];
+    const { run } = setup({
+      ...common,
+      'DMT_Project.getCurrentProjectInfo': () => ({ uuid: project }),
+      'DMT_Board.getAllBoardsInfo': () => boards,
+      'DMT_Board.deleteBoard': () => {
+        project = 'other';
+        boards.pop();
+        return true;
+      },
+    });
+    const out = await run(boardDelete);
+    expect(out.writeOutcome).toBe('unknown');
   });
 });

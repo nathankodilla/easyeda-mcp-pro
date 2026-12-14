@@ -317,6 +317,7 @@ describe('PCB auto job and schematic auto-arrange tools (stream F)', () => {
         requested: true,
         pageUuid: 'page-copy',
         verified: true,
+        mutation: 'applied',
         warning: expect.stringMatching(/^BACKUP_DUPLICATES_DESIGNATORS/),
       });
       expect((out.diff as Json).wires).toMatchObject({ before: 1, after: 2, added: ['w2'] });
@@ -337,12 +338,50 @@ describe('PCB auto job and schematic auto-arrange tools (stream F)', () => {
       expect(call?.params.args).toEqual([{ uuids: ['u1'] }]);
     });
 
-    it('does not arrange when the backup cannot be verified', async () => {
+    it('does not arrange when the backup cannot be verified, and reports the copy as unknown', async () => {
       eda.faults.set('DMT_Schematic.copySchematicPage', 'null');
       const out = await arrange({ action: 'route', ...apply });
-      expect(out.writeOutcome).toBe('not_attempted');
-      expect(String((out.errors as string[])[0])).toMatch(/BACKUP_REQUIRED/);
+      expect(out.writeOutcome).toBe('unknown');
+      expect(out.errors).toEqual([
+        expect.stringMatching(/BACKUP_REQUIRED/),
+        expect.stringMatching(/BACKUP_STATE_UNKNOWN/),
+      ]);
+      expect(out.backup).toMatchObject({ mutation: 'unknown', verified: false });
       expect(eda.nativePaths()).not.toContain('SCH_Document.autoRouting');
+    });
+
+    it('reports a timed-out backup copy as unknown (R2 F9)', async () => {
+      eda.faults.set('DMT_Schematic.copySchematicPage', 'timeout');
+      const out = await arrange({ action: 'route', ...apply });
+      expect(out.writeOutcome).toBe('unknown');
+      expect(eda.nativePaths().filter((p) => p.endsWith('copySchematicPage'))).toHaveLength(1);
+      expect(eda.nativePaths()).not.toContain('SCH_Document.autoRouting');
+    });
+
+    it('reports a copied but unverifiable backup as unknown', async () => {
+      eda.pages.delete('page-copy');
+      const copy = vi.fn(() => 'page-ghost');
+      (eda as unknown as { handlers: Record<string, unknown> }).handlers[
+        'DMT_Schematic.copySchematicPage'
+      ] = copy;
+      const out = await arrange({ action: 'route', ...apply });
+      expect(out.writeOutcome).toBe('unknown');
+      expect(out.backup).toMatchObject({ pageUuid: 'page-ghost', mutation: 'unknown' });
+    });
+
+    it('keeps not_attempted when the backup copy was refused before native', async () => {
+      eda.faults.set('DMT_Schematic.copySchematicPage', 'not_found');
+      const out = await arrange({ action: 'route', ...apply });
+      expect(out.writeOutcome).toBe('not_attempted');
+      expect(out.backup).toMatchObject({ mutation: 'none' });
+    });
+
+    it('discloses a verified backup as a partial applied result when arrange is refused', async () => {
+      eda.faults.set('SCH_Document.autoRouting', 'not_found');
+      const out = await arrange({ action: 'route', ...apply });
+      expect(out).toMatchObject({ writeOutcome: 'applied', verified: false });
+      expect(out.backup).toMatchObject({ pageUuid: 'page-copy', mutation: 'applied' });
+      expect((out.errors as string[]).join(' ')).toMatch(/PARTIAL_APPLIED: backup page page-copy/);
     });
 
     it('reports unknown, not not_applied, when native returns false and the partial inventory is unchanged', async () => {

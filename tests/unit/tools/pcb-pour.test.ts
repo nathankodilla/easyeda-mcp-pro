@@ -581,12 +581,33 @@ describe('PCB pour and image tools', () => {
       expect(calls).toHaveLength(0);
     });
 
+    it('reads filePath through the hardened identity-checked reader (R2 F11)', async () => {
+      fs.writeFileSync(path.join(artifactDir, 'swap.png'), png);
+      const real = fs.lstatSync;
+      const spy = vi.spyOn(fs, 'lstatSync').mockImplementation(((p: fs.PathLike, o?: unknown) => {
+        const stats = real(p, o as fs.StatSyncOptions) as fs.BigIntStats;
+        return { ...stats, ino: stats.ino + 1n } as unknown as fs.BigIntStats;
+      }) as typeof fs.lstatSync);
+      try {
+        const out = await imageTool().handler(context, {
+          filePath: 'swap.png',
+          x: 0,
+          y: 0,
+          layer: 3,
+        });
+        expect(out).toMatchObject({ errorCode: 'FILE_UNAVAILABLE', writeOutcome: 'not_attempted' });
+      } finally {
+        spy.mockRestore();
+      }
+      expect(calls).toHaveLength(0);
+    });
+
     it('applies with an inline file ref on the pinned PCB and maps created', async () => {
       bridge(
         () => ({
           outcome: 'created',
           primitiveId: 'img-1',
-          readBack: { x: 100, y: 200, layer: 3 },
+          readBack: { x: 100, y: 200, layer: 3, width: 400 },
           warnings: [],
           persisted: false,
           errors: [],
@@ -630,6 +651,33 @@ describe('PCB pour and image tools', () => {
         primitiveId: 'img-1',
         persisted: false,
       });
+    });
+
+    it('does not verify a created image whose requested size or mirror differ (R2 F10)', async () => {
+      bridge(
+        () => ({
+          outcome: 'created',
+          primitiveId: 'img-1',
+          readBack: { x: 100, y: 200, layer: 3, width: 380, height: 50 },
+          warnings: ['width: requested 400, effective 380.'],
+          persisted: false,
+          errors: [],
+        }),
+        { 'PCB_PrimitiveImage.getAllPrimitiveId': () => [] },
+      );
+      const result = await imageTool().handler(context, {
+        ...imageInput,
+        width: 400,
+        height: 50,
+        mirror: true,
+        mode: 'apply',
+        confirmWrite: true,
+      });
+      expect(result).toMatchObject({ success: false, writeOutcome: 'applied', verified: false });
+      expect(result.errors).toEqual([
+        'READ_BACK_MISMATCH: width is 380, requested 400.',
+        'READ_BACK_FIELD_MISSING: requested mirror was not reported.',
+      ]);
     });
 
     it('reports an unknown outcome with new candidate ids after a timeout', async () => {

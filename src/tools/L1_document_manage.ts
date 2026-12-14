@@ -1,13 +1,16 @@
 import { z } from 'zod';
 import { type EnvConfig } from '../config/env.js';
 import {
+  bridgeErrorCode,
   callNative,
   isBridgeNotSent,
   isBridgeTimeout,
   isNativeUnavailable,
+  isTargetGuardRefusal,
   nativeWriteEnvelope,
   nativeWriteEnvelopeShape,
   nativeWriteModeSchema,
+  type NativeCallOptions,
   type WriteOutcome,
 } from './native-call.js';
 import { type ToolRegistry } from './registry.js';
@@ -364,6 +367,8 @@ interface Context extends Base {
   /** Ordered page records of the target schematic (reorder_pages only). */
   pages?: Rec[];
   warnings: string[];
+  /** Board writes only: extension guard options pinning the write to `projectUuid`. */
+  guard?: NativeCallOptions;
 }
 
 type Check = { code: string; text: string } | undefined;
@@ -505,6 +510,60 @@ function preflightFailure(base: Base, error: unknown): Output {
   );
 }
 
+// ── Board project pin ────────────────────────────────────────────────────────
+// DMT_Board.{modifyBoardName,copyBoard,deleteBoard} address a board by *name* in whatever
+// project is current; the native API takes no project argument. The write is therefore
+// pinned to the project captured at preflight in two layers:
+// 1. When a PCB or schematic page of that project is focused, the call carries
+//    expectedProjectUuid + that document UUID, so the extension guard
+//    (document-target-guard.ts) re-reads the focused document/project right before the
+//    native call and refuses on any change (TARGET_*_MISMATCH -> not_attempted).
+// 2. In every case the current project is re-read immediately before the write and a
+//    mismatch is refused with not_attempted.
+// Residual race (documented, not closable from here): a project switch between the last
+// identity read and the native call itself (inside the extension for layer 1, one bridge
+// round-trip for layer 2 alone) is not detected. The post-write read-back is scoped by
+// re-reading the project after listing; a changed project makes the outcome unknown.
+
+async function boardGuard(ctx: ToolContext, projectUuid: string): Promise<NativeCallOptions> {
+  const info = await callNative(ctx, 'DMT_SelectControl.getCurrentDocumentInfo', [], {
+    maxDepth: 2,
+  }).catch(() => undefined);
+  const guard: NativeCallOptions = { expectedProjectUuid: projectUuid };
+  if (!isRec(info) || info.parentProjectUuid !== projectUuid || !str(info.uuid)) return {};
+  if (info.documentType === 3) return { ...guard, expectedPcbUuid: String(info.uuid) };
+  if (info.documentType === 1) return { ...guard, expectedSchematicPageUuid: String(info.uuid) };
+  return {};
+}
+
+const UNANCHORED_BOARD_WARNING =
+  'No PCB or schematic page of this project is focused, so the board write is pinned to the project only by a re-check just before the write; a project switch inside that window is not detected.';
+
+async function pinBoardProject(ctx: ToolContext, c: Context): Promise<Output | undefined> {
+  if (c.input.kind !== 'board' || c.input.mode !== 'apply') return undefined;
+  if (c.projectUuid === undefined)
+    return rejected(
+      c,
+      'PROJECT_UNKNOWN',
+      'The current project could not be read; a name-based board write cannot be pinned.',
+    );
+  c.guard = await boardGuard(ctx, c.projectUuid);
+  if (c.guard.expectedProjectUuid === undefined) c.warnings.push(UNANCHORED_BOARD_WARNING);
+  return undefined;
+}
+
+async function projectChanged(ctx: ToolContext, c: Context): Promise<Output | undefined> {
+  if (c.input.kind !== 'board') return undefined;
+  const now = await currentProjectUuid(ctx);
+  if (now === c.projectUuid) return undefined;
+  return rejected(
+    c,
+    'TARGET_PROJECT_MISMATCH',
+    `The current project is now ${now ?? 'unreadable'}, not ${String(c.projectUuid)}; board write refused.`,
+    c.warnings,
+  );
+}
+
 async function preflight(ctx: ToolContext, input: Input): Promise<Context | Output> {
   const base: Base = { input, projectUuid: await currentProjectUuid(ctx) };
   let before: Rec[];
@@ -524,7 +583,8 @@ async function preflight(ctx: ToolContext, input: Input): Promise<Context | Outp
   } catch (error) {
     return preflightFailure(c, error);
   }
-  return { ...c, plan: planFor(c) };
+  const unpinned = await pinBoardProject(ctx, c);
+  return unpinned ?? { ...c, plan: planFor(c) };
 }
 
 // ── Apply and verdicts ───────────────────────────────────────────────────────
@@ -547,7 +607,10 @@ async function observe(ctx: ToolContext, c: Context): Promise<Observation> {
     return { ready, ...(pages ? { pages } : {}) };
   }
   const items = await listItems(ctx, KIND_SPECS[c.input.kind].listPath).catch(() => undefined);
-  return { ready, ...(items ? { items } : {}) };
+  // Scope the listing to the preflight project: a listing of another project proves nothing.
+  const sameProject =
+    c.projectUuid === undefined || (await currentProjectUuid(ctx)) === c.projectUuid;
+  return { ready, ...(items && sameProject ? { items } : {}) };
 }
 
 const UNKNOWN_HINT =
@@ -708,22 +771,29 @@ const VERDICTS: Record<Action, (c: Context, attempt: Attempt, obs: Observation) 
   reorder_pages: reorderVerdict,
 };
 
-async function attemptWrite(ctx: ToolContext, plan: NativeCall): Promise<Attempt> {
+async function attemptWrite(ctx: ToolContext, plan: NativeCall, c: Context): Promise<Attempt> {
   try {
-    return { value: await callNative(ctx, plan.path, plan.args, { timeoutMs: WRITE_TIMEOUT_MS }) };
+    const opts = { ...c.guard, timeoutMs: WRITE_TIMEOUT_MS };
+    return { value: await callNative(ctx, plan.path, plan.args, opts) };
   } catch (error) {
     return { error };
   }
 }
 
+function notSentCode(error: unknown): string | undefined {
+  if (isNativeUnavailable(error)) return 'NATIVE_API_UNAVAILABLE';
+  if (isBridgeNotSent(error)) return 'BRIDGE_NOT_SENT';
+  return isTargetGuardRefusal(error) ? bridgeErrorCode(error) : undefined;
+}
+
 async function apply(ctx: ToolContext, c: Context): Promise<Output> {
   const plan = c.plan ?? planFor(c);
-  const attempt = await attemptWrite(ctx, plan);
+  const moved = await projectChanged(ctx, c);
+  if (moved) return moved;
+  const attempt = await attemptWrite(ctx, plan, c);
   const error = attempt.error;
-  if (error !== undefined && (isBridgeNotSent(error) || isNativeUnavailable(error))) {
-    const code = isNativeUnavailable(error) ? 'NATIVE_API_UNAVAILABLE' : 'BRIDGE_NOT_SENT';
-    return rejected(c, code, message(error), c.warnings);
-  }
+  const notSent = error !== undefined ? notSentCode(error) : undefined;
+  if (notSent) return rejected(c, notSent, message(error), c.warnings);
   // One read-back only; a timeout is always unknown, whatever the listing shows.
   const obs = await observe(ctx, c);
   const observed = VERDICTS[c.input.action](c, attempt, obs);

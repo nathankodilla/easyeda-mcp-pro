@@ -667,6 +667,28 @@ describe('easyeda_library_update_source', () => {
     expect(fs.readFileSync(out.backup.filePath, 'utf8')).toBe(BASE);
   });
 
+  it('reads sourcePath through the hardened identity-checked reader (R2 F11)', async () => {
+    const { handlers } = sourceState();
+    const { run, pathsOf } = setup(handlers);
+    const real = fs.lstatSync;
+    const spy = vi.spyOn(fs, 'lstatSync').mockImplementation(((p: fs.PathLike, o?: unknown) => {
+      const stats = real(p, o as fs.StatSyncOptions) as fs.BigIntStats;
+      return { ...stats, ino: stats.ino + 1n } as unknown as fs.BigIntStats;
+    }) as typeof fs.lstatSync);
+    try {
+      const out = await run(UPDATE, {
+        ...target,
+        sourcePath: 'next.efoo',
+        expectedBaseSha256: sha(BASE),
+        ...APPLY,
+      });
+      expect(out.errorCode).toBe('FILE_UNAVAILABLE');
+    } finally {
+      spy.mockRestore();
+    }
+    expect(pathsOf(/updateDocumentSource/)).toEqual([]);
+  });
+
   it('reports false with an unchanged re-read as not_applied', async () => {
     const { handlers } = sourceState();
     const { run } = setup({ ...handlers, 'LIB_Footprint.updateDocumentSource': () => false });

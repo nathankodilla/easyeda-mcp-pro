@@ -60,6 +60,9 @@ const arrangeOutputSchema = nativeOpOutputSchema.extend({
       requested: z.boolean(),
       pageUuid: z.string().optional(),
       verified: z.boolean(),
+      /** Whether copySchematicPage changed the design: none (refused before native),
+       * applied (copy read back) or unknown (timeout, no UUID, or unverifiable copy). */
+      mutation: z.enum(['none', 'applied', 'unknown']).optional(),
       error: z.string().optional(),
       warning: z.string().optional(),
     })
@@ -465,35 +468,85 @@ async function backupPage(ctx: ToolContext, pin: PinnedTargetDocument): Promise<
       timeoutMs: LIST_TIMEOUT_MS,
     });
   } catch (error) {
-    return { requested: true, verified: false, error: describeError(error, 'copySchematicPage') };
-  }
-  if (typeof copied !== 'string' || copied.trim() === '') {
     return {
       requested: true,
       verified: false,
+      mutation: refusedBeforeNative(error) ? 'none' : 'unknown',
+      error: describeError(error, 'copySchematicPage'),
+    };
+  }
+  if (typeof copied !== 'string' || copied.trim() === '') {
+    // No UUID is not proof that no page was created: the copy state is unknown.
+    return {
+      requested: true,
+      verified: false,
+      mutation: 'unknown',
       error: 'BACKUP_FAILED: copySchematicPage returned no page UUID.',
     };
   }
+  return verifyBackup(ctx, pin, copied);
+}
+
+async function verifyBackup(
+  ctx: ToolContext,
+  pin: PinnedTargetDocument,
+  copied: string,
+): Promise<Backup> {
+  let error: string | undefined;
   try {
     const info = await pinnedCall(ctx, pin, 'DMT_Schematic.getSchematicPageInfo', [copied]);
-    const ok = isRecord(info) && info.uuid === copied;
-    return {
-      requested: true,
-      pageUuid: copied,
-      verified: ok,
-      ...(ok ? {} : { error: 'BACKUP_UNVERIFIED: the copied page could not be read back.' }),
-      warning: BACKUP_PAGE_WARNING,
-    };
-  } catch (error) {
-    return {
-      requested: true,
-      pageUuid: copied,
-      verified: false,
-      error: describeError(error, 'getSchematicPageInfo'),
-      warning: BACKUP_PAGE_WARNING,
-    };
+    if (!isRecord(info) || info.uuid !== copied)
+      error = 'BACKUP_UNVERIFIED: the copied page could not be read back.';
+  } catch (caught) {
+    error = describeError(caught, 'getSchematicPageInfo');
   }
+  return {
+    requested: true,
+    pageUuid: copied,
+    verified: error === undefined,
+    mutation: error === undefined ? 'applied' : 'unknown',
+    ...(error !== undefined ? { error } : {}),
+    warning: BACKUP_PAGE_WARNING,
+  };
 }
+
+/** A backup that was required but not verified: refuse, or unknown if a copy may exist. */
+function backupFailure(frame: OpFrame, backup: Backup): ArrangeOutput {
+  const reason = `BACKUP_REQUIRED: ${backup.error ?? 'backup unverified'} Arrange not attempted.`;
+  if (backup.mutation === 'none') return { ...refuseOp(frame, [reason]), backup };
+  return {
+    ...buildOpOutput(frame, [], {
+      writeOutcome: 'unknown',
+      readBack: { backup },
+      errors: [
+        reason,
+        'BACKUP_STATE_UNKNOWN: copySchematicPage may have created a duplicate page in this ' +
+          'schematic; list the pages before any retry. It was not retried.',
+      ],
+    }),
+    backup,
+  };
+}
+
+/** A verified backup copy is a design change even when the arrange step was refused. */
+function withBackupMutation(
+  backup: Backup,
+  outcome: { writeOutcome: WriteOutcomeValue; verified: boolean },
+  errors: string[],
+): { writeOutcome: WriteOutcomeValue; verified: boolean; errors: string[] } {
+  if (backup.mutation !== 'applied' || outcome.writeOutcome !== 'not_attempted')
+    return { ...outcome, errors };
+  return {
+    writeOutcome: 'applied',
+    verified: false,
+    errors: [
+      ...errors,
+      `PARTIAL_APPLIED: backup page ${backup.pageUuid ?? ''} was created; the arrange step was not attempted.`,
+    ],
+  };
+}
+
+type WriteOutcomeValue = 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
 
 /** copySchematicPage(page) without a target copies into the SAME schematic (d.ts 2725). */
 const BACKUP_PAGE_WARNING =
@@ -514,7 +567,7 @@ function arrangeOutcome(
   run: ArrangeRun,
   before: SchematicInventory,
   after: SchematicInventory | undefined,
-): { writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown'; verified: boolean } {
+): { writeOutcome: WriteOutcomeValue; verified: boolean } {
   if (run.error !== undefined) {
     return {
       writeOutcome: refusedBeforeNative(run.error) ? 'not_attempted' : 'unknown',
@@ -570,17 +623,10 @@ async function applyArrange(
   pin: PinnedTargetDocument,
   before: SchematicInventory,
 ): Promise<ArrangeOutput> {
-  const backup = input.backupPage
+  const backup: Backup = input.backupPage
     ? await backupPage(ctx, pin)
     : { requested: false, verified: false };
-  if (input.backupPage && !backup.verified) {
-    return {
-      ...refuseOp(frame, [
-        `BACKUP_REQUIRED: ${backup.error ?? 'backup unverified'} Arrange not attempted.`,
-      ]),
-      backup,
-    };
-  }
+  if (input.backupPage && !backup.verified) return backupFailure(frame, backup);
   const step = arrangeStep(input);
   const run: ArrangeRun = {};
   try {
@@ -597,13 +643,12 @@ async function applyArrange(
   const outcome = arrangeOutcome(run, before, after.state);
   return {
     ...buildOpOutput(frame, [], {
-      ...outcome,
+      ...withBackupMutation(backup, outcome, arrangeErrors(step, run, outcome, after.error)),
       readBack: {
         before: summarizeInventory(before),
         ...(after.state ? { after: summarizeInventory(after.state) } : {}),
         result: run.result ?? null,
       },
-      errors: arrangeErrors(step, run, outcome, after.error),
     }),
     backup,
     ...(after.state ? { diff: inventoryDiff(before, after.state) } : {}),

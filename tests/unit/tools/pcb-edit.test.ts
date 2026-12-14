@@ -14,6 +14,7 @@ import {
   getOpenGroup,
   markDangling,
   resetPcbCommandGroupsForTests,
+  runInPcbCommandGroup,
 } from '../../../src/tools/pcb-command-group.js';
 import type { ToolContext } from '../../../src/tools/types.js';
 import { FakePcb, PCB_UUID, contextFor, type Json } from './pcb-edit-fake.js';
@@ -759,6 +760,36 @@ describe('PCB edit tools', () => {
       markDangling(PCB_UUID, 'test');
       const refused = await run(name, { ...APPLY, action: 'redo_last' });
       expect((refused.errors as string[])[0]).toContain('COMMAND_GROUP_DANGLING');
+    });
+
+    it('reserves synchronously so concurrent begins issue one native begin (R2 F7)', async () => {
+      const [a, b] = await Promise.all([
+        run(name, { ...APPLY, action: 'begin', name: 'a' }),
+        run(name, { ...APPLY, action: 'begin', name: 'b' }),
+      ]);
+      const begins = pcb.calls.filter((c) => c.path === 'PCB_Document.beginCommandGroup');
+      expect(begins).toHaveLength(1);
+      const outcomes = [a.writeOutcome, b.writeOutcome].sort();
+      expect(outcomes).toEqual(['applied', 'not_attempted']);
+      expect(getOpenGroup(PCB_UUID)).toMatchObject({ groupId: 'g1', owner: 'external' });
+    });
+
+    it('refuses an internal grouped writer while an explicit begin is in flight', async () => {
+      const begin = run(name, { ...APPLY, action: 'begin', name: 'explicit' });
+      // Let the tool pass its pin reads and issue the native begin.
+      for (let i = 0; i < 50 && !pcb.calls.some((c) => c.path.endsWith('beginCommandGroup')); i++)
+        await Promise.resolve();
+      expect(getOpenGroup(PCB_UUID)).toMatchObject({ owner: 'external', state: 'open' });
+      const internal = runInPcbCommandGroup(ctx, 'writer', { pcbUuid: PCB_UUID }, async () => 1);
+      await expect(internal).rejects.toMatchObject({ code: 'COMMAND_GROUP_BUSY' });
+      await expect(begin).resolves.toMatchObject({ writeOutcome: 'applied' });
+      expect(pcb.calls.filter((c) => c.path.endsWith('beginCommandGroup'))).toHaveLength(1);
+    });
+
+    it('releases the reservation when begin was not sent', async () => {
+      pcb.faults.set('PCB_Document.beginCommandGroup', 'not_connected');
+      const out = await run(name, { ...APPLY, action: 'begin' });
+      expect(out).toMatchObject({ writeOutcome: 'not_attempted', trackedGroup: null });
     });
 
     it('requires confirmWrite for apply', async () => {
