@@ -36,6 +36,19 @@ interface DesignFileSpec {
 }
 
 const IPC2581_OEM_NUMBERS = ['Device', 'Manufacturer Part', 'Supplier Part', 'Comment'];
+const SHELL_FORMATS = ['stl', 'step', 'obj'];
+const p = 'PCB_ManufactureData.';
+
+/** Image size in pixels: native maximum 4096; anything else falls back to native default. */
+function pixels(value: unknown): number | undefined {
+  return Number.isInteger(value) && (value as number) >= 1 && (value as number) <= 4096
+    ? (value as number)
+    : undefined;
+}
+
+function pcbFile(method: string, fallbackFileName: string): DesignFileSpec {
+  return { documentType: PCB_DOCUMENT, method: p + method, fallbackFileName, args: (f) => [f] };
+}
 
 /**
  * Reviewed allowlist of documented (beta) manufacture-data file exports. Only these
@@ -86,6 +99,38 @@ export const DESIGN_FILE_SPECS: Readonly<Record<string, DesignFileSpec>> = {
     fallbackFileName: 'schematic.svg',
     args: (fileName) => [fileName],
   },
+  dxf: pcbFile('getDxfFile', 'board.dxf'),
+  pcb_png: {
+    documentType: PCB_DOCUMENT,
+    method: p + 'getPngFile',
+    fallbackFileName: 'board.png',
+    args: (fileName, params) => [fileName, pixels(params.width), pixels(params.height)],
+  },
+  schematic_png: {
+    documentType: SCHEMATIC_DOCUMENT,
+    method: 'SCH_ManufactureData.getPngFile',
+    fallbackFileName: 'schematic.png',
+    args: (fileName, params) => {
+      const width = pixels(params.width);
+      const height = pixels(params.height);
+      if (!width && !height) return [fileName];
+      return [fileName, { ...(width ? { width } : {}), ...(height ? { height } : {}) }];
+    },
+  },
+  altium: pcbFile('getAltiumDesignerFile', 'altium.zip'),
+  flying_probe: pcbFile('getFlyingProbeTestFile', 'flying-probe.zip'),
+  idx: pcbFile('getIdxFile', 'board.idx'),
+  shell_3d: {
+    documentType: PCB_DOCUMENT,
+    method: p + 'get3DShellFile',
+    fallbackFileName: 'shell.step',
+    args: (fileName, params) => [
+      fileName,
+      SHELL_FORMATS.includes(params.shellFormat as string) ? params.shellFormat : 'step',
+    ],
+  },
+  autoroute_json: pcbFile('getAutoRouteJsonFile', 'autoroute.json'),
+  autolayout_json: pcbFile('getAutoLayoutJsonFile', 'autolayout.json'),
 };
 
 /** getIpc2581CFile documents a 2-byte empty file (no error) on failure; treat tiny files as failures. */
@@ -108,8 +153,6 @@ export function createExportOperations({
     }
     return projectId;
   }
-
-  const p = 'PCB_ManufactureData.';
 
   async function exportFile(
     paths: string[],

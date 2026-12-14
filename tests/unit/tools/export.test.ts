@@ -665,9 +665,11 @@ describe('Export Tools', () => {
         config: { ...context.config, MCP_BRIDGE_BACKEND: 'remote_relay' },
       }) as unknown as ToolContext;
 
-    it('is an experimental artifact-write tool (beta native APIs)', () => {
+    it('is a full-profile artifact-write tool (beta native APIs)', () => {
       const tool = registry.get('easyeda_export_design_file');
-      expect(tool?.profile).toBe('experimental');
+      expect(tool?.profile).toBe('full');
+      expect(tool?.group).toBe('export');
+      expect(tool?.risk).toBe('low');
       expect(tool?.sideEffect).toBe('artifact-write');
       expect(tool?.confirmWrite).toBe(false);
     });
@@ -714,6 +716,57 @@ describe('Export Tools', () => {
         oemNumber: 'Supplier Part',
       });
       expect(result?.file_path).toBe(path.join(tmpArtifactDir, 'proj-123-ipc2581.xml'));
+    });
+
+    it('passes PNG size options only when given and saves the validated PNG', async () => {
+      const png = Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+        Buffer.alloc(8),
+      ]);
+      bridgeCall.mockResolvedValue({ base64: png.toString('base64') });
+
+      const result = await run({ projectId: 'proj-123', kind: 'pcb_png', width: 2048 });
+
+      expect(bridgeCall.mock.calls[0][1]).toEqual({
+        projectId: 'proj-123',
+        kind: 'pcb_png',
+        fileName: 'proj-123-pcb_png',
+        unit: 'mm',
+        oemNumber: 'Manufacturer Part',
+        width: 2048,
+      });
+      expect(result).toMatchObject({ exported: true, mime_type: 'image/png' });
+      expect(result?.file_path).toBe(path.join(tmpArtifactDir, 'proj-123-pcb_png.png'));
+    });
+
+    it('passes the 3D shell format and saves a STEP shell', async () => {
+      bridgeCall.mockResolvedValue({ base64: b64('ISO-10303-21;\nHEADER;\n') });
+
+      const result = await run({ projectId: 'proj-123', kind: 'shell_3d', shellFormat: 'step' });
+
+      expect(bridgeCall.mock.calls[0][1]).toMatchObject({ kind: 'shell_3d', shellFormat: 'step' });
+      expect(result?.file_path).toBe(path.join(tmpArtifactDir, 'proj-123-shell_3d.step'));
+    });
+
+    it('rejects an autorouter JSON payload that is not JSON', async () => {
+      bridgeCall.mockResolvedValue({ base64: b64('<html>error</html>') });
+
+      const result = await run({ projectId: 'proj-123', kind: 'autoroute_json' });
+
+      expect(result).toMatchObject({ exported: false, not_available: true });
+    });
+
+    it('bounds the PNG size options at the schema boundary', () => {
+      const tool = registry.get('easyeda_export_design_file')!;
+      for (const width of [0, 4097, 1.5]) {
+        expect(tool.inputSchema.safeParse({ projectId: 'p', kind: 'pcb_png', width }).success).toBe(
+          false,
+        );
+      }
+      expect(
+        tool.inputSchema.safeParse({ projectId: 'p', kind: 'shell_3d', shellFormat: 'iges' })
+          .success,
+      ).toBe(false);
     });
 
     it('saves a multi-page schematic SVG archive with a .zip extension', async () => {

@@ -1,11 +1,355 @@
+import { z } from 'zod';
 import { type EnvConfig } from '../config/env.js';
+import { newIds } from '../pcb-layout/auto-job-plan.js';
+import { nativePrimitiveId, nativeState, type WriteOutcome } from './native-call.js';
+import { type PinnedTargetDocument } from './native-call-target.js';
+import {
+  applyGate,
+  buildOpOutput,
+  confirmField,
+  describeError,
+  invalidResult,
+  isPinned,
+  modeField,
+  nativeOpOutputSchema,
+  pinOrRefuse,
+  pinnedCall,
+  refuseOp,
+  refusedBeforeNative,
+  type NativeOpOutput,
+  type OpFrame,
+} from './native-op-runner.js';
 import { type ToolRegistry } from './registry.js';
+import { type ToolContext, type ToolDefinition } from './types.js';
 
-// Stream F: schematic_connectors
+const CREATE_TIMEOUT_MS = 30_000;
+
+const nullableText = z.string().trim().min(1).max(64).optional();
+
+const connectorInput = z.object({
+  mode: modeField,
+  kind: z.enum(['off_page', 'short_circuit_flag', 'generic_port']),
+  x: z.number().finite().describe('Schematic X (native units, passed through unconverted).'),
+  y: z.number().finite().describe('Schematic Y (native units, passed through unconverted).'),
+  rotation: z
+    .union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)])
+    .optional()
+    .describe('Rotation in degrees; native default when omitted.'),
+  mirror: z.boolean().optional().describe('off_page / short_circuit_flag only.'),
+  direction: z.enum(['IN', 'OUT', 'BI']).optional().describe('off_page: connector direction.'),
+  net: z
+    .string()
+    .trim()
+    .min(1)
+    .max(256)
+    .optional()
+    .describe('off_page: net name (same name on other pages connects).'),
+  value: z.string().trim().min(1).max(256).optional().describe('generic_port: net name.'),
+  width: z.number().positive().optional().describe('generic_port: width.'),
+  height: z.number().positive().optional().describe('generic_port: height.'),
+  ioType: z.enum(['unspecified', 'input', 'output', 'bidirectional']).optional(),
+  harnessType: z.string().trim().max(64).optional(),
+  strokeWidth: z.number().positive().optional(),
+  strokeStyle: z.enum(['solid', 'dashed', 'dotted', 'dotdashed']).optional(),
+  strokeColor: nullableText,
+  fillColor: nullableText,
+  fontColor: nullableText,
+  fontFamily: nullableText,
+  fontSize: z.number().positive().optional(),
+  textAlign: z.enum(['left', 'center', 'right']).optional(),
+  confirmWrite: confirmField,
+});
+type ConnectorInput = z.infer<typeof connectorInput>;
+
+interface ConnectorSpec {
+  /** Native class whose get / getAllPrimitiveId reads the created primitive back. */
+  readClass: string;
+  listArgs: unknown[];
+  create: string;
+  args: (input: ConnectorInput) => unknown[];
+  validate: (input: ConnectorInput) => string[];
+  /** Expected read-back state fields beyond X/Y. */
+  expected: (input: ConnectorInput) => Record<string, unknown>;
+}
+
+function placementArgs(input: ConnectorInput): unknown[] {
+  // An omitted middle argument would reach native as JSON null; send 0 when mirror is set.
+  if (input.mirror !== undefined) return [input.rotation ?? 0, input.mirror];
+  return input.rotation !== undefined ? [input.rotation] : [];
+}
+
+const GENERIC_PORT_OPTIONALS = [
+  'width',
+  'height',
+  'ioType',
+  'harnessType',
+  'strokeWidth',
+  'strokeStyle',
+  'strokeColor',
+  'fillColor',
+  'fontColor',
+  'fontFamily',
+  'fontSize',
+  'textAlign',
+] as const;
+
+/** SCH_PrimitiveGenericPort.create: null means "native default" for each optional. */
+function genericPortArgs(input: ConnectorInput): unknown[] {
+  const optionals = GENERIC_PORT_OPTIONALS.map((key) => input[key] ?? null);
+  let end = optionals.length;
+  while (end > 0 && optionals[end - 1] === null) end -= 1;
+  const tail = optionals.slice(0, end);
+  const rotation = input.rotation ?? (tail.length > 0 ? 0 : undefined);
+  return [input.x, input.y, input.value, ...(rotation !== undefined ? [rotation] : []), ...tail];
+}
+
+function notFor(input: ConnectorInput, keys: readonly (keyof ConnectorInput)[]): string[] {
+  const given = keys.filter((key) => input[key] !== undefined);
+  return given.length > 0
+    ? [`UNSUPPORTED_FIELDS: ${given.join(', ')} do not apply to ${input.kind}.`]
+    : [];
+}
+
+const SPECS: Record<ConnectorInput['kind'], ConnectorSpec> = {
+  off_page: {
+    readClass: 'SCH_PrimitiveComponent',
+    listArgs: ['offPageConnector', false],
+    create: 'SCH_PrimitiveComponent.createOffPageConnector',
+    args: (i) => [i.direction, i.net, i.x, i.y, ...placementArgs(i)],
+    validate: (i) => [
+      ...(i.direction === undefined ? ['DIRECTION_REQUIRED: off_page needs direction.'] : []),
+      ...(i.net === undefined ? ['NET_REQUIRED: off_page needs net.'] : []),
+      ...notFor(i, ['value', ...GENERIC_PORT_OPTIONALS]),
+    ],
+    expected: (i) => ({ ComponentType: 'offPageConnector', Net: i.net }),
+  },
+  short_circuit_flag: {
+    readClass: 'SCH_PrimitiveComponent',
+    listArgs: ['short_symbol', false],
+    create: 'SCH_PrimitiveComponent.createShortCircuitFlag',
+    args: (i) => [i.x, i.y, ...placementArgs(i)],
+    validate: (i) => notFor(i, ['direction', 'net', 'value', ...GENERIC_PORT_OPTIONALS]),
+    expected: () => ({ ComponentType: 'short_symbol' }),
+  },
+  generic_port: {
+    readClass: 'SCH_PrimitiveGenericPort',
+    listArgs: [],
+    create: 'SCH_PrimitiveGenericPort.create',
+    args: genericPortArgs,
+    validate: (i) => [
+      ...(i.value === undefined ? ['VALUE_REQUIRED: generic_port needs value.'] : []),
+      ...notFor(i, ['direction', 'net', 'mirror']),
+    ],
+    expected: (i) => ({ Value: i.value }),
+  },
+};
+
+async function listIds(
+  ctx: ToolContext,
+  pin: PinnedTargetDocument,
+  spec: ConnectorSpec,
+): Promise<string[]> {
+  const path = `${spec.readClass}.getAllPrimitiveId`;
+  const ids = await pinnedCall(ctx, pin, path, spec.listArgs);
+  if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) throw invalidResult(path);
+  return ids as string[];
+}
+
+const COORD_TOLERANCE = 1e-6;
+
+function stateMismatches(
+  state: Record<string, unknown> | undefined,
+  input: ConnectorInput,
+  spec: ConnectorSpec,
+): { problems: string[]; warnings: string[] } {
+  if (!state) return { problems: ['created primitive could not be read back.'], warnings: [] };
+  const problems: string[] = [];
+  const warnings: string[] = [];
+  for (const [axis, want] of [
+    ['X', input.x],
+    ['Y', input.y],
+  ] as const) {
+    const got = state[axis];
+    if (typeof got !== 'number' || Math.abs(got - want) > COORD_TOLERANCE) {
+      problems.push(`${axis} is ${String(got)}, expected ${want}.`);
+    }
+  }
+  for (const [key, want] of Object.entries(spec.expected(input))) {
+    if (state[key] === undefined) warnings.push(`READ_BACK_FIELD_MISSING: ${key} not reported.`);
+    else if (state[key] !== want)
+      problems.push(`${key} is ${String(state[key])}, expected ${String(want)}.`);
+  }
+  return { problems, warnings };
+}
+
+interface CreateRun {
+  result?: unknown;
+  error?: unknown;
+}
+
+async function readCreated(
+  ctx: ToolContext,
+  pin: PinnedTargetDocument,
+  spec: ConnectorSpec,
+  id: string,
+): Promise<{ state?: Record<string, unknown>; error?: string }> {
+  try {
+    return { state: nativeState(await pinnedCall(ctx, pin, `${spec.readClass}.get`, [id])) };
+  } catch (error) {
+    return { error: describeError(error, `${spec.readClass}.get`) };
+  }
+}
+
+async function verifyCreated(
+  ctx: ToolContext,
+  frame: OpFrame,
+  input: ConnectorInput,
+  pin: PinnedTargetDocument,
+  id: string,
+): Promise<NativeOpOutput> {
+  const spec = SPECS[input.kind];
+  const read = await readCreated(ctx, pin, spec, id);
+  if (read.error) {
+    return buildOpOutput(frame, [], {
+      writeOutcome: 'applied',
+      verified: false,
+      readBack: { primitiveId: id },
+      errors: [`READ_BACK_FAILED: ${read.error} Native returned primitive ${id}.`],
+    });
+  }
+  const { problems, warnings } = stateMismatches(read.state, input, spec);
+  return buildOpOutput(
+    frame,
+    [],
+    {
+      writeOutcome: problems.length === 0 ? 'applied' : 'unknown',
+      verified: problems.length === 0,
+      readBack: { primitiveId: id, state: read.state ?? null },
+      errors: problems.map((p) => `READ_BACK_MISMATCH: ${p}`),
+    },
+    warnings,
+  );
+}
+
+/** No id from native (or a throw): one id-list read decides not_applied vs unknown. */
+async function unresolvedCreate(
+  ctx: ToolContext,
+  frame: OpFrame,
+  spec: ConnectorSpec,
+  pin: PinnedTargetDocument,
+  before: string[],
+  run: CreateRun,
+): Promise<NativeOpOutput> {
+  const errors = [
+    run.error !== undefined
+      ? describeError(run.error, spec.create)
+      : `NATIVE_REJECTED: ${spec.create} returned ${JSON.stringify(run.result) ?? 'undefined'}.`,
+  ];
+  if (run.error !== undefined && refusedBeforeNative(run.error)) {
+    return buildOpOutput(frame, [], { writeOutcome: 'not_attempted', errors });
+  }
+  let after: string[] | undefined;
+  try {
+    after = await listIds(ctx, pin, spec);
+  } catch (error) {
+    errors.push(describeError(error, 'read-back'));
+  }
+  const added = after ? newIds(before, after) : [];
+  const unchanged = after !== undefined && added.length === 0 && after.length === before.length;
+  const writeOutcome: WriteOutcome =
+    run.error === undefined && unchanged ? 'not_applied' : 'unknown';
+  return buildOpOutput(frame, [], {
+    writeOutcome,
+    readBack: {
+      beforeCount: before.length,
+      ...(after ? { afterCount: after.length, newIds: added } : {}),
+    },
+    errors,
+  });
+}
+
+async function applyCreate(
+  ctx: ToolContext,
+  frame: OpFrame,
+  input: ConnectorInput,
+  pin: PinnedTargetDocument,
+  before: string[],
+): Promise<NativeOpOutput> {
+  const spec = SPECS[input.kind];
+  const run: CreateRun = {};
+  try {
+    run.result = await pinnedCall(ctx, pin, spec.create, spec.args(input), {
+      timeoutMs: CREATE_TIMEOUT_MS,
+    });
+  } catch (error) {
+    run.error = error;
+  }
+  const id = run.error === undefined ? nativePrimitiveId(run.result) : undefined;
+  return id !== undefined
+    ? verifyCreated(ctx, frame, input, pin, id)
+    : unresolvedCreate(ctx, frame, spec, pin, before, run);
+}
+
+async function runConnector(
+  ctx: ToolContext,
+  input: ConnectorInput,
+  raw: unknown,
+): Promise<NativeOpOutput> {
+  const spec = SPECS[input.kind];
+  const frame: OpFrame = {
+    action: input.kind,
+    mode: input.mode,
+    plan: [{ path: spec.create, args: spec.args(input) }],
+  };
+  const problems = [...spec.validate(input), ...applyGate(input.mode, input.confirmWrite)];
+  if (problems.length > 0) return refuseOp(frame, problems);
+  const pinned = await pinOrRefuse(ctx, raw, 'schematic', frame);
+  if (!isPinned(pinned)) return pinned;
+  frame.pin = pinned;
+  let before: string[];
+  try {
+    before = await listIds(ctx, pinned, spec);
+  } catch (error) {
+    return refuseOp(frame, [describeError(error, 'pre-write id list')]);
+  }
+  if (input.mode === 'preview') {
+    return buildOpOutput(frame, [], {
+      writeOutcome: 'not_attempted',
+      readBack: { beforeCount: before.length },
+    });
+  }
+  return applyCreate(ctx, frame, input, pinned, before);
+}
+
 /** Schematic off-page connector, short-circuit flag and port tools. */
 export function registerSchematicConnectorTools(
-  _registry: Pick<ToolRegistry, 'register'>,
+  registry: Pick<ToolRegistry, 'register'>,
   _config?: EnvConfig,
 ): void {
-  // Tools are added by the owning implementation stream.
+  const definition: ToolDefinition<typeof connectorInput, typeof nativeOpOutputSchema> = {
+    name: 'easyeda_schematic_add_connector',
+    title: 'Add a schematic connector',
+    description:
+      'Preview or add an off-page connector (alpha API), a short-circuit flag or a generic net ' +
+      'port to the pinned schematic page. Coordinates pass through unconverted. Apply needs ' +
+      'confirmWrite and reads the created primitive back by id.',
+    profile: 'full',
+    evidence: ['pro-api-types', 'inferred'],
+    risk: 'medium',
+    sideEffect: 'design-mutation',
+    confirmWrite: true,
+    confirmationPolicy: 'apply-mode',
+    group: 'schematic',
+    version: '1.0.0',
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema: connectorInput,
+    outputSchema: nativeOpOutputSchema,
+    handler: async (ctx, input) => runConnector(ctx, connectorInput.parse(input), input),
+  };
+  registry.register(definition);
 }

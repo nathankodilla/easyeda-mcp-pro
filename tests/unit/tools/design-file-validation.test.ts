@@ -123,6 +123,71 @@ describe('validateDesignFile', () => {
   });
 });
 
+const PNG = Buffer.concat([
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+  Buffer.from([0, 0, 0, 13]),
+]);
+const CFB = Buffer.concat([
+  Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]),
+  Buffer.alloc(32),
+]);
+const DXF = '  0\nSECTION\n  2\nHEADER\n  0\nENDSEC\n  0\nEOF\n';
+
+function binaryStl(triangles: number): Buffer {
+  const buffer = Buffer.alloc(84 + triangles * 50);
+  buffer.writeUInt32LE(triangles, 80);
+  return buffer;
+}
+
+describe('validateDesignFile (round-2 kinds)', () => {
+  it.each<[DesignFileKind, Buffer, string, string]>([
+    ['dxf', Buffer.from(DXF), 'dxf', 'image/vnd.dxf'],
+    ['dxf', Buffer.from(DXF.replace(/\n/g, '\r\n')), 'dxf', 'image/vnd.dxf'],
+    [
+      'dxf',
+      Buffer.concat([Buffer.from('AutoCAD Binary DXF\r\n\x1a\x00', 'latin1'), Buffer.alloc(8)]),
+      'dxf',
+      'image/vnd.dxf',
+    ],
+    ['dxf', zip(['Top.dxf', 'BoardOutline.DXF']), 'zip', 'application/zip'],
+    ['pcb_png', PNG, 'png', 'image/png'],
+    ['schematic_png', PNG, 'png', 'image/png'],
+    ['schematic_png', zip(['P1.png', 'P2.PNG']), 'zip', 'application/zip'],
+    ['altium', zip(['Board.PcbDoc', 'Sheet.SchDoc']), 'zip', 'application/zip'],
+    ['altium', CFB, 'PcbDoc', 'application/octet-stream'],
+    ['flying_probe', zip(['probe.txt']), 'zip', 'application/zip'],
+    ['flying_probe', Buffer.from('Net,X,Y\nGND,1,2\n'), 'txt', 'text/plain'],
+    ['idx', Buffer.from('<?xml version="1.0"?><EDMDDataSet/>'), 'idx', 'application/xml'],
+    ['idx', zip(['board.idx']), 'zip', 'application/zip'],
+    ['shell_3d', Buffer.from('ISO-10303-21;\nHEADER;\n'), 'step', 'model/step'],
+    ['shell_3d', Buffer.from('solid shell\n facet normal 0 0 1\nendsolid\n'), 'stl', 'model/stl'],
+    ['shell_3d', binaryStl(2), 'stl', 'model/stl'],
+    ['shell_3d', Buffer.from('# shell\nv 0 0 0\nv 1 0 0\nf 1 2 1\n'), 'obj', 'model/obj'],
+    ['shell_3d', zip(['shell.step']), 'zip', 'application/zip'],
+    ['autoroute_json', Buffer.from('{"nets":[]}'), 'json', 'application/json'],
+    ['autolayout_json', Buffer.from('\uFEFF[{"designator":"U1"}]'), 'json', 'application/json'],
+  ])('accepts a well-formed %s payload', (kind, buffer, extension, mimeType) => {
+    expect(validateDesignFile(kind, buffer)).toEqual({ ok: true, format: { extension, mimeType } });
+  });
+
+  it.each<[string, DesignFileKind, Buffer]>([
+    ['DXF without EOF', 'dxf', Buffer.from('  0\nSECTION\n  2\nHEADER\n')],
+    ['DXF ZIP with foreign entry', 'dxf', zip(['Top.dxf', 'notes.txt'])],
+    ['text as PCB PNG', 'pcb_png', Buffer.from('not an image')],
+    ['ZIP as PCB PNG', 'pcb_png', zip(['a.png'])],
+    ['schematic PNG ZIP with SVG', 'schematic_png', zip(['P1.png', 'P2.svg'])],
+    ['plain text as Altium', 'altium', Buffer.from('|RECORD=Board')],
+    ['binary as flying probe', 'flying_probe', Buffer.from([0x00, 0x01, 0x02, 0x03])],
+    ['JSON as IDX', 'idx', Buffer.from('{"a":1}')],
+    ['binary STL with wrong length', 'shell_3d', binaryStl(2).subarray(0, -1)],
+    ['plain text as 3D shell', 'shell_3d', Buffer.from('hello world')],
+    ['invalid JSON', 'autoroute_json', Buffer.from('{"nets":')],
+    ['JSON scalar', 'autolayout_json', Buffer.from('42')],
+  ])('rejects %s', (_label, kind, buffer) => {
+    expect(validateDesignFile(kind, buffer).ok).toBe(false);
+  });
+});
+
 describe('decodeText', () => {
   it('decodes UTF-8 (with BOM) and UTF-16 with BOMs', () => {
     expect(decodeText(Buffer.from('\uFEFFabc'))).toBe('abc');

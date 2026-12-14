@@ -1,0 +1,226 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { ToolRegistry } from '../../../src/tools/registry.js';
+import { registerSchematicConnectorTools } from '../../../src/tools/L1_schematic_connectors.js';
+import type { ToolContext } from '../../../src/tools/types.js';
+
+type Json = Record<string, unknown>;
+type Fault = 'timeout' | 'undefined' | 'unavailable' | 'shifted' | 'guard';
+
+/** Stand-in for SCH_PrimitiveComponent / SCH_PrimitiveGenericPort behind api.call. */
+class FakePage {
+  focused: Json = { uuid: 'page-1', documentType: 1, parentProjectUuid: 'proj-1' };
+  components: Record<string, Json> = {
+    existing: { ComponentType: 'offPageConnector', X: 0, Y: 0 },
+  };
+  ports: Record<string, Json> = {};
+  next = 1;
+  faults = new Map<string, Fault>();
+  calls: Array<{ path: string; args: unknown[]; params: Json; timeoutMs?: number }> = [];
+
+  private create(store: Record<string, Json>, state: Json): Json {
+    const id = `p${this.next++}`;
+    store[id] = { ...state, PrimitiveId: id };
+    return { state: store[id] };
+  }
+
+  private ids(store: Record<string, Json>, type?: unknown): string[] {
+    return Object.keys(store).filter(
+      (id) => type === undefined || store[id]!.ComponentType === type,
+    );
+  }
+
+  private readonly handlers: Record<string, (args: unknown[]) => unknown> = {
+    'DMT_SelectControl.getCurrentDocumentInfo': () => this.focused,
+    'SCH_PrimitiveComponent.getAllPrimitiveId': ([type]) => this.ids(this.components, type),
+    'SCH_PrimitiveGenericPort.getAllPrimitiveId': () => this.ids(this.ports),
+    'SCH_PrimitiveComponent.get': ([id]) => {
+      const state = this.components[id as string];
+      return state ? { state } : null;
+    },
+    'SCH_PrimitiveGenericPort.get': ([id]) => {
+      const state = this.ports[id as string];
+      return state ? { state } : null;
+    },
+    'SCH_PrimitiveComponent.createOffPageConnector': ([direction, net, x, y]) =>
+      this.create(this.components, {
+        ComponentType: 'offPageConnector',
+        Net: net,
+        X: x,
+        Y: y,
+        direction,
+      }),
+    'SCH_PrimitiveComponent.createShortCircuitFlag': ([x, y]) =>
+      this.create(this.components, { ComponentType: 'short_symbol', X: x, Y: y }),
+    'SCH_PrimitiveGenericPort.create': ([x, y, value]) =>
+      this.create(this.ports, { X: x, Y: y, Value: value }),
+  };
+
+  call(path: string, args: unknown[]): unknown {
+    const fault = this.faults.get(path);
+    if (fault === 'timeout') {
+      if (path.includes('create')) this.handlers[path]!(args);
+      throw Object.assign(new Error('Bridge request timed out'), { code: 'BRIDGE_TIMEOUT' });
+    }
+    if (fault === 'unavailable') {
+      throw Object.assign(new Error('missing'), { code: 'METHOD_NOT_FOUND' });
+    }
+    if (fault === 'guard') {
+      throw Object.assign(new Error('focus changed'), { code: 'TARGET_DOCUMENT_MISMATCH' });
+    }
+    if (fault === 'undefined') return null;
+    const result = this.handlers[path]!(args);
+    if (fault === 'shifted') {
+      const state = (result as { state: Json }).state;
+      state.X = 999;
+    }
+    return result;
+  }
+}
+
+function contextFor(page: FakePage): ToolContext {
+  const call = vi.fn(async (method: string, params: Json, opts?: { timeoutMs?: number }) => {
+    if (method !== 'api.call') throw new Error(`unexpected ${method}`);
+    const args = (params.args as unknown[]) ?? [];
+    page.calls.push({ path: params.path as string, args, params, timeoutMs: opts?.timeoutMs });
+    return { result: page.call(params.path as string, args) };
+  });
+  return {
+    profile: 'full',
+    bridge: { connected: true, call: call as unknown as ToolContext['bridge']['call'] },
+    config: {},
+    vendors: {},
+  } as unknown as ToolContext;
+}
+
+describe('easyeda_schematic_add_connector', () => {
+  let registry: ToolRegistry;
+  let page: FakePage;
+  let ctx: ToolContext;
+
+  async function run(input: Json): Promise<Json> {
+    const tool = registry.get('easyeda_schematic_add_connector')!;
+    return (await tool.handler(ctx, tool.inputSchema.parse(input))) as Json;
+  }
+  const apply = { mode: 'apply', confirmWrite: true };
+  const creates = () => page.calls.filter((c) => /create/.test(c.path));
+
+  beforeEach(() => {
+    registry = new ToolRegistry();
+    registerSchematicConnectorTools(registry);
+    page = new FakePage();
+    ctx = contextFor(page);
+  });
+
+  it('is a medium-risk schematic design mutation in the full profile', () => {
+    const tool = registry.get('easyeda_schematic_add_connector');
+    expect(tool).toMatchObject({
+      profile: 'full',
+      risk: 'medium',
+      sideEffect: 'design-mutation',
+      confirmWrite: true,
+      confirmationPolicy: 'apply-mode',
+      group: 'schematic',
+      version: '1.0.0',
+    });
+    expect(tool?.annotations.destructiveHint).toBe(false);
+  });
+
+  it('previews without creating anything', async () => {
+    const out = await run({ kind: 'off_page', x: 10, y: 20, direction: 'IN', net: 'SDA' });
+    expect(out).toMatchObject({ writeOutcome: 'not_attempted', readBack: { beforeCount: 1 } });
+    expect(creates()).toHaveLength(0);
+  });
+
+  it('creates an off-page connector on the pinned page and verifies it by id', async () => {
+    const out = await run({
+      kind: 'off_page',
+      x: 10,
+      y: 20,
+      direction: 'OUT',
+      net: 'SDA',
+      ...apply,
+    });
+    expect(out).toMatchObject({ writeOutcome: 'applied', verified: true, errors: [] });
+    expect((out.readBack as Json).primitiveId).toBe('p1');
+    const create = creates()[0]!;
+    expect(create.args).toEqual(['OUT', 'SDA', 10, 20]);
+    expect(create.params.expectedSchematicPageUuid).toBe('page-1');
+    expect(
+      page.calls.every(
+        (c) => c.path.startsWith('DMT_') || c.params.expectedSchematicPageUuid === 'page-1',
+      ),
+    ).toBe(true);
+  });
+
+  it('sends rotation 0 rather than a JSON null hole when only mirror is given', async () => {
+    await run({ kind: 'short_circuit_flag', x: 1, y: 2, mirror: true, ...apply });
+    expect(creates()[0]!.args).toEqual([1, 2, 0, true]);
+  });
+
+  it('passes explicit nulls for unset generic port optionals and trims the tail', async () => {
+    const out = await run({
+      kind: 'generic_port',
+      x: 5,
+      y: 6,
+      value: 'VBUS',
+      strokeStyle: 'dashed',
+      ...apply,
+    });
+    expect(out.writeOutcome).toBe('applied');
+    expect(creates()[0]!.args).toEqual([5, 6, 'VBUS', 0, null, null, null, null, null, 'dashed']);
+  });
+
+  it('validates kind-specific fields before any bridge call', async () => {
+    const out = await run({ kind: 'off_page', x: 0, y: 0, value: 'X' });
+    expect(out.errors).toEqual([
+      expect.stringMatching(/DIRECTION_REQUIRED/),
+      expect.stringMatching(/NET_REQUIRED/),
+      expect.stringMatching(/UNSUPPORTED_FIELDS: value/),
+    ]);
+    expect(page.calls).toHaveLength(0);
+  });
+
+  it('refuses a non-schematic focused document', async () => {
+    page.focused = { uuid: 'pcb-1', documentType: 3 };
+    const out = await run({ kind: 'short_circuit_flag', x: 0, y: 0, ...apply });
+    expect(out.writeOutcome).toBe('not_attempted');
+    expect(creates()).toHaveLength(0);
+  });
+
+  it('reports not_applied when native returns nothing and the id list is unchanged', async () => {
+    page.faults.set('SCH_PrimitiveComponent.createShortCircuitFlag', 'undefined');
+    const out = await run({ kind: 'short_circuit_flag', x: 0, y: 0, ...apply });
+    expect(out.writeOutcome).toBe('not_applied');
+  });
+
+  it('reports unknown with candidate ids after a timeout, without retrying', async () => {
+    page.faults.set('SCH_PrimitiveGenericPort.create', 'timeout');
+    const out = await run({ kind: 'generic_port', x: 0, y: 0, value: 'N', ...apply });
+    expect(out.writeOutcome).toBe('unknown');
+    expect((out.readBack as Json).newIds).toEqual(['p1']);
+    expect(creates()).toHaveLength(1);
+  });
+
+  it('maps a guard refusal or a missing alpha API to not_attempted', async () => {
+    page.faults.set('SCH_PrimitiveComponent.createOffPageConnector', 'unavailable');
+    const out = await run({ kind: 'off_page', x: 0, y: 0, direction: 'BI', net: 'A', ...apply });
+    expect(out.writeOutcome).toBe('not_attempted');
+    page.faults.set('SCH_PrimitiveComponent.createOffPageConnector', 'guard');
+    const guarded = await run({
+      kind: 'off_page',
+      x: 0,
+      y: 0,
+      direction: 'BI',
+      net: 'A',
+      ...apply,
+    });
+    expect(guarded.writeOutcome).toBe('not_attempted');
+  });
+
+  it('reports unknown when the read-back position differs', async () => {
+    page.faults.set('SCH_PrimitiveComponent.createShortCircuitFlag', 'shifted');
+    const out = await run({ kind: 'short_circuit_flag', x: 0, y: 0, ...apply });
+    expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+    expect(String((out.errors as string[])[0])).toMatch(/READ_BACK_MISMATCH: X is 999/);
+  });
+});
