@@ -1974,13 +1974,11 @@ describe('createDispatcher', () => {
     expect(schematicCheck).toHaveBeenCalledWith(true, true, true);
   });
 
-  // Live-verified against EasyEDA Pro (2026-07-07): PCB_PrimitiveVia.create's
-  // real signature is (net, x, y, holeDiameter, diameter, viaType,
-  // designRuleBlindViaName, locked, solderMaskExpansion) — net comes FIRST,
-  // and hole/outer diameter are swapped relative to the previous (x, y,
-  // outerDiameter, holeSize, net) call, which silently wrote garbage values
-  // while still resolving successfully.
-  it('pcb.addVia calls PCB_PrimitiveVia.create with the live-verified argument order', async () => {
+  // Live probing (2026-07-07) established net FIRST and hole/outer diameter order.
+  // pro-api-types 0.4.33 documents the tail as (viaType, designRuleBlindViaName,
+  // solderMaskExpansion, primitiveLock): the lock flag must not land in
+  // solderMaskExpansion, and null means "not blind" / "follow the rule".
+  it('pcb.addVia calls PCB_PrimitiveVia.create with the pro-api-types argument order', async () => {
     const create = vi.fn(async () => ({ primitiveId: 'via1' }));
     const dispatcher = createDispatcher(makeToolkit({ PCB_PrimitiveVia: { create } }));
     await dispatcher.dispatch('pcb.addVia', {
@@ -1990,7 +1988,7 @@ describe('createDispatcher', () => {
       holeSize: 300,
       netName: 'GND',
     });
-    expect(create).toHaveBeenCalledWith('GND', 150, 150, 300, 600, 0, '', false, undefined);
+    expect(create).toHaveBeenCalledWith('GND', 150, 150, 300, 600, 0, null, null, false);
   });
 
   // Live-verified against EasyEDA Pro (2026-07-07): PCB_PrimitivePolyline.create
@@ -2252,7 +2250,8 @@ describe('createDispatcher', () => {
       endX: 110,
       endY: 4990,
     });
-    expect(create).toHaveBeenCalledWith('', 3, 90, 4990, 110, 4990, 0.2, false);
+    // Native PCB widths are mil: the default is 8 mil (about 0.2 mm), not 0.2 mil.
+    expect(create).toHaveBeenCalledWith('', 3, 90, 4990, 110, 4990, 8, false);
   });
 
   it('schematic.listComponents excludes sheet/netflag primitives and resolves library display metadata', async () => {
@@ -3071,17 +3070,20 @@ describe('createDispatcher', () => {
   // for ANY id, including a via's id or a completely nonexistent one, without
   // deleting it — it does not validate ownership. pcb.deleteComponent must
   // check each class's real getAllPrimitiveId() membership before deleting.
+  // A delete is only reported once the native boolean is true AND the id is gone.
   it('pcb.deleteComponent routes each id to the PCB class that actually owns it', async () => {
-    const componentDelete = vi.fn(async () => true);
-    const viaDelete = vi.fn(async () => true);
+    const components = new Set(['comp1']);
+    const vias = new Set(['via1']);
+    const componentDelete = vi.fn(async () => components.delete('comp1'));
+    const viaDelete = vi.fn(async () => vias.delete('via1'));
     const dispatcher = createDispatcher(
       makeToolkit({
         PCB_PrimitiveComponent: {
-          getAllPrimitiveId: async () => ['comp1'],
+          getAllPrimitiveId: async () => [...components],
           delete: componentDelete,
         },
         PCB_PrimitiveVia: {
-          getAllPrimitiveId: async () => ['via1'],
+          getAllPrimitiveId: async () => [...vias],
           delete: viaDelete,
         },
       }),
@@ -3100,11 +3102,12 @@ describe('createDispatcher', () => {
   });
 
   it('pcb.deleteComponent reports ids not owned by any deletable class as notFound, without throwing', async () => {
-    const componentDelete = vi.fn(async () => true);
+    const components = new Set(['comp1']);
+    const componentDelete = vi.fn(async () => components.delete('comp1'));
     const dispatcher = createDispatcher(
       makeToolkit({
         PCB_PrimitiveComponent: {
-          getAllPrimitiveId: async () => ['comp1'],
+          getAllPrimitiveId: async () => [...components],
           delete: componentDelete,
         },
       }),

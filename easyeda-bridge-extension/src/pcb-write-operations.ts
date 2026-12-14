@@ -20,10 +20,21 @@ export function createPcbWriteOperations({
   extractPrimitiveId,
   createBridgeError,
 }: PcbWriteOperationDependencies): PcbWriteOperations {
+  // A create without a primitive id (native undefined) is never success.
+  async function create(path: string, ...args: unknown[]): Promise<string> {
+    const id = extractPrimitiveId(await callFirst([path], ...args));
+    if (!id) {
+      throw createBridgeError(
+        'NATIVE_CREATE_UNVERIFIED',
+        `${path} returned no primitive ID; outcome may be unresolved.`,
+        'Inspect the PCB before any retry.',
+      );
+    }
+    return id;
+  }
+
   async function addTrack(params: Record<string, unknown>): Promise<unknown> {
-    // PCB_PrimitivePolyline.create's real argument order could not be
-    // determined live. PCB_PrimitiveLine.create was confirmed as
-    // create(net, layer, startX, startY, endX, endY, lineWidth, locked).
+    // PCB_PrimitiveLine.create(net, layer, startX, startY, endX, endY, lineWidth, locked).
     const points: Array<{ x: number; y: number }> = Array.isArray(params.points)
       ? params.points
       : [];
@@ -35,84 +46,100 @@ export function createPcbWriteOperations({
       );
     }
 
-    const createdIds: string[] = [];
-    for (let index = 1; index < points.length; index += 1) {
-      const start = points[index - 1];
-      const end = points[index];
-      const created = await callFirst(
-        ['PCB_PrimitiveLine.create', 'pcb_PrimitiveLine.create'],
-        params.netName,
-        params.layer,
-        start.x,
-        start.y,
-        end.x,
-        end.y,
-        params.width,
-        false,
+    const ids: string[] = [];
+    try {
+      for (let index = 1; index < points.length; index += 1) {
+        const start = points[index - 1];
+        const end = points[index];
+        ids.push(
+          await create(
+            'PCB_PrimitiveLine.create',
+            params.netName ?? '',
+            params.layer,
+            start.x,
+            start.y,
+            end.x,
+            end.y,
+            params.width,
+            false,
+          ),
+        );
+      }
+    } catch (error) {
+      if (ids.length === 0) throw error;
+      // Best-effort removal of the segments this call created; report them either way.
+      const rolledBack = await callFirst(['PCB_PrimitiveLine.delete'], ids).then(
+        (deleted) => deleted === true,
+        () => false,
       );
-      createdIds.push(extractPrimitiveId(created));
+      throw createBridgeError(
+        'TRACK_PARTIAL',
+        (error as Error)?.message ?? String(error),
+        'Inspect the PCB before any retry.',
+        { createdIds: ids, rolledBack },
+      );
     }
 
-    return { primitiveId: createdIds[0], primitiveIds: createdIds };
+    return { primitiveId: ids[0], primitiveIds: ids };
   }
 
   async function addText(params: Record<string, unknown>): Promise<unknown> {
-    // Documented EasyEDA Pro native dimensions work in the browser even when
-    // the extension sandbox does not expose the page's location. Do not infer
-    // defaults from location; preserve explicit caller choices.
-    // PCB_PrimitiveString.create was live-confirmed as:
-    // create(layer, x, y, text, fontFamily, fontSize, lineWidth, alignMode,
-    // rotation, reverse, expansion, mirror, primitiveLock).
-    return callFirst(
-      ['PCB_PrimitiveString.create', 'pcb_PrimitiveString.create'],
-      params.layer,
-      params.x,
-      params.y,
-      params.text,
-      params.fontFamily ?? 'default',
-      params.fontSize ?? 45,
-      params.lineWidth ?? 6,
-      params.alignMode ?? 3,
-      params.rotation ?? 0,
-      params.reverse ?? false,
-      params.expansion ?? 0,
-      params.mirror ?? false,
-      params.locked ?? false,
-    );
+    // PCB_PrimitiveString.create(layer, x, y, text, fontFamily, fontSize, lineWidth,
+    // alignMode, rotation, reverse, expansion, mirror, primitiveLock); sizes in mil.
+    return {
+      primitiveId: await create(
+        'PCB_PrimitiveString.create',
+        params.layer,
+        params.x,
+        params.y,
+        params.text,
+        params.fontFamily ?? 'default',
+        params.fontSize ?? 45,
+        params.lineWidth ?? 6,
+        params.alignMode ?? 3,
+        params.rotation ?? 0,
+        params.reverse ?? false,
+        params.expansion ?? 0,
+        params.mirror ?? false,
+        params.locked ?? false,
+      ),
+    };
   }
 
   async function addSilkscreenLine(params: Record<string, unknown>): Promise<unknown> {
-    // Reuse PCB_PrimitiveLine.create with an empty net and a non-copper layer
-    // so the result remains decorative rather than electrical.
-    return callFirst(
-      ['PCB_PrimitiveLine.create', 'pcb_PrimitiveLine.create'],
-      '',
-      params.layer,
-      params.startX,
-      params.startY,
-      params.endX,
-      params.endY,
-      params.lineWidth ?? 0.2,
-      false,
-    );
+    // Empty net keeps the line decorative. Native widths are mil: 8 mil is about 0.2 mm.
+    return {
+      primitiveId: await create(
+        'PCB_PrimitiveLine.create',
+        '',
+        params.layer,
+        params.startX,
+        params.startY,
+        params.endX,
+        params.endY,
+        params.lineWidth ?? 8,
+        false,
+      ),
+    };
   }
 
   async function addVia(params: Record<string, unknown>): Promise<unknown> {
-    // PCB_PrimitiveVia.create was live-confirmed as:
-    // create(net, x, y, holeDiameter, diameter, viaType,
-    // designRuleBlindViaName, locked, solderMaskExpansion).
-    return callFirst(
-      ['PCB_PrimitiveVia.create', 'pcb_PrimitiveVia.create'],
-      params.netName,
-      params.x,
-      params.y,
-      params.holeSize,
-      params.outerDiameter,
-      0,
-      '',
-      false,
-      undefined,
-    );
+    // pro-api-types 0.4.33: create(net, x, y, holeDiameter, diameter, viaType,
+    // designRuleBlindViaName, solderMaskExpansion, primitiveLock); null = not blind / follow rule.
+    return {
+      primitiveId: await create(
+        'PCB_PrimitiveVia.create',
+        params.netName ?? '',
+        params.x,
+        params.y,
+        params.holeSize,
+        params.outerDiameter,
+        params.viaType ?? 0,
+        params.blindViaRuleName ?? null,
+        null,
+        false,
+      ),
+    };
   }
 
   return {
