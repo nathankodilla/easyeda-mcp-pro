@@ -86,6 +86,17 @@ In **EasyEDA Pro**, open **Advanced → Extensions Manager**, import `easyeda-br
 
 An HTTPS MCP endpoint for assistants and a WSS relay endpoint for the EasyEDA extension are **different** connections. Do not paste one into the other.
 
+## Authoring capabilities (contract-verified, not live-verified)
+
+The `full` profile includes library, editor and PCB authoring tools. They are implemented against the `@jlceda/pro-api-types` 0.4.33 contract and covered by mocked tests only; they have **not** been verified against a live EasyEDA runtime. Preview first, apply only with `confirmWrite=true`, and check the read-back each tool reports.
+
+- **Library catalog:** list libraries, read items, create footprints, symbols and devices, and link existing 3D models.
+- **Footprint and symbol editor:** open an item in the editor, add primitives or run the native wizards, then save. A save acknowledgement is not proof of persistence.
+- **3D models, documents and buses:** upload STEP, STL or OBJ models within the bridge payload limit, create schematic, PCB and board documents, and add schematic buses.
+- **PCB authoring:** place library devices or footprints, add arcs and dimensions, set the copper layer count, add custom layers, manage net classes, differential pairs and equal-length groups, fan out, and clear routing.
+
+A timeout during any of these writes leaves the outcome unknown: read the design back before retrying. See the [MCP tool reference](https://oaslananka.github.io/easyeda-mcp-pro/reference/tools.html) for each tool's risk level and inputs.
+
 ## More detail when you need it
 
 The [documentation site](https://oaslananka.github.io/easyeda-mcp-pro/) is organized by user task. Advanced references remain available for [architecture](docs/architecture/), [configuration](docs/guide/configuration.md), [release verification](docs/RELEASE_VERIFICATION.md), [security policy](SECURITY.md), [roadmap](docs/ROADMAP.md), and [changelog](CHANGELOG.md).
@@ -111,9 +122,9 @@ Counts below are generated from the active registry, not copied from a release c
 | -------------- | ---------------: |
 | `core`         |               84 |
 | `pro`          |              119 |
-| `full`         |              136 |
-| `dev`          |              141 |
-| `experimental` |              144 |
+| `full`         |              161 |
+| `dev`          |              166 |
+| `experimental` |              169 |
 
 <!-- capability-counts:end -->
 

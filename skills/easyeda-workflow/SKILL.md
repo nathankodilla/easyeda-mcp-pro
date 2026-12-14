@@ -94,6 +94,7 @@ Use only after explicit permission and bridge capability confirmation.
 - `easyeda_schematic_connect_pins_by_net`
 - `easyeda_schematic_modify_primitive`
 - `easyeda_schematic_delete_primitive`
+- `easyeda_schematic_add_bus` — named bus polyline on the focused schematic page (horizontal/vertical segments, coordinates pass through unconverted); preview first, then apply with `confirmWrite: true`
 - `easyeda_schematic_sync_to_pcb`
 - `easyeda_project_save`
 
@@ -101,7 +102,7 @@ Use only after explicit permission and bridge capability confirmation.
 
 **Connectivity model:** wires/stubs sharing the same `netName` merge into one net regardless of physical location or distance — prefer `connect_pin_to_net`/named stubs over drawing a continuous route when the goal is just correct connectivity, not a hand-routed look. The collision guard (`NET_COLLISION`) only catches a foreign net at an _exact_ touched coordinate (a wire/pin/flag endpoint) — it does not catch a wire whose interior merely crosses a foreign point. EasyEDA also rejects diagonal (non-axis-aligned) wire segments outright; keep routing to horizontal/vertical only.
 
-**`easyeda_schematic_sync_to_pcb` is not fire-and-forget.** It is the only way to get a schematic-placed part (`addIntoPcb: true`) onto the linked PCB — `easyeda_pcb_place_component`'s direct create is confirmed broken (see PCB write workflow note below) — but calling it only _opens a confirmation dialog in EasyEDA Pro's UI_; the tool call itself returns success immediately regardless of what happens next. A human must click through that dialog before the part actually appears on the board. Always verify with `easyeda_pcb_components` after asking the user to approve the dialog — never report a PCB sync as complete based on the tool's return value alone.
+**`easyeda_schematic_sync_to_pcb` is not fire-and-forget.** It is the dependable way to get a schematic-placed part (`addIntoPcb: true`) onto the linked PCB — `easyeda_pcb_place_component`'s direct native create may hang (see PCB write workflow note below) — but calling it only _opens a confirmation dialog in EasyEDA Pro's UI_; the tool call itself returns success immediately regardless of what happens next. A human must click through that dialog before the part actually appears on the board. Always verify with `easyeda_pcb_components` after asking the user to approve the dialog — never report a PCB sync as complete based on the tool's return value alone.
 
 **Known write-safety caveats (read before any batch/multi-component build):**
 
@@ -130,7 +131,9 @@ Use only after explicit permission and bridge capability confirmation.
 
 - `easyeda_pcb_place_component_group`
 - `easyeda_pcb_route_path_plan`
-- `easyeda_pcb_place_component` — **confirmed broken**: the native `PCB_PrimitiveComponent.create()` call this wraps never resolves. Do not use it to get a new part onto the board. The real path is schematic-side: place the part with `easyeda_schematic_place_component` (`addIntoPcb: true`, the default), then `easyeda_schematic_sync_to_pcb` (see schematic write workflow above for its human-in-the-loop caveat). Once the part exists on the PCB this way, `easyeda_pcb_modify_component` correctly repositions/rotates it.
+- `easyeda_pcb_place_component` (v3) — places a library device or footprint selected by `{libraryUuid, uuid, kind}` at native-mil `x`/`y` on layer 1 or 2. Preview first; apply needs `confirmWrite: true`, lists PCB components before and after, and succeeds only when exactly one new part appears at the requested position and layer. The native `PCB_PrimitiveComponent.create()` has hung on earlier runtimes: a timeout returns `writeOutcome: unknown` or `applied_unacknowledged` after one read-back. Check `easyeda_pcb_components` and **never retry blindly**. Fallback path: place the part with `easyeda_schematic_place_component` (`addIntoPcb: true`, the default), then `easyeda_schematic_sync_to_pcb` (see the human-in-the-loop caveat above). Once the part exists on the PCB, `easyeda_pcb_modify_component` repositions/rotates it.
+- `easyeda_pcb_add_arc` — two-point arc line on a PCB layer; coordinates and width in native mil
+- `easyeda_pcb_add_dimension` — length, radius or protractor dimension on a silkscreen, document, mechanical or custom layer; coordinates in native mil
 - `easyeda_pcb_add_track`
 - `easyeda_pcb_add_via`
 - `easyeda_pcb_add_zone` — **intentionally unavailable / fail-closed**. The native nine-argument `PCB_PrimitivePour.create()` signature is known and can create a pour border, but EasyEDA Pro 3.2.149 can partially persist or coerce requested state and does not provide a trustworthy create → rebuild → associated `PCB_PrimitivePoured` read-back path for a newly API-created pour. Do not attempt zone creation; report it as unsupported. Use `easyeda_pcb_rebuild_copper` only for already-existing positive copper pours.
@@ -140,6 +143,33 @@ Use only after explicit permission and bridge capability confirmation.
 - `easyeda_pcb_modify_component`
 - `easyeda_pcb_delete_component`
 - `easyeda_project_save`
+
+### PCB setup, rules and routing (full profile)
+
+Always preview first (`mode: preview` performs no write), then apply with `confirmWrite: true` and inspect the read-back the tool reports.
+
+- `easyeda_pcb_set_copper_layer_count` — even count from 2 to 32; **lowering the count can discard inner copper**
+- `easyeda_pcb_add_custom_layer`
+- `easyeda_pcb_manage_net_class` — create, delete, rename, add or remove nets; net names are checked against the board first
+- `easyeda_pcb_manage_differential_pair`
+- `easyeda_pcb_manage_equal_length_group`
+- `easyeda_pcb_fanout` — the native call only acknowledges a job; read-back compares track/via counts, so check the board afterwards
+- `easyeda_pcb_clear_routing` — removes **all** routed tracks and vias; apply also requires `acknowledgeRoutingLoss: true`
+
+### Library authoring (full profile)
+
+These tools are implemented against the `@jlceda/pro-api-types` 0.4.33 contract and have not been verified against a live EasyEDA runtime. Preview first, then apply with `confirmWrite: true`; treat their read-back as the evidence, not the call's return value.
+
+- `easyeda_library_list_libraries` — find the `libraryUuid` (personal, project, system and named libraries)
+- `easyeda_library_get_item` — read one footprint, symbol, device or 3D model by `kind`, `uuid` and `libraryUuid`
+- `easyeda_library_create_footprint` / `easyeda_library_create_symbol` / `easyeda_library_create_device` — create empty footprints/symbols, or a device that references existing items (each reference is read first)
+- `easyeda_library_link_3d_model` — link an existing 3D model to a footprint or device (no offset/rotation API exists); confirm device links in the EasyEDA editor, because the device thumbnail or associations may not survive the native modify
+- `easyeda_library_open_in_editor` — open a footprint or symbol in the editor; required before any editor tool below
+- `easyeda_project_create_document` — create a schematic, schematic page, PCB or board in the open project
+
+**Footprint and symbol editor authoring.** Open the item with `easyeda_library_open_in_editor`, confirm the focused tab with `easyeda_library_editor_state`, then use `easyeda_library_footprint_wizard` / `easyeda_library_symbol_wizard` (destructive: they regenerate the open item) or `easyeda_library_footprint_add_primitives` / `easyeda_library_symbol_add_primitives`. Finish with `easyeda_library_editor_save`; its `saved_ack` is not proof of persistence, so re-open or read the item back before reporting it saved. The editor tools never open or switch tabs themselves; a focus change during a batch makes the outcome unknown.
+
+**3D models.** `easyeda_library_upload_3d_model` uploads a STEP, STL or OBJ file from inside `ARTIFACT_DIR` (or base64 content) into a 3D model library. Preview first: models over about 1 MiB need a larger `BRIDGE_MAX_PAYLOAD_SIZE` (the tool refuses with `MODEL_TOO_LARGE` and the exact limit). Then link the uploaded model with `easyeda_library_link_3d_model`. A timeout means the upload outcome is unknown: search the library before any retry.
 
 ### Diagnostics and regression (dev profile)
 
@@ -192,7 +222,8 @@ Stop and report clearly when:
 - A bridge API returns unsupported-method or unavailable-runtime errors
 - A read tool returns an empty/`not_available` result where data was expected — check document tab focus before concluding the project is empty
 - A project cannot be saved or exported
-- `easyeda_pcb_place_component` or `easyeda_pcb_add_zone` is requested directly — redirect to the working alternative (or report no alternative, for zones) instead of attempting the broken call
+- `easyeda_pcb_add_zone` is requested directly — report that zone creation is unsupported instead of attempting the fail-closed call
+- `easyeda_pcb_place_component` returns `unknown` or `applied_unacknowledged` — read back `easyeda_pcb_components` and use the schematic place + sync fallback rather than retrying
 - The user requests raw execution or unsafe full-control behavior without explicit enabled gates
 
 ## Output format
