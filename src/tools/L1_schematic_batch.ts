@@ -245,6 +245,14 @@ const batchOutputSchema = z.object({
   error_code: z.string().optional(),
   error: z.string().optional(),
   rollback_error: z.string().optional(),
+  prior_operations_rolled_back: z
+    .number()
+    .int()
+    .nonnegative()
+    .optional()
+    .describe(
+      'Caller-owned transactions are rolled back in full on failure: operations recorded before this batch that were rolled back too.',
+    ),
 });
 type BatchItemResult = z.infer<typeof batchItemResultSchema>;
 
@@ -756,6 +764,21 @@ async function rollbackBatchSession(
   }
 }
 
+/** A failed caller-owned transaction is rolled back in full; count what preceded this batch. */
+function priorOperationsRolledBack(session: BatchSession): number | undefined {
+  if (session.internallyManaged || !session.transactionEngaged || !session.transactionId) {
+    return undefined;
+  }
+  try {
+    return getGlobalTransactionManager()
+      .get(session.transactionId)
+      .operations.slice(0, session.initialOperationCount)
+      .filter((operation) => operation.state === 'rolled-back').length;
+  } catch {
+    return undefined;
+  }
+}
+
 async function failedBatchResponse(
   context: ToolContext,
   parsed: BatchInput,
@@ -778,6 +801,7 @@ async function failedBatchResponse(
     error_code: error instanceof TransactionError ? error.code : 'BATCH_WRITE_FAILED',
     error: error instanceof Error ? error.message : String(error),
     rollback_error: rollback.rollbackError,
+    prior_operations_rolled_back: priorOperationsRolledBack(session),
   };
 }
 

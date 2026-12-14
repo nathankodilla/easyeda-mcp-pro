@@ -3701,9 +3701,14 @@ Returns a JSON object matching the schema:
   error_code: string (optional);
   error: string (optional);
   rollback_error: string (optional);
+  prior_operations_rolled_back: number (optional);
   targetDocument: object (optional);
 }
 ```
+
+**Output field semantics:**
+
+- `prior_operations_rolled_back`: Caller-owned transactions are rolled back in full on failure: operations recorded before this batch that were rolled back too.
 
 ---
 
