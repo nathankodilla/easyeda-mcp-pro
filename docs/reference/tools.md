@@ -53,13 +53,13 @@ These tools are profile-gated. Set the `TOOL_PROFILE` environment variable to en
 | `easyeda_library_create_symbol`                    | `full`         | `medium` | Create an empty symbol in a library by name and symbol type. Preview makes no write; apply needs confirmWrite true, reads the item back by uuid and checks name and type. Pin and body drawing is separate.                                                                                                                  |
 | `easyeda_library_editor_save`                      | `full`         | `medium` | Save the footprint or symbol open in the focused editor tab after a focus check. Preview first; apply requires confirmWrite. A true native result is only a save acknowledgment: persistence to disk or cloud is not verified.                                                                                               |
 | `easyeda_library_editor_state`                     | `full`         | `low`    | Read the focused EasyEDA footprint or symbol editor tab: document type, UUID, parent library and a primitive inventory (pads, lines, arcs, strings, regions, or pins, rectangles, texts, circles, polygons). Optionally reports whether it matches an expected target. Read-only.                                            |
-| `easyeda_library_footprint_add_primitives`         | `full`         | `high`   | Add pads, lines, arcs and text to the footprint open in the focused editor tab. Preview first; apply requires confirmWrite. Lengths in mil or mm, converted to mil. Checks focus before and after, reads back pad numbers and positions, and deletes created primitives on mismatch or failure.                              |
-| `easyeda_library_footprint_wizard`                 | `full`         | `high`   | Regenerate the footprint open in the focused editor tab with the native footprint wizard (all lengths in mm). Destructive: the wizard clears the canvas first. Preview first; apply requires confirmWrite. A false native result is reported as not applied; it may be deferred by a confirmation dialog.                    |
+| `easyeda_library_footprint_add_primitives`         | `full`         | `high`   | Add pads, lines, arcs and text to the footprint open in the focused editor tab. Preview first; apply requires confirmWrite. Lengths in mil or mm, converted to mil. Re-checks focus before every write, reads back pad number, position, shape and hole, and deletes created primitives on mismatch or failure.              |
+| `easyeda_library_footprint_wizard`                 | `full`         | `high`   | Regenerate the footprint open in the focused editor tab with the native footprint wizard (lengths in mm). Destructive: the wizard clears the canvas first. Preview first; apply requires confirmWrite. A false native result is unknown: a pending confirmation dialog may still regenerate; read back before any retry.     |
 | `easyeda_library_get_item`                         | `full`         | `low`    | Read one library item by kind, uuid and libraryUuid through the native get call. Optionally include footprint or symbol geometry. Read-only; reports not found instead of guessing.                                                                                                                                          |
 | `easyeda_library_link_3d_model`                    | `full`         | `medium` | Link an existing library 3D model to a footprint or device, or clear a device link. No offset or rotation API exists. Apply needs confirmWrite true; read-back checks the link and that name, symbol, footprint and thumbnail were preserved.                                                                                |
 | `easyeda_library_list_libraries`                   | `full`         | `low`    | List the personal, project and system library UUIDs plus all named libraries known to the editor, using native library list getters. Read-only; use the UUIDs as libraryUuid in other library tools.                                                                                                                         |
 | `easyeda_library_open_in_editor`                   | `full`         | `low`    | Open a library footprint or symbol in the editor, wait for the document to be ready and verify the focused document by read-back. Changes only editor tabs and focus, never library data.                                                                                                                                    |
-| `easyeda_library_symbol_add_primitives`            | `full`         | `high`   | Add pins, rectangles, text, circles and polygons to the symbol open in the focused editor tab. Coordinates are schematic canvas units, passed through unconverted. Preview first; apply requires confirmWrite. Checks focus before and after, reads back pin numbers, and deletes created primitives on mismatch.            |
+| `easyeda_library_symbol_add_primitives`            | `full`         | `high`   | Add pins, rectangles, text, circles and polygons to the symbol open in the focused editor tab (schematic canvas units, unconverted). Preview first; apply requires confirmWrite. Re-checks focus before every write, reads back pin numbers, and deletes created primitives on mismatch; a text rollback stays partial.      |
 | `easyeda_library_symbol_wizard`                    | `full`         | `high`   | Regenerate the symbol open in the focused editor tab with the native DIP, QFP or SIP symbol wizard. Destructive: the wizard clears the current sub-part first. Preview first; apply requires confirmWrite. Success requires pins to be read back afterwards.                                                                 |
 | `easyeda_library_update_device_metadata`           | `core`         | `medium` | Preview/apply string-valued Personal Device properties with explicit thumbnail reinsertion. Requires preview fingerprint, image hash and confirmWrite. Verifies saved metadata, identical image bytes and preserved fields. Limited to exact EasyEDA versions 3.2.206 and 4.1.126; never infers engineering approval.        |
 | `easyeda_library_upload_3d_model`                  | `full`         | `high`   | Preview or upload a STEP, STL or OBJ model into a 3D model library from a file inside the artifact folder or base64 content. Apply needs confirmWrite, refuses oversized or hash-mismatched input, reads each created model back and never retries after a timeout.                                                          |
@@ -88,9 +88,9 @@ These tools are profile-gated. Set the `TOOL_PROFILE` environment variable to en
 | `easyeda_pcb_floorplan`                            | `full`         | `high`   | Translate CircuitIR physical constraints (keepouts, top/bottom side, connector-edge, thermal spacing) into a component group placement plan, then optionally apply it. CircuitIR devices carry no physical dimensions, so widths/heights must be supplied per device (confirmWrite required).                                |
 | `easyeda_pcb_import_dxf_outline`                   | `pro`          | `high`   | Draw the closed contours of an ASCII DXF inside ARTIFACT_DIR as the board outline and its cutouts on the focused PCB when it has none, then verify the measured size. Requires confirmWrite and expectedPcbUuid; refuses open or unsupported geometry and rolls back on mismatch.                                            |
 | `easyeda_pcb_import_from_schematic`                | `pro`          | `high`   | Import schematic changes into the focused PCB of the active project without the confirmation dialog (PCB_Document.importChanges with force). Run DRC afterwards: new nets arrive unrouted.                                                                                                                                   |
-| `easyeda_pcb_manage_differential_pair`             | `full`         | `medium` | Preview or apply create, delete, rename or set_nets on a PCB differential pair. Net names are checked against the board first. Apply needs confirmWrite and compares the pair list afterwards.                                                                                                                               |
-| `easyeda_pcb_manage_equal_length_group`            | `full`         | `medium` | Preview or apply create, delete, rename, add_nets or remove_nets on a PCB equal-length net group. Net names are checked against the board first. Apply needs confirmWrite and compares the group list afterwards.                                                                                                            |
-| `easyeda_pcb_manage_net_class`                     | `full`         | `medium` | Preview or apply create, delete, rename, add_nets or remove_nets on a PCB net class. Net names are checked against the board first. Apply needs confirmWrite and compares the net class list afterwards.                                                                                                                     |
+| `easyeda_pcb_manage_differential_pair`             | `full`         | `high`   | Preview or apply create, delete, rename or set_nets on a PCB differential pair. Net names are checked against the board first. Apply needs confirmWrite and compares the pair list afterwards.                                                                                                                               |
+| `easyeda_pcb_manage_equal_length_group`            | `full`         | `high`   | Preview or apply create, delete, rename, add_nets or remove_nets on a PCB equal-length net group. Net names are checked against the board first. Apply needs confirmWrite and compares the group list afterwards.                                                                                                            |
+| `easyeda_pcb_manage_net_class`                     | `full`         | `high`   | Preview or apply create, delete, rename, add_nets or remove_nets on a PCB net class. Net names are checked against the board first. Apply needs confirmWrite and compares the net class list afterwards.                                                                                                                     |
 | `easyeda_pcb_modify_component`                     | `full`         | `medium` | Preview or apply a PCB component transform for top/bottom side, native X/Y coordinates in mils, and rotation in degrees. Apply requires confirmation, captures a transaction snapshot, verifies fresh native read-back, and restores on mismatch. EasyEDA Pro has no independent component mirror field.                     |
 | `easyeda_pcb_place_batch`                          | `full`         | `high`   | Compact placement results for up to 64 existing PCB components. Each apply executes the existing transactional component transform and checks native read-back. Stops at the first failure; previous successful placements are NOT rolled back as a group. Use smaller batches as needed.                                    |
 | `easyeda_pcb_place_component`                      | `full`         | `high`   | Preview or place a library device or footprint on the active PCB (native mil, beta create API). Apply needs confirmWrite, lists parts before and after, and succeeds only for one new part at the requested x, y and layer. Create has hung on earlier runtimes: a timeout gets one read-back and an honest outcome.         |
@@ -1791,7 +1791,7 @@ Returns a JSON object matching the schema:
 
 **Profile:** `full` | **Risk Level:** `high`
 
-> Add pads, lines, arcs and text to the footprint open in the focused editor tab. Preview first; apply requires confirmWrite. Lengths in mil or mm, converted to mil. Checks focus before and after, reads back pad numbers and positions, and deletes created primitives on mismatch or failure.
+> Add pads, lines, arcs and text to the footprint open in the focused editor tab. Preview first; apply requires confirmWrite. Lengths in mil or mm, converted to mil. Re-checks focus before every write, reads back pad number, position, shape and hole, and deletes created primitives on mismatch or failure.
 
 ### Input Parameters
 
@@ -1838,17 +1838,17 @@ Returns a JSON object matching the schema:
 
 **Profile:** `full` | **Risk Level:** `high`
 
-> Regenerate the footprint open in the focused editor tab with the native footprint wizard (all lengths in mm). Destructive: the wizard clears the canvas first. Preview first; apply requires confirmWrite. A false native result is reported as not applied; it may be deferred by a confirmation dialog.
+> Regenerate the footprint open in the focused editor tab with the native footprint wizard (lengths in mm). Destructive: the wizard clears the canvas first. Preview first; apply requires confirmWrite. A false native result is unknown: a pending confirmation dialog may still regenerate; read back before any retry.
 
 ### Input Parameters
 
-| Parameter       | Type                                                                                                     | Required | Description |
-| --------------- | -------------------------------------------------------------------------------------------------------- | -------- | ----------- |
-| `footprintUuid` | `string`                                                                                                 | Yes      |             |
-| `libraryUuid`   | `string`                                                                                                 | Yes      |             |
-| `params`        | `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` | Yes      |             |
-| `mode`          | `'preview'` \| `'apply'`                                                                                 | Yes      |             |
-| `confirmWrite`  | `boolean (optional)`                                                                                     | No       |             |
+| Parameter       | Type                                                                                                                                                                                                     | Required | Description |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ----------- |
+| `footprintUuid` | `string`                                                                                                                                                                                                 | Yes      |             |
+| `libraryUuid`   | `string`                                                                                                                                                                                                 | Yes      |             |
+| `params`        | `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` | Yes      |             |
+| `mode`          | `'preview'` \| `'apply'`                                                                                                                                                                                 | Yes      |             |
+| `confirmWrite`  | `boolean (optional)`                                                                                                                                                                                     | No       |             |
 
 ### Output Format
 
@@ -2028,7 +2028,7 @@ Returns a JSON object matching the schema:
 
 **Profile:** `full` | **Risk Level:** `high`
 
-> Add pins, rectangles, text, circles and polygons to the symbol open in the focused editor tab. Coordinates are schematic canvas units, passed through unconverted. Preview first; apply requires confirmWrite. Checks focus before and after, reads back pin numbers, and deletes created primitives on mismatch.
+> Add pins, rectangles, text, circles and polygons to the symbol open in the focused editor tab (schematic canvas units, unconverted). Preview first; apply requires confirmWrite. Re-checks focus before every write, reads back pin numbers, and deletes created primitives on mismatch; a text rollback stays partial.
 
 ### Input Parameters
 
@@ -2347,20 +2347,21 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                     | Required | Description                                                                            |
-| --------------------------- | ------------------------ | -------- | -------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview returns the native plan without any bridge write; apply writes and reads back. |
-| `layer`                     | `number`                 | Yes      | Line layer id: TOP=1, BOTTOM=2, inner 15-44, silkscreen 3/4, document 13, etc.         |
-| `startX`                    | `number`                 | Yes      | Arc start X in native PCB mil (1 mil = 0.0254 mm).                                     |
-| `startY`                    | `number`                 | Yes      | Arc start Y in native PCB mil (1 mil = 0.0254 mm).                                     |
-| `endX`                      | `number`                 | Yes      | Arc end X in native PCB mil (1 mil = 0.0254 mm).                                       |
-| `endY`                      | `number`                 | Yes      | Arc end Y in native PCB mil (1 mil = 0.0254 mm).                                       |
-| `arcAngle`                  | `number`                 | Yes      | Arc sweep angle in degrees, 0 < \|arcAngle\| < 360.                                    |
-| `width`                     | `number (optional)`      | No       | Line width in mil; omitted uses the layer default width.                               |
-| `netName`                   | `string`                 | Yes      | Net name; empty string means no net.                                                   |
-| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true when mode is apply.                                   |
-| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.     |
-| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.  |
+| Parameter                   | Type                                                          | Required | Description                                                                            |
+| --------------------------- | ------------------------------------------------------------- | -------- | -------------------------------------------------------------------------------------- |
+| `mode`                      | `'preview'` \| `'apply'`                                      | Yes      | preview returns the native plan without any bridge write; apply writes and reads back. |
+| `layer`                     | `number`                                                      | Yes      | Line layer id: TOP=1, BOTTOM=2, inner 15-44, silkscreen 3/4, document 13, etc.         |
+| `startX`                    | `number`                                                      | Yes      | Arc start X in native PCB mil (1 mil = 0.0254 mm).                                     |
+| `startY`                    | `number`                                                      | Yes      | Arc start Y in native PCB mil (1 mil = 0.0254 mm).                                     |
+| `endX`                      | `number`                                                      | Yes      | Arc end X in native PCB mil (1 mil = 0.0254 mm).                                       |
+| `endY`                      | `number`                                                      | Yes      | Arc end Y in native PCB mil (1 mil = 0.0254 mm).                                       |
+| `arcAngle`                  | `number`                                                      | Yes      | Arc sweep angle in degrees, 0 < \|arcAngle\| < 360.                                    |
+| `width`                     | `number (optional)`                                           | No       | Line width in mil; omitted uses the layer default width.                               |
+| `netName`                   | `string`                                                      | Yes      | Net name; empty string means no net.                                                   |
+| `confirmWrite`              | `'true' (optional)`                                           | No       | Must be the literal boolean true when mode is apply.                                   |
+| `writeMode`                 | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |                                                                                        |
+| `expectedPcbUuid`           | `string (optional)`                                           | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.     |
+| `expectedSchematicPageUuid` | `string (optional)`                                           | No       | Expected focused schematic page UUID; reject a different focused page before a write.  |
 
 ### Output Format
 
@@ -2433,18 +2434,19 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                               | Required | Description                                                                                                                                                                                                            |
-| --------------------------- | -------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                           | Yes      | preview returns the native plan without any bridge write; apply writes and reads back.                                                                                                                                 |
-| `type`                      | `'length'` \| `'radius'` \| `'protractor'`         | Yes      | EPCB_PrimitiveDimensionType: length, radius or protractor (angle).                                                                                                                                                     |
-| `coordinates`               | `number[]`                                         | Yes      | Native mil coordinate set. length: 8 numbers (measured point 1, arrow end 1, arrow end 2, measured point 2). radius: 6 (point on arc, leader end, label corner). protractor: 6 (edge 1 end, angle centre, edge 2 end). |
-| `layer`                     | `number (optional)`                                | No       | Dimension layer: TOP_SILKSCREEN=3, BOTTOM_SILKSCREEN=4, DOCUMENT=13, MECHANICAL=14, custom 71-100.                                                                                                                     |
-| `unit`                      | `'mm'` \| `'cm'` \| `'inch'` \| `'mil' (optional)` | No       | Display unit of the label.                                                                                                                                                                                             |
-| `lineWidth`                 | `number (optional)`                                | No       | Line width in mil.                                                                                                                                                                                                     |
-| `precision`                 | `number (optional)`                                | No       | Label decimal places, 0-4.                                                                                                                                                                                             |
-| `confirmWrite`              | `'true' (optional)`                                | No       | Must be the literal boolean true when mode is apply.                                                                                                                                                                   |
-| `expectedPcbUuid`           | `string (optional)`                                | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                                                                                     |
-| `expectedSchematicPageUuid` | `string (optional)`                                | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                                                                                  |
+| Parameter                   | Type                                                          | Required | Description                                                                                                                                                                                                            |
+| --------------------------- | ------------------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mode`                      | `'preview'` \| `'apply'`                                      | Yes      | preview returns the native plan without any bridge write; apply writes and reads back.                                                                                                                                 |
+| `type`                      | `'length'` \| `'radius'` \| `'protractor'`                    | Yes      | EPCB_PrimitiveDimensionType: length, radius or protractor (angle).                                                                                                                                                     |
+| `coordinates`               | `number[]`                                                    | Yes      | Native mil coordinate set. length: 8 numbers (measured point 1, arrow end 1, arrow end 2, measured point 2). radius: 6 (point on arc, leader end, label corner). protractor: 6 (edge 1 end, angle centre, edge 2 end). |
+| `layer`                     | `number (optional)`                                           | No       | Dimension layer: TOP_SILKSCREEN=3, BOTTOM_SILKSCREEN=4, DOCUMENT=13, MECHANICAL=14, custom 71-100.                                                                                                                     |
+| `unit`                      | `'mm'` \| `'cm'` \| `'inch'` \| `'mil' (optional)`            | No       | Display unit of the label.                                                                                                                                                                                             |
+| `lineWidth`                 | `number (optional)`                                           | No       | Line width in mil.                                                                                                                                                                                                     |
+| `precision`                 | `number (optional)`                                           | No       | Label decimal places, 0-4.                                                                                                                                                                                             |
+| `confirmWrite`              | `'true' (optional)`                                           | No       | Must be the literal boolean true when mode is apply.                                                                                                                                                                   |
+| `writeMode`                 | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |                                                                                                                                                                                                                        |
+| `expectedPcbUuid`           | `string (optional)`                                           | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                           | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                                                                                  |
 
 ### Output Format
 
@@ -2918,10 +2920,15 @@ Returns a JSON object matching the schema:
   deletedCount: number (optional);
   deleted: string[] (optional);
   notFound: string[] (optional);
+  failed: string[] (optional);
   error: string (optional);
   targetDocument: object (optional);
 }
 ```
+
+**Output field semantics:**
+
+- `failed`: Ids whose deletion could not be proven by read-back (outcome unknown).
 
 ---
 
@@ -3180,7 +3187,7 @@ Returns a JSON object matching the schema:
 
 ## `easyeda_pcb_manage_differential_pair`
 
-**Profile:** `full` | **Risk Level:** `medium`
+**Profile:** `full` | **Risk Level:** `high`
 
 > Preview or apply create, delete, rename or set_nets on a PCB differential pair. Net names are checked against the board first. Apply needs confirmWrite and compares the pair list afterwards.
 
@@ -3225,7 +3232,7 @@ Returns a JSON object matching the schema:
 
 ## `easyeda_pcb_manage_equal_length_group`
 
-**Profile:** `full` | **Risk Level:** `medium`
+**Profile:** `full` | **Risk Level:** `high`
 
 > Preview or apply create, delete, rename, add_nets or remove_nets on a PCB equal-length net group. Net names are checked against the board first. Apply needs confirmWrite and compares the group list afterwards.
 
@@ -3270,7 +3277,7 @@ Returns a JSON object matching the schema:
 
 ## `easyeda_pcb_manage_net_class`
 
-**Profile:** `full` | **Risk Level:** `medium`
+**Profile:** `full` | **Risk Level:** `high`
 
 > Preview or apply create, delete, rename, add_nets or remove_nets on a PCB net class. Net names are checked against the board first. Apply needs confirmWrite and compares the net class list afterwards.
 
@@ -3407,18 +3414,19 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                     | Required | Description                                                                            |
-| --------------------------- | ------------------------ | -------- | -------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview returns the native plan without any bridge write; apply writes and reads back. |
-| `component`                 | `object (optional)`      | No       | Library item to place: libraryUuid plus the device or footprint uuid.                  |
-| `footprint`                 | `string (optional)`      | No       | Legacy v2 field; always rejected. Use component instead.                               |
-| `layer`                     | `'1'` \| `'2'`           | Yes      | Component side: TOP=1, BOTTOM=2.                                                       |
-| `x`                         | `number`                 | Yes      | Placement X in native PCB mil (1 mil = 0.0254 mm).                                     |
-| `y`                         | `number`                 | Yes      | Placement Y in native PCB mil (1 mil = 0.0254 mm).                                     |
-| `rotation`                  | `number`                 | Yes      | Rotation in degrees.                                                                   |
-| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true when mode is apply.                                   |
-| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.     |
-| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.  |
+| Parameter                   | Type                                                          | Required | Description                                                                            |
+| --------------------------- | ------------------------------------------------------------- | -------- | -------------------------------------------------------------------------------------- |
+| `mode`                      | `'preview'` \| `'apply'`                                      | Yes      | preview returns the native plan without any bridge write; apply writes and reads back. |
+| `component`                 | `object (optional)`                                           | No       | Library item to place: libraryUuid plus the device or footprint uuid.                  |
+| `footprint`                 | `string (optional)`                                           | No       | Legacy v2 field; always rejected. Use component instead.                               |
+| `layer`                     | `'1'` \| `'2'`                                                | Yes      | Component side: TOP=1, BOTTOM=2.                                                       |
+| `x`                         | `number`                                                      | Yes      | Placement X in native PCB mil (1 mil = 0.0254 mm).                                     |
+| `y`                         | `number`                                                      | Yes      | Placement Y in native PCB mil (1 mil = 0.0254 mm).                                     |
+| `rotation`                  | `number`                                                      | Yes      | Rotation in degrees.                                                                   |
+| `confirmWrite`              | `'true' (optional)`                                           | No       | Must be the literal boolean true when mode is apply.                                   |
+| `writeMode`                 | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |                                                                                        |
+| `expectedPcbUuid`           | `string (optional)`                                           | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.     |
+| `expectedSchematicPageUuid` | `string (optional)`                                           | No       | Expected focused schematic page UUID; reject a different focused page before a write.  |
 
 ### Output Format
 
@@ -4283,11 +4291,16 @@ Returns a JSON object matching the schema:
   evidence: object;
   errors: string[];
   kind: 'schematic' | 'schematic_page' | 'pcb' | 'board';
+  projectUuid: string (optional);
   errorCode: string (optional);
   created: object (optional);
   hint: string (optional);
 }
 ```
+
+**Output field semantics:**
+
+- `projectUuid`: Current project UUID, for traceability.
 
 ---
 
