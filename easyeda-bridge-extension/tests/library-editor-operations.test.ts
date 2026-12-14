@@ -1,0 +1,552 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createLibraryEditorOperations } from '../src/library-editor-operations.js';
+import { checkFocus, editorKindOf, focusMatches } from '../src/library-editor-focus.js';
+import { FOOTPRINT_PRIMITIVES } from '../src/footprint-editor-primitives.js';
+import { SYMBOL_PRIMITIVES } from '../src/symbol-editor-primitives.js';
+
+type Primitive = { primitiveId: string; state: Record<string, unknown> };
+type Native = (...args: unknown[]) => unknown;
+
+const FOOTPRINT_DOC = {
+  documentType: 4,
+  uuid: 'fp1',
+  tabId: 'tab-1',
+  parentLibraryUuid: 'lib1',
+};
+const SYMBOL_DOC = { documentType: 2, uuid: 'sym1', tabId: 'tab-2', parentLibraryUuid: 'lib1' };
+const FOOTPRINT_TARGET = { kind: 'footprint', uuid: 'fp1', libraryUuid: 'lib1' };
+const SYMBOL_TARGET = { kind: 'symbol', uuid: 'sym1', libraryUuid: 'lib1' };
+
+const CLASSES = [
+  'PCB_PrimitivePad',
+  'PCB_PrimitiveLine',
+  'PCB_PrimitiveArc',
+  'PCB_PrimitiveString',
+  'PCB_PrimitiveRegion',
+  'SCH_PrimitivePin',
+  'SCH_PrimitiveRectangle',
+  'SCH_PrimitiveText',
+  'SCH_PrimitiveCircle',
+  'SCH_PrimitivePolygon',
+];
+
+function stateFor(cls: string, args: unknown[]): Record<string, unknown> {
+  if (cls === 'PCB_PrimitivePad') {
+    return { PadNumber: args[1], X: args[2], Y: args[3], Layer: args[0] };
+  }
+  if (cls === 'SCH_PrimitivePin') return { PinNumber: args[2], X: args[0], Y: args[1] };
+  return { Layer: args[1] };
+}
+
+function bridgeError(code: string, message: string, suggestion: string): Error {
+  return Object.assign(new Error(message), { code, suggestion });
+}
+
+function makeRuntime(initialFocus: Record<string, unknown> | undefined = FOOTPRINT_DOC) {
+  let focus = initialFocus;
+  let next = 1;
+  const store = new Map<string, Map<string, Primitive>>(CLASSES.map((cls) => [cls, new Map()]));
+  const natives: Record<string, Native> = {
+    'DMT_SelectControl.getCurrentDocumentInfo': () => focus,
+    'LIB_Footprint.generateFootprintByWizard': () => true,
+    'LIB_Symbol.generateSymbolByWizard': () => true,
+    'PCB_Document.save': () => true,
+    'SCH_Document.save': () => true,
+  };
+  for (const cls of CLASSES) {
+    const items = store.get(cls)!;
+    natives[`${cls}.create`] = (...args: unknown[]) => {
+      const primitive = { primitiveId: `${cls}-${next++}`, state: stateFor(cls, args) };
+      items.set(primitive.primitiveId, primitive);
+      return primitive;
+    };
+    natives[`${cls}.delete`] = (ids: unknown) => {
+      for (const id of ids as string[]) items.delete(id);
+      return true;
+    };
+    natives[`${cls}.getAll`] = () => [...items.values()];
+  }
+  const callFirst = vi.fn(async (paths: readonly string[], ...args: unknown[]) => {
+    const native = natives[paths[0]];
+    if (!native) throw bridgeError('METHOD_NOT_FOUND', `No EasyEDA API for ${paths[0]}`, '');
+    return native(...args);
+  });
+  const operations = createLibraryEditorOperations({
+    callFirst,
+    readFirstPath: <T>(paths: readonly string[]) => natives[paths[0]] as T | undefined,
+    createBridgeError: bridgeError,
+    extractPrimitiveId: (value) => String((value as Primitive | undefined)?.primitiveId ?? ''),
+    readState: (obj, key) => (obj as Primitive | undefined)?.state?.[key],
+    isRecord: (value): value is Record<string, unknown> =>
+      typeof value === 'object' && value !== null,
+  });
+  const calls = (suffix: string) =>
+    callFirst.mock.calls.filter(([paths]) => String(paths[0]).endsWith(suffix));
+  return {
+    operations,
+    callFirst,
+    natives,
+    store,
+    calls,
+    setFocus: (value: Record<string, unknown> | undefined) => {
+      focus = value;
+    },
+  };
+}
+
+const smdPad = {
+  kind: 'pad',
+  layer: 1,
+  number: '1',
+  x: 10,
+  y: 20,
+  rotation: 90,
+  pad: ['RECT', 60, 40, 0],
+  hole: null,
+  plated: false,
+};
+const thtPad = {
+  kind: 'pad',
+  layer: 12,
+  number: '2',
+  x: 100,
+  y: 0,
+  rotation: 0,
+  pad: ['ELLIPSE', 80, 80],
+  hole: ['ROUND', 35],
+  plated: true,
+};
+const silkLine = { kind: 'line', layer: 3, x1: 0, y1: 0, x2: 50, y2: 0, width: 6 };
+
+function addFootprint(primitives: unknown[]) {
+  return { ...FOOTPRINT_TARGET, operation: 'add_primitives', primitives };
+}
+
+describe('library editor focus guard', () => {
+  it('requires documentType, uuid and parent library to all match', async () => {
+    expect(editorKindOf(FOOTPRINT_DOC)).toBe('footprint');
+    expect(editorKindOf(SYMBOL_DOC)).toBe('symbol');
+    expect(editorKindOf({ documentType: 3 })).toBeUndefined();
+    const target = { kind: 'footprint' as const, uuid: 'fp1', libraryUuid: 'lib1' };
+    expect(focusMatches(FOOTPRINT_DOC, target)).toBe(true);
+    expect(focusMatches({ ...FOOTPRINT_DOC, parentLibraryUuid: 'lib2' }, target)).toBe(false);
+    expect(focusMatches({ ...FOOTPRINT_DOC, documentType: 3 }, target)).toBe(false);
+    expect(focusMatches(null, target)).toBe(false);
+    const failing = vi.fn(async () => {
+      throw new Error('boom');
+    });
+    await expect(checkFocus(failing, target)).resolves.toEqual({
+      ok: false,
+      document: null,
+      error: 'boom',
+    });
+  });
+});
+
+describe('library editor primitive tables', () => {
+  it('maps footprint descriptors onto the exact native create signatures', () => {
+    // create(layer, padNumber, x, y, rotation, pad, net, hole, holeOffsetX, holeOffsetY,
+    //        holeRotation, metallization, padType)
+    expect(FOOTPRINT_PRIMITIVES.pad.args(smdPad)).toEqual([
+      1,
+      '1',
+      10,
+      20,
+      90,
+      ['RECT', 60, 40, 0],
+      '',
+      null,
+      0,
+      0,
+      0,
+      false,
+      0,
+    ]);
+    expect(FOOTPRINT_PRIMITIVES.line.args(silkLine)).toEqual(['', 3, 0, 0, 50, 0, 6, false]);
+    expect(
+      FOOTPRINT_PRIMITIVES.arc.args({ ...silkLine, kind: 'arc', angle: 90, width: 5 }),
+    ).toEqual(['', 3, 0, 0, 50, 0, 90, 5, 1, false]);
+    expect(
+      FOOTPRINT_PRIMITIVES.text.args({
+        layer: 3,
+        x: 1,
+        y: 2,
+        text: 'U1',
+        fontSize: 45,
+        lineWidth: 6,
+        alignMode: 5,
+        rotation: 0,
+      }),
+    ).toEqual([3, 1, 2, 'U1', 'default', 45, 6, 5, 0, false, 0, false, false]);
+    expect(() => FOOTPRINT_PRIMITIVES.pad.args({ ...smdPad, layer: 3 })).toThrow('layer');
+    expect(() => FOOTPRINT_PRIMITIVES.pad.args({ ...smdPad, pad: ['RECT'] })).toThrow('pad');
+  });
+
+  it('maps symbol descriptors onto the exact native create signatures', () => {
+    expect(
+      SYMBOL_PRIMITIVES.pin.args({
+        x: 0,
+        y: 10,
+        number: '1',
+        name: 'VCC',
+        rotation: 180,
+        length: 20,
+        shape: 'Clock',
+        type: 'Power',
+      }),
+    ).toEqual([0, 10, '1', 'VCC', 180, 20, null, 'Clock', 'Power']);
+    expect(SYMBOL_PRIMITIVES.rectangle.args({ x: 0, y: 0, width: 40, height: 60 })).toEqual([
+      0,
+      0,
+      40,
+      60,
+      undefined,
+      undefined,
+    ]);
+    expect(SYMBOL_PRIMITIVES.text.args({ x: 1, y: 2, text: 'A', fontSize: 7 })).toEqual([
+      1,
+      2,
+      'A',
+      undefined,
+      null,
+      null,
+      7,
+    ]);
+    expect(SYMBOL_PRIMITIVES.circle.args({ cx: 1, cy: 2, radius: 3 })).toEqual([1, 2, 3]);
+    expect(SYMBOL_PRIMITIVES.polygon.args({ points: [0, 0, 10, 0, 10, 10] })).toEqual([
+      [0, 0, 10, 0, 10, 10],
+    ]);
+    expect(() => SYMBOL_PRIMITIVES.polygon.args({ points: [0, 0, 1] })).toThrow('points');
+  });
+});
+
+describe('library editor add_primitives', () => {
+  it('creates pads with the d.ts argument order and verifies the read-back', async () => {
+    const rt = makeRuntime();
+    const result = (await rt.operations.editorApply(addFootprint([smdPad, thtPad]))) as Record<
+      string,
+      unknown
+    >;
+    expect(rt.callFirst).toHaveBeenCalledWith(
+      ['PCB_PrimitivePad.create'],
+      1,
+      '1',
+      10,
+      20,
+      90,
+      ['RECT', 60, 40, 0],
+      '',
+      null,
+      0,
+      0,
+      0,
+      false,
+      0,
+    );
+    expect(rt.callFirst).toHaveBeenCalledWith(
+      ['PCB_PrimitivePad.create'],
+      12,
+      '2',
+      100,
+      0,
+      0,
+      ['ELLIPSE', 80, 80],
+      '',
+      ['ROUND', 35],
+      0,
+      0,
+      0,
+      true,
+      0,
+    );
+    expect(result).toMatchObject({
+      operation: 'add_primitives',
+      writeOutcome: 'applied',
+      verified: true,
+      errors: [],
+      untrackedIds: [],
+      focusBefore: FOOTPRINT_DOC,
+      focusAfter: FOOTPRINT_DOC,
+    });
+    expect(result.created).toHaveLength(2);
+    expect(rt.calls('.delete')).toHaveLength(0);
+  });
+
+  it('rejects a focus mismatch before any native write', async () => {
+    const rt = makeRuntime({ ...FOOTPRINT_DOC, uuid: 'other' });
+    const result = await rt.operations.editorApply(addFootprint([smdPad]));
+    expect(result).toMatchObject({ writeOutcome: 'not_attempted', verified: false });
+    expect((result as { errors: string[] }).errors[0]).toMatch(/LIBRARY_EDITOR_FOCUS_MISMATCH/);
+    expect(rt.calls('.create')).toHaveLength(0);
+    expect(rt.calls('.getAll')).toHaveLength(0);
+  });
+
+  it('rejects a symbol tab when a footprint write is requested', async () => {
+    const rt = makeRuntime(SYMBOL_DOC);
+    const result = await rt.operations.editorApply(addFootprint([smdPad]));
+    expect(result).toMatchObject({ writeOutcome: 'not_attempted' });
+    expect(rt.calls('.create')).toHaveLength(0);
+  });
+
+  it('reports unknown and skips compensation when focus changes after a write', async () => {
+    const rt = makeRuntime();
+    const create = rt.natives['PCB_PrimitivePad.create'];
+    rt.natives['PCB_PrimitivePad.create'] = (...args: unknown[]) => {
+      rt.setFocus({ ...FOOTPRINT_DOC, uuid: 'fp2' });
+      return create(...args);
+    };
+    const result = await rt.operations.editorApply(addFootprint([smdPad]));
+    expect(result).toMatchObject({ writeOutcome: 'unknown', verified: false });
+    expect((result as { errors: string[] }).errors[0]).toMatch(/FOCUS_CHANGED/);
+    expect(rt.calls('.delete')).toHaveLength(0);
+  });
+
+  it('treats an undefined native create as failure and deletes what it created', async () => {
+    const rt = makeRuntime();
+    rt.natives['PCB_PrimitiveLine.create'] = () => undefined;
+    const result = (await rt.operations.editorApply(addFootprint([smdPad, silkLine]))) as Record<
+      string,
+      unknown
+    >;
+    expect(result).toMatchObject({
+      writeOutcome: 'not_applied',
+      verified: false,
+      rollback: 'compensated',
+      remainingIds: [],
+    });
+    expect((result.errors as string[])[0]).toMatch(/NATIVE_CREATE_FAILED: primitives\[1\]/);
+    expect(rt.calls('PCB_PrimitivePad.delete')).toEqual([
+      [['PCB_PrimitivePad.delete'], ['PCB_PrimitivePad-1']],
+    ]);
+    expect(rt.store.get('PCB_PrimitivePad')!.size).toBe(0);
+  });
+
+  it('compensates a mid-batch native throw', async () => {
+    const rt = makeRuntime();
+    rt.natives['PCB_PrimitiveLine.create'] = () => {
+      throw new Error('canvas refused');
+    };
+    const result = (await rt.operations.editorApply(addFootprint([smdPad, silkLine]))) as Record<
+      string,
+      unknown
+    >;
+    expect(result).toMatchObject({ writeOutcome: 'not_applied', rollback: 'compensated' });
+    expect((result.errors as string[])[0]).toMatch(/canvas refused/);
+  });
+
+  it('compensates a read-back mismatch', async () => {
+    const rt = makeRuntime();
+    rt.natives['PCB_PrimitivePad.create'] = () => {
+      const primitive = { primitiveId: 'pad-x', state: { PadNumber: '9', X: 10, Y: 20 } };
+      rt.store.get('PCB_PrimitivePad')!.set('pad-x', primitive);
+      return primitive;
+    };
+    const result = (await rt.operations.editorApply(addFootprint([smdPad]))) as Record<
+      string,
+      unknown
+    >;
+    expect(result).toMatchObject({ writeOutcome: 'not_applied', rollback: 'compensated' });
+    expect(result.errors).toEqual(['READ_BACK_MISMATCH: primitives[0].number']);
+  });
+
+  it('reports failed rollback and unknown outcome when deletes do not take effect', async () => {
+    const rt = makeRuntime();
+    rt.natives['PCB_PrimitiveLine.create'] = () => undefined;
+    rt.natives['PCB_PrimitivePad.delete'] = () => false;
+    const result = await rt.operations.editorApply(addFootprint([smdPad, silkLine]));
+    expect(result).toMatchObject({
+      writeOutcome: 'unknown',
+      rollback: 'failed',
+      remainingIds: ['PCB_PrimitivePad-1'],
+    });
+  });
+
+  it('fails closed when a native create method is missing', async () => {
+    const rt = makeRuntime();
+    delete rt.natives['PCB_PrimitiveArc.create'];
+    const result = await rt.operations.editorApply(
+      addFootprint([{ ...silkLine, kind: 'arc', angle: 90 }]),
+    );
+    expect(result).toMatchObject({ writeOutcome: 'not_attempted' });
+    expect((result as { errors: string[] }).errors[0]).toMatch(
+      /NATIVE_API_UNAVAILABLE: PCB_PrimitiveArc.create/,
+    );
+    expect(rt.calls('.create')).toHaveLength(0);
+  });
+
+  it('rejects invalid descriptors before any native call', async () => {
+    const rt = makeRuntime();
+    await expect(
+      rt.operations.editorApply(addFootprint([smdPad, { ...silkLine, width: 'wide' }])),
+    ).rejects.toMatchObject({ code: 'INVALID_PARAMS', message: /primitives\[1\]\.width/ });
+    await expect(rt.operations.editorApply(addFootprint([{ kind: 'pin' }]))).rejects.toMatchObject({
+      code: 'INVALID_PARAMS',
+    });
+    await expect(rt.operations.editorApply(addFootprint([]))).rejects.toMatchObject({
+      code: 'INVALID_PARAMS',
+    });
+    await expect(
+      rt.operations.editorApply({ ...FOOTPRINT_TARGET, uuid: '../x', operation: 'save' }),
+    ).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+    await expect(
+      rt.operations.editorApply({ ...FOOTPRINT_TARGET, operation: 'delete' }),
+    ).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+    expect(rt.callFirst).not.toHaveBeenCalled();
+  });
+
+  it('creates symbol pins and verifies pin numbers', async () => {
+    const rt = makeRuntime(SYMBOL_DOC);
+    const result = await rt.operations.editorApply({
+      ...SYMBOL_TARGET,
+      operation: 'add_primitives',
+      primitives: [
+        { kind: 'pin', x: 0, y: 0, number: '1', name: 'A', rotation: 0 },
+        { kind: 'rectangle', x: 10, y: 10, width: 40, height: 40 },
+      ],
+    });
+    expect(result).toMatchObject({ writeOutcome: 'applied', verified: true });
+    expect(rt.callFirst).toHaveBeenCalledWith(
+      ['SCH_PrimitivePin.create'],
+      0,
+      0,
+      '1',
+      'A',
+      0,
+      undefined,
+      null,
+      undefined,
+      undefined,
+    );
+  });
+});
+
+describe('library editor wizard and save', () => {
+  const wizard = { ...FOOTPRINT_TARGET, operation: 'wizard', params: { type: 'Chip' } };
+
+  it('reports not_applied when the wizard returns false and nothing changed', async () => {
+    const rt = makeRuntime();
+    rt.natives['LIB_Footprint.generateFootprintByWizard'] = () => false;
+    const result = await rt.operations.editorApply(wizard);
+    expect(result).toMatchObject({
+      operation: 'wizard',
+      writeOutcome: 'not_applied',
+      verified: false,
+      nativeResult: false,
+      counts: { before: 0, after: 0 },
+    });
+    expect(rt.callFirst).toHaveBeenCalledWith(['LIB_Footprint.generateFootprintByWizard'], {
+      type: 'Chip',
+    });
+  });
+
+  it('requires pads after a true wizard result', async () => {
+    const rt = makeRuntime();
+    expect(await rt.operations.editorApply(wizard)).toMatchObject({
+      writeOutcome: 'unknown',
+      nativeResult: true,
+    });
+    rt.natives['LIB_Footprint.generateFootprintByWizard'] = () => {
+      rt.natives['PCB_PrimitivePad.create'](1, '1', 0, 0);
+      return true;
+    };
+    expect(await rt.operations.editorApply(wizard)).toMatchObject({
+      writeOutcome: 'applied',
+      verified: true,
+      counts: { before: 0, after: 1 },
+    });
+  });
+
+  it('reports unknown when a wizard changes the canvas but returns false', async () => {
+    const rt = makeRuntime();
+    rt.natives['LIB_Footprint.generateFootprintByWizard'] = () => {
+      rt.natives['PCB_PrimitivePad.create'](1, '1', 0, 0);
+      return false;
+    };
+    expect(await rt.operations.editorApply(wizard)).toMatchObject({ writeOutcome: 'unknown' });
+  });
+
+  it('checks focus before the symbol wizard', async () => {
+    const rt = makeRuntime(FOOTPRINT_DOC);
+    const result = await rt.operations.editorApply({
+      ...SYMBOL_TARGET,
+      operation: 'wizard',
+      params: { type: 'DIP', pinsOnLeft: 4, pinsOnRight: 4 },
+    });
+    expect(result).toMatchObject({ writeOutcome: 'not_attempted' });
+    expect(rt.calls('generateSymbolByWizard')).toHaveLength(0);
+    await expect(
+      rt.operations.editorApply({ ...SYMBOL_TARGET, operation: 'wizard', params: {} }),
+    ).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+  });
+
+  it('acknowledges a save without claiming persistence', async () => {
+    const rt = makeRuntime(SYMBOL_DOC);
+    const result = await rt.operations.editorApply({ ...SYMBOL_TARGET, operation: 'save' });
+    expect(result).toMatchObject({
+      operation: 'save',
+      writeOutcome: 'applied',
+      verified: false,
+      nativeResult: true,
+      persistenceVerified: false,
+    });
+    expect(rt.calls('SCH_Document.save')).toHaveLength(1);
+    rt.natives['SCH_Document.save'] = () => false;
+    expect(await rt.operations.editorApply({ ...SYMBOL_TARGET, operation: 'save' })).toMatchObject({
+      writeOutcome: 'not_applied',
+    });
+    rt.natives['SCH_Document.save'] = () => {
+      throw new Error('upload failed');
+    };
+    expect(await rt.operations.editorApply({ ...SYMBOL_TARGET, operation: 'save' })).toMatchObject({
+      writeOutcome: 'unknown',
+      errors: ['NATIVE_FAILED: upload failed'],
+    });
+  });
+
+  it('reports an unreadable focus as not attempted', async () => {
+    const rt = makeRuntime();
+    delete rt.natives['DMT_SelectControl.getCurrentDocumentInfo'];
+    const result = await rt.operations.editorApply({ ...FOOTPRINT_TARGET, operation: 'save' });
+    expect(result).toMatchObject({ writeOutcome: 'not_attempted' });
+    expect((result as { errors: string[] }).errors[0]).toMatch(/FOCUS_UNAVAILABLE/);
+    expect(rt.calls('PCB_Document.save')).toHaveLength(0);
+  });
+});
+
+describe('library editor state', () => {
+  it('summarises the focused footprint inventory and focus match', async () => {
+    const rt = makeRuntime();
+    rt.natives['PCB_PrimitivePad.create'](1, 'A1', 5, 6);
+    rt.natives['PCB_PrimitiveRegion.getAll'] = () => {
+      throw new Error('not here');
+    };
+    const state = await rt.operations.editorState({ expected: FOOTPRINT_TARGET });
+    expect(state).toMatchObject({
+      document: FOOTPRINT_DOC,
+      kind: 'footprint',
+      focusMatches: true,
+      inventory: {
+        pads: [{ id: 'PCB_PrimitivePad-1', padNumber: 'A1', x: 5, y: 6, layer: 1 }],
+        lines: [],
+        regions: null,
+      },
+      errors: ['regions: not here'],
+    });
+  });
+
+  it('omits inventory on request and for non-library tabs', async () => {
+    const rt = makeRuntime();
+    expect(await rt.operations.editorState({ includeInventory: false })).toEqual({
+      document: FOOTPRINT_DOC,
+      kind: 'footprint',
+    });
+    rt.setFocus({ documentType: 3, uuid: 'pcb' });
+    expect(await rt.operations.editorState({ expected: SYMBOL_TARGET })).toEqual({
+      document: { documentType: 3, uuid: 'pcb' },
+      kind: null,
+      focusMatches: false,
+    });
+    rt.setFocus(undefined);
+    expect(await rt.operations.editorState({})).toEqual({ document: null, kind: null });
+  });
+});
