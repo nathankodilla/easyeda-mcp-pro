@@ -1583,6 +1583,8 @@ describe('PCB Write Tools', () => {
     const classReply = {
       strategy: 'ids',
       complete: true,
+      nativeStatus: 'ok',
+      nativeReturnedCount: 1,
       capabilities: { rebuildByIds: true, rebuildByLayer: true, commandGroup: true },
       results: [
         { pourId: 'pour-1', status: 'rebuilt', fillCount: 2, pouredIds: ['poured-9'] },
@@ -1667,6 +1669,49 @@ describe('PCB Write Tools', () => {
         success: false,
         strategy: 'ids',
         classRebuild: { writeOutcome: 'unknown' },
+      });
+    });
+
+    it('auto never falls back to the legacy rebuild while the shared copper latch is held', async () => {
+      routeBridge({
+        'pcb.rebuildPours': () => {
+          throw Object.assign(new Error('A previous copper write ended unverified.'), {
+            code: 'RECONCILIATION_REQUIRED',
+          });
+        },
+        'pcb.rebuildCopper': () => instanceReply,
+      });
+      const result = await registry
+        .get('easyeda_pcb_rebuild_copper')
+        ?.handler(context, { pourIds: ['pour-1'], confirmWrite: true });
+      expect(methods()).toEqual(['api.call', 'pcb.rebuildPours']);
+      expect(result).toMatchObject({
+        success: false,
+        strategy: 'ids',
+        attemptedCount: 0,
+        classRebuild: { writeOutcome: 'not_attempted' },
+      });
+    });
+
+    it('does not report old copper as rebuilt or verified when the native class rebuild threw', async () => {
+      routeBridge({
+        'pcb.rebuildPours': () => ({
+          ...classReply,
+          nativeStatus: 'error',
+          nativeReturnedCount: null,
+          error: 'native failed',
+          copperChanged: false,
+          results: [{ pourId: 'pour-1', status: 'error', fillCount: 2, pouredIds: ['poured-9'] }],
+        }),
+      });
+      const result = await registry
+        .get('easyeda_pcb_rebuild_copper')
+        ?.handler(context, { pourIds: ['pour-1'], confirmWrite: true });
+      expect(result).toMatchObject({
+        success: false,
+        rebuiltCount: 0,
+        results: [{ pourId: 'pour-1', status: 'error', verified: false }],
+        classRebuild: { writeOutcome: 'not_applied', verified: false },
       });
     });
 

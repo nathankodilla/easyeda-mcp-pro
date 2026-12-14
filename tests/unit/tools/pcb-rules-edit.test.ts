@@ -31,6 +31,9 @@ class FakeRules {
   named = new Map<string, Json>([['Existing', { Track: { Default: { min: 5 } } }]]);
   writeMode: WriteMode = 'ok';
   restoreMode: 'ok' | 'false' = 'ok';
+  /** ok: list mirrors `named`; unreadable: list call returns null; hidden: list has extra names. */
+  listMode: 'ok' | 'unreadable' = 'ok';
+  hiddenNames: string[] = [];
   writes: Array<{ path: string; args: unknown[] }> = [];
   calls: Array<{ path: string; params: Json }> = [];
 
@@ -54,6 +57,13 @@ class FakeRules {
     if (path === 'PCB_Drc.getNetRules') return clone(this.netRules);
     if (path === 'PCB_Drc.getNetByNetRules') return clone(this.netByNet);
     if (path === 'PCB_Drc.getRegionRules') return clone(this.regionRules);
+    if (path === 'PCB_Drc.getAllRuleConfigurations') {
+      if (this.listMode === 'unreadable') return undefined;
+      return [...this.named.keys(), ...this.hiddenNames, 'System Default'].map((name) => ({
+        name,
+        config: '[MaxDepth]',
+      }));
+    }
     if (path === 'PCB_Drc.getRuleConfiguration') {
       const found = this.named.get(args[0] as string);
       return found ? { config: clone(found), name: args[0] } : undefined;
@@ -409,6 +419,53 @@ describe('easyeda_pcb_edit_design_rules', () => {
       expect(fake.named.has('Fresh')).toBe(false);
     });
 
+    it('refuses saveAs when the configuration list cannot prove the name absent', async () => {
+      fake.listMode = 'unreadable';
+      const out = await run({
+        ...apply,
+        target: 'current',
+        patch: trackPatch,
+        saveAs: { name: 'Fresh' },
+      });
+      expect((out.errors as string[])[0]).toMatch(/^ABSENCE_UNPROVEN/);
+      expect(fake.writes).toHaveLength(0);
+    });
+
+    it('refuses saveAs when the name is listed but getRuleConfiguration returns nothing', async () => {
+      fake.hiddenNames = ['Hidden'];
+      const out = await run({
+        ...apply,
+        target: 'current',
+        patch: trackPatch,
+        saveAs: { name: 'Hidden', allowOverwrite: true },
+      });
+      expect((out.errors as string[])[0]).toMatch(/^NAME_UNREADABLE/);
+      expect(fake.writes).toHaveLength(0);
+    });
+
+    it('never deletes or restores a named configuration after a rejected save', async () => {
+      fake.writeMode = 'false';
+      // A rejected save that still left a (foreign) configuration under the name.
+      const original = fake.bridge.bind(fake);
+      fake.bridge = (method: string, params: Json) => {
+        const result = original(method, params);
+        if ((params.path as string) === 'PCB_Drc.saveRuleConfiguration') {
+          fake.named.set('Fresh', { Track: { Default: { min: 99 } } });
+        }
+        return result;
+      };
+      const out = await run({
+        ...apply,
+        target: 'current',
+        patch: trackPatch,
+        saveAs: { name: 'Fresh' },
+      });
+      expect(out.writeOutcome).toBe('unknown');
+      expect((out.errors as string[]).join(' ')).toContain('RESTORE_SKIPPED');
+      expect(fake.writes.map((w) => w.path)).toEqual(['PCB_Drc.saveRuleConfiguration']);
+      expect(fake.named.get('Fresh')).toEqual({ Track: { Default: { min: 99 } } });
+    });
+
     it('restores the overwritten named configuration on mismatch', async () => {
       fake.writeMode = 'mangle';
       const out = await run({
@@ -420,5 +477,23 @@ describe('easyeda_pcb_edit_design_rules', () => {
       expect(out).toMatchObject({ writeOutcome: 'not_applied', rollback: 'compensated' });
       expect(fake.named.get('Existing')).toEqual({ Track: { Default: { min: 5 } } });
     });
+  });
+});
+
+describe('easyeda_pcb_edit_design_rules input bounds', () => {
+  it('rejects an over-deep or oversized patch/replace at the schema', () => {
+    const registry = new ToolRegistry();
+    registerPcbRulesEditTools(registry);
+    const schema = registry.get('easyeda_pcb_edit_design_rules')!.inputSchema;
+    let deep: unknown = 1;
+    for (let i = 0; i < 40; i += 1) deep = { a: deep };
+    expect(schema.safeParse({ target: 'current', patch: deep }).success).toBe(false);
+    const big = { blob: 'x'.repeat(1024 * 1024 + 1) };
+    const parsed = schema.safeParse({ target: 'current', replace: big });
+    expect(parsed.success).toBe(false);
+    expect(JSON.stringify(parsed.error?.issues)).toContain('EDIT_TOO_LARGE');
+    expect(
+      schema.safeParse({ target: 'current', patch: { Track: { Default: { min: 8 } } } }).success,
+    ).toBe(true);
   });
 });

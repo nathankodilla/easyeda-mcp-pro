@@ -445,6 +445,8 @@ describe('PCB pour and image tools', () => {
       bridge(() => ({
         strategy: 'ids',
         complete: true,
+        nativeStatus: 'ok',
+        nativeReturnedCount: 1,
         capabilities: { rebuildByIds: true, rebuildByLayer: false, commandGroup: true },
         results: [
           { pourId: 'p1', status: 'rebuilt', fillCount: 2 },
@@ -469,6 +471,44 @@ describe('PCB pour and image tools', () => {
         persisted: false,
       });
       expect(result.results).toHaveLength(2);
+    });
+
+    it('maps a thrown native rebuild with unchanged copper to not_applied, never verified', async () => {
+      bridge(() => ({
+        strategy: 'ids',
+        complete: true,
+        nativeStatus: 'error',
+        nativeReturnedCount: null,
+        error: 'native failed',
+        copperChanged: false,
+        results: [{ pourId: 'p1', status: 'error', fillCount: 3, changed: false }],
+        collateralPourIds: [],
+      }));
+      const result = await handlePcbRebuildPours(context, { strategy: 'ids', pourIds: ['p1'] });
+      expect(result).toMatchObject({
+        success: false,
+        writeOutcome: 'not_applied',
+        verified: false,
+      });
+      expect(result.results).toEqual([
+        { pourId: 'p1', status: 'error', fillCount: 3, changed: false },
+      ]);
+      expect(result.errors.join(' ')).toContain('native failed');
+    });
+
+    it('never reports old copper as rebuilt for an undefined native return', async () => {
+      // Older extension shape: no nativeStatus; existing fill reported as 'rebuilt'.
+      bridge(() => ({
+        strategy: 'ids',
+        complete: true,
+        nativeReturnedCount: null,
+        results: [{ pourId: 'p1', status: 'rebuilt', fillCount: 3, changed: true }],
+        collateralPourIds: [],
+      }));
+      const result = await handlePcbRebuildPours(context, { strategy: 'ids', pourIds: ['p1'] });
+      expect(result).toMatchObject({ success: false, writeOutcome: 'unknown', verified: false });
+      expect(result.results?.[0]).toMatchObject({ status: 'error' });
+      expect(result.errors.join(' ')).toContain('acceptance is unproven');
     });
 
     it('rejects mixed strategy inputs and reports timeouts as unknown', async () => {

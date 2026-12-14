@@ -95,11 +95,27 @@ const outputSchema = z.object({
   violations: z.array(violationSchema),
   groups: z.array(z.object({ name: z.string(), count: z.number() })).optional(),
   incompleteReasons: z.array(z.string()),
-  units: z.literal('mil'),
+  units: z
+    .object({
+      position: z.literal('mil'),
+      minDistance: z.literal('unspecified'),
+      clearance: z.literal('unspecified'),
+    })
+    .describe(
+      'Per-field units: the d.ts documents position in mil only; minDistance and clearance ' +
+        'are native values in an undocumented unit.',
+    ),
   evidence: nativeEvidenceSchema,
   errors: z.array(z.string()),
 });
 type DrcDetailsOutput = z.infer<typeof outputSchema>;
+
+/** Only position is documented in mil; distances are passed through unconverted. */
+const DRC_UNITS: DrcDetailsOutput['units'] = {
+  position: 'mil',
+  minDistance: 'unspecified',
+  clearance: 'unspecified',
+};
 
 // ── pure result summary ─────────────────────────────────────────────────────
 
@@ -284,7 +300,7 @@ function emptyOutput(input: DrcDetailsInput, errors: string[], pcbUuid?: string)
     hasMore: false,
     violations: [],
     incompleteReasons: ['NO_RESULT: no DRC result was read.'],
-    units: 'mil',
+    units: DRC_UNITS,
     evidence: { contract: NATIVE_API_CONTRACT, liveVerified: false },
     errors,
   };
@@ -313,7 +329,7 @@ function pagedOutput(
     violations: page,
     ...(summary.groups ? { groups: summary.groups } : {}),
     incompleteReasons: summary.incompleteReasons,
-    units: 'mil',
+    units: DRC_UNITS,
     evidence: { contract: NATIVE_API_CONTRACT, liveVerified: false },
     errors,
   };
@@ -406,8 +422,8 @@ const drcDetailsTool: ToolDefinition<typeof inputSchema, typeof outputSchema> = 
   title: 'Read PCB DRC violation details',
   description:
     'Run a detailed native PCB DRC or read the last result and return per-violation details ' +
-    'in mil, paged up to 500 per call. Incomplete, still-checking or failed-rule results are ' +
-    'reported as complete=false and never as a pass. Requires the PCB to be focused.',
+    '(positions in mil), paged up to 500 per call. Incomplete, still-checking or failed-rule ' +
+    'results are reported as complete=false and never as a pass. Requires the PCB to be focused.',
   profile: 'full',
   evidence: ['pro-api-types'],
   risk: 'low',

@@ -61,6 +61,7 @@ const arrangeOutputSchema = nativeOpOutputSchema.extend({
       pageUuid: z.string().optional(),
       verified: z.boolean(),
       error: z.string().optional(),
+      warning: z.string().optional(),
     })
     .optional(),
   diff: z.unknown().optional(),
@@ -395,7 +396,9 @@ const arrangeInput = z.object({
   backupPage: z
     .boolean()
     .default(true)
-    .describe('Copy the page with DMT_Schematic.copySchematicPage before the write.'),
+    .describe(
+      'Copy the page with DMT_Schematic.copySchematicPage before the write. The copy stays in the same schematic and duplicates designators: delete it after review.',
+    ),
   confirmWrite: confirmField,
 });
 type ArrangeInput = z.infer<typeof arrangeInput>;
@@ -479,6 +482,7 @@ async function backupPage(ctx: ToolContext, pin: PinnedTargetDocument): Promise<
       pageUuid: copied,
       verified: ok,
       ...(ok ? {} : { error: 'BACKUP_UNVERIFIED: the copied page could not be read back.' }),
+      warning: BACKUP_PAGE_WARNING,
     };
   } catch (error) {
     return {
@@ -486,9 +490,20 @@ async function backupPage(ctx: ToolContext, pin: PinnedTargetDocument): Promise<
       pageUuid: copied,
       verified: false,
       error: describeError(error, 'getSchematicPageInfo'),
+      warning: BACKUP_PAGE_WARNING,
     };
   }
 }
+
+/** copySchematicPage(page) without a target copies into the SAME schematic (d.ts 2725). */
+const BACKUP_PAGE_WARNING =
+  'BACKUP_DUPLICATES_DESIGNATORS: the backup page is a copy inside the same schematic; its ' +
+  'components duplicate designators and join the netlist/PCB sync until the page is deleted.';
+
+/** The inventory covers wires and schematic.listComponents (BOM components) only. */
+const PARTIAL_INVENTORY_NOTE =
+  'PARTIAL_INVENTORY: the read-back covers wire ids and BOM component positions only; ' +
+  'other objects (net flags, ports, text, wire geometry) may have changed.';
 
 interface ArrangeRun {
   result?: unknown;
@@ -508,8 +523,9 @@ function arrangeOutcome(
   }
   const acknowledged = run.result !== undefined && run.result !== null && run.result !== false;
   const changed = after !== undefined && !inventoryUnchanged(before, after);
-  if (acknowledged) return { writeOutcome: 'applied', verified: changed };
-  if (after !== undefined && !changed) return { writeOutcome: 'not_applied', verified: false };
+  // An observed change proves a write. Without one, the partial inventory (wire ids + BOM
+  // positions) proves neither an acknowledged no-op nor an unapplied write: unknown.
+  if (acknowledged && changed) return { writeOutcome: 'applied', verified: true };
   return { writeOutcome: 'unknown', verified: false };
 }
 
@@ -527,9 +543,10 @@ function arrangeErrors(
     );
   }
   if (afterError) errors.push(afterError);
-  if (outcome.writeOutcome === 'applied' && !outcome.verified && !afterError) {
+  if (outcome.writeOutcome === 'unknown' && run.error === undefined && !afterError) {
     errors.push(
-      'NO_CHANGE_OBSERVED: native acknowledged but wires and component positions are unchanged.',
+      'NO_CHANGE_OBSERVED: wire ids and BOM component positions are unchanged.',
+      PARTIAL_INVENTORY_NOTE,
     );
   }
   return errors;

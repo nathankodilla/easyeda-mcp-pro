@@ -387,7 +387,9 @@ export function registerPcbCommandGroupTools(
       description:
         `Status, begin, commit, roll back, undo or redo a native PCB command group (${NATIVE_API_CONTRACT}, beta). ` +
         'Writes need mode apply and confirmWrite. Rollback and undo discard edits. forget clears a dangling server record only.',
-      risk: 'medium',
+      // High: rollback/undo_last discard an unbounded set of edits, and undo_last undoes the
+      // last committed native group, which need not be one this server opened.
+      risk: 'high',
       destructive: true,
     },
     pcbCommandGroupInputSchema,

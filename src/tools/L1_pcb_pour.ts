@@ -640,15 +640,56 @@ function rebuildResult(
   return { success: success ?? envelope.verified, ...envelope, persisted: false, ...rest };
 }
 
+/** Native acceptance: no thrown error and an array return (Promise<Array<IPCB_PrimitivePoured>>). */
+function nativeRebuildAccepted(r: Record<string, unknown>): boolean {
+  return (
+    r.error === undefined &&
+    typeof r.nativeReturnedCount === 'number' &&
+    (r.nativeStatus === undefined || r.nativeStatus === 'ok')
+  );
+}
+
+/** Post-state equals pre-state: no target changed and no collateral source changed. */
+function copperUnchanged(r: Record<string, unknown>, results: Record<string, unknown>[]): boolean {
+  if (typeof r.copperChanged === 'boolean') return !r.copperChanged;
+  return (
+    results.every((item) => item.changed === false) && stringList(r.collateralPourIds).length === 0
+  );
+}
+
+function rebuildErrors(r: Record<string, unknown>, accepted: boolean): string[] {
+  if (typeof r.error === 'string') return [`Native rebuild error: ${r.error}`];
+  if (!accepted) return ['Native rebuild returned no Poured array; acceptance is unproven.'];
+  return [];
+}
+
+/**
+ * applied/verified only for an accepted native return with a readable post-state. A
+ * rejected native call is not_applied only when the read post-state equals the pre-state;
+ * otherwise (or when unreadable) unknown. Existing fill is never reported as rebuilt then.
+ */
+function rebuildOutcome(
+  r: Record<string, unknown>,
+  results: Record<string, unknown>[],
+  accepted: boolean,
+): WriteOutcome {
+  if (r.complete !== true) return 'unknown';
+  if (accepted) return 'applied';
+  return copperUnchanged(r, results) ? 'not_applied' : 'unknown';
+}
+
 function mapRebuildReply(reply: unknown): PcbRebuildPoursOutput {
   const r = isRecord(reply) ? reply : {};
-  const results = Array.isArray(r.results) ? r.results.filter(isRecord) : [];
+  const accepted = nativeRebuildAccepted(r);
+  const raw = Array.isArray(r.results) ? r.results.filter(isRecord) : [];
+  const results = accepted ? raw : raw.map((item) => ({ ...item, status: 'error' }));
   const complete = r.complete === true;
-  const errors = typeof r.error === 'string' ? [`Native rebuild error: ${r.error}`] : [];
+  const errors = rebuildErrors(r, accepted);
+  const outcome = rebuildOutcome(r, raw, accepted);
   const allRebuilt =
-    complete && results.length > 0 && results.every((item) => item.status === 'rebuilt');
-  return rebuildResult(complete ? 'applied' : 'unknown', {
-    verified: complete,
+    outcome === 'applied' && results.length > 0 && results.every((i) => i.status === 'rebuilt');
+  return rebuildResult(outcome, {
+    verified: outcome === 'applied',
     success: allRebuilt && errors.length === 0,
     ...(r.strategy === 'ids' || r.strategy === 'layer' ? { strategy: r.strategy } : {}),
     complete,

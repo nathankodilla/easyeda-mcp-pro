@@ -57,7 +57,7 @@ import {
   padShapeTuple,
   pickRequestedState,
   planPadPairStep,
-  polygonInputSchema,
+  singlePolygonInputSchema,
   preflightPadPair,
   requestedStateEqual,
   restoreProperties,
@@ -1065,7 +1065,7 @@ export const pcbAddFillInputSchema = z.object({
     .describe(
       'Fill layer: copper 1/2/15-44, silk/mask/paste/assembly 3-10, document 13, mechanical 14, custom 71-100, or 12 for a board cut-out.',
     ),
-  polygon: polygonInputSchema,
+  polygon: singlePolygonInputSchema,
   net: z.string().max(255).default('').describe('Net name; empty for no net.'),
   fillMode: z
     .literal('solid')
@@ -1204,9 +1204,15 @@ async function applyDelete(dc: DeleteContext): Promise<PcbEditOutput> {
     if (writeNotSent(err)) return refuse('apply', [describeEditError(err, 'delete')], dc.extras);
     failure = err;
   }
-  // One read-back, never a retry.
+  // One read-back, never a retry. After a timeout or native throw the delete may still be
+  // running: read only the id inventory (one getAllPrimitiveId call) and skip the chunked
+  // direct gets. After a returned reply, the inventory plus the direct gets (paged in
+  // GET_CHUNK calls) form one logical read-back of the same targets.
   const after = await tryReadIdSet(dc.ctx, dc.cls, dc.pin.opts);
-  const returned = (await readReturned(dc.ctx, dc.cls, dc.ids, dc.pin.opts)) ?? new Map();
+  const returned =
+    failure === undefined
+      ? ((await readReturned(dc.ctx, dc.cls, dc.ids, dc.pin.opts)) ?? new Map())
+      : new Map<string, Record<string, unknown>>();
   const { statuses, inventoryConsistent } = classifyDeletion(
     dc.ids,
     dc.beforeIds,
@@ -1550,7 +1556,29 @@ interface NetlistContext {
   extras: OutputExtras;
 }
 
-function netReadBack(before: NetState, after: NetState | undefined) {
+/** After a setNetlist timeout: exactly one read (net names), outcome always unknown. */
+async function netlistTimedOut(nc: NetlistContext, failure: unknown): Promise<PcbEditOutput> {
+  let nets: string[] | undefined;
+  let readError: string | undefined;
+  try {
+    const raw = await callNative(nc.ctx, 'PCB_Net.getAllNetsName', [], nc.pin.opts);
+    if (Array.isArray(raw) && raw.every((n) => typeof n === 'string')) nets = raw as string[];
+    else readError = 'READ_BACK_FAILED: PCB_Net.getAllNetsName returned no name list.';
+  } catch (err) {
+    readError = describeEditError(err, 'netlist read-back');
+  }
+  return editOutput(
+    {
+      mode: 'apply',
+      writeOutcome: 'unknown',
+      readBack: netReadBack(nc.before, nets ? { nets } : undefined),
+      errors: [describeEditError(failure, 'PCB_Net.setNetlist'), ...(readError ? [readError] : [])],
+    },
+    nc.extras,
+  );
+}
+
+function netReadBack(before: NetState, after: Pick<NetState, 'nets'> | undefined) {
   return {
     beforeNetCount: before.nets.length,
     ...(after
@@ -1595,6 +1623,8 @@ async function applyNetlist(nc: NetlistContext): Promise<PcbEditOutput> {
       return refuse('apply', [describeEditError(err, 'PCB_Net.setNetlist')], nc.extras);
     failure = err;
   }
+  if (failure !== undefined && isBridgeTimeout(failure)) return netlistTimedOut(nc, failure);
+  // getNetlist + getAllNetsName together are one logical read-back of the netlist state.
   const after = await tryReadNetState(nc.ctx, nc.input.type, nc.pin.opts);
   const readBack = netReadBack(nc.before, after.state);
   const readErrors = after.error ? [after.error] : [];
@@ -1617,12 +1647,11 @@ async function applyNetlist(nc: NetlistContext): Promise<PcbEditOutput> {
     failure !== undefined
       ? describeEditError(failure, 'PCB_Net.setNetlist')
       : `NATIVE_REJECTED: setNetlist returned ${JSON.stringify(reply) ?? 'undefined'}.`;
-  const mayClaim = failure === undefined || !isBridgeTimeout(failure);
+  // Timeouts returned above; a rejection or native throw may claim not_applied on equal state.
   return editOutput(
     {
       mode: 'apply',
-      writeOutcome:
-        mayClaim && netlistUnchanged(nc.before, after.state) ? 'not_applied' : 'unknown',
+      writeOutcome: netlistUnchanged(nc.before, after.state) ? 'not_applied' : 'unknown',
       readBack,
       errors: [message, ...readErrors],
     },

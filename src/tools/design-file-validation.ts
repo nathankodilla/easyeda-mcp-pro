@@ -286,20 +286,49 @@ function validateAltium(buffer: Buffer): DesignFileValidation {
     : reject('Altium export is neither a ZIP archive nor an Altium binary document.');
 }
 
-/** Flying-probe test data: a ZIP archive or a non-empty text file. */
-function validateFlyingProbe(buffer: Buffer, text: string | undefined): DesignFileValidation {
-  if ((zipFiles(buffer)?.length ?? 0) > 0) return accept('zip', 'application/zip');
-  return text && nonEmptyLines(text).length > 0
-    ? accept('txt', 'text/plain')
-    : reject('Flying-probe export is neither a ZIP archive nor a text file.');
+/** Markup (HTML/XML error pages) or JSON (error objects) instead of a data file. */
+function looksLikeMarkupOrJson(start: string): boolean {
+  return /^[<{[]/.test(start);
 }
 
-/** IDX (ProSTEP EDMD): an XML document, or a ZIP archive of it. */
+const NUMERIC_FIELD = /^[-+]?\d+(?:\.\d+)?$/;
+
+/** A delimited data row: at least two numeric fields (comma, tab, semicolon or space separated). */
+function isDataRow(line: string): boolean {
+  const fields = line.split(/[,\t;]|\s+/).filter((field) => NUMERIC_FIELD.test(field.trim()));
+  return fields.length >= 2;
+}
+
+/** Flying-probe test data: a ZIP archive or a delimited text table with numeric rows. */
+function validateFlyingProbe(buffer: Buffer, text: string | undefined): DesignFileValidation {
+  if ((zipFiles(buffer)?.length ?? 0) > 0) return accept('zip', 'application/zip');
+  const start = text ? head(text).trimStart() : '';
+  const table = text !== undefined && !looksLikeMarkupOrJson(start) && nonEmptyLines(head(text));
+  return table && table.some(isDataRow)
+    ? accept('txt', 'text/plain')
+    : reject('Flying-probe export is neither a ZIP archive nor a delimited text table.');
+}
+
+/** IDX (ProSTEP EDMD): an XML document with an EDMDDataSet root, or a ZIP archive of it. */
 function validateIdx(buffer: Buffer, text: string | undefined): DesignFileValidation {
-  if (text && head(text).trimStart().startsWith('<')) return accept('idx', 'application/xml');
+  const start = text ? head(text).trimStart() : '';
+  const html = /^<!DOCTYPE\s+html|^<html[\s>]/i.test(start);
+  if (start.startsWith('<') && !html && /<(?:[\w.-]+:)?EDMDDataSet[\s>/]/.test(start)) {
+    return accept('idx', 'application/xml');
+  }
   return (zipFiles(buffer)?.length ?? 0) > 0
     ? accept('zip', 'application/zip')
-    : reject('IDX export is neither an XML document nor a ZIP archive.');
+    : reject('IDX export is neither an EDMD XML document nor a ZIP archive.');
+}
+
+const OBJ_VERTEX = /^v\s+[-+\d.eE]+\s+[-+\d.eE]+\s+[-+\d.eE]+/;
+
+/** Wavefront OBJ: at least three numeric vertex lines and one face line. */
+function isObj(start: string): boolean {
+  const lines = nonEmptyLines(start).map((line) => line.trim());
+  return (
+    lines.filter((line) => OBJ_VERTEX.test(line)).length >= 3 && lines.some((l) => /^f\s/.test(l))
+  );
 }
 
 function isBinaryStl(buffer: Buffer): boolean {
@@ -311,7 +340,7 @@ function validateShell3d(buffer: Buffer, text: string | undefined): DesignFileVa
   const start = text ? head(text).trimStart() : '';
   if (start.startsWith('ISO-10303-21')) return accept('step', 'model/step');
   if (/^solid[\s\S]*facet/.test(start)) return accept('stl', 'model/stl');
-  if (/^v\s/m.test(start)) return accept('obj', 'model/obj');
+  if (isObj(start)) return accept('obj', 'model/obj');
   if (isBinaryStl(buffer)) return accept('stl', 'model/stl');
   return (zipFiles(buffer)?.length ?? 0) > 0
     ? accept('zip', 'application/zip')

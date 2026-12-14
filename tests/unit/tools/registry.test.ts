@@ -1188,6 +1188,7 @@ describe('ToolRegistry', () => {
         'easyeda_pcb_auto_job',
         'easyeda_pcb_autoroute',
         'easyeda_pcb_clear_routing',
+        'easyeda_pcb_command_group',
         'easyeda_pcb_delete_component',
         'easyeda_pcb_delete_primitives',
         'easyeda_pcb_edit_design_rules',

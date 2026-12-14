@@ -18,6 +18,7 @@ import {
   planPadPairStep,
   polygonSourceOf,
   preflightPadPair,
+  PRIMITIVE_PROPERTY_SCHEMAS,
   requestedStateEqual,
   restoreProperties,
   stateKey,
@@ -106,9 +107,46 @@ describe('pad tuples', () => {
       hole: null,
       complexPolygon: { $polygon: ['R', 0, 0, 10, 10, 0, 0] },
     });
-    expect(toNativeProperties({ polygon: [[0, 0, 'L', 1, 1, 2, 0]] })).toEqual({
-      polygon: { $complexPolygon: [[0, 0, 'L', 1, 1, 2, 0]] },
+    // d.ts accepts only IPCB_Polygon for region/pour/fill/polyline: never send a complex one.
+    expect(() => toNativeProperties({ polygon: [[0, 0, 'L', 1, 1, 2, 0]] })).toThrow(
+      /Multi-contour/,
+    );
+  });
+
+  it('rejects nested multi-contour sources for region, pour and fill (F7)', () => {
+    const nested = [
+      ['R', 0, 0, 10, 10, 0, 0],
+      ['R', 2, -2, 2, 2, 0, 0],
+    ];
+    for (const kind of ['region', 'pour', 'fill'] as const) {
+      expect(
+        PRIMITIVE_PROPERTY_SCHEMAS[kind].safeParse({ complexPolygon: nested }).success,
+        kind,
+      ).toBe(false);
+      expect(
+        PRIMITIVE_PROPERTY_SCHEMAS[kind].safeParse({ complexPolygon: nested[0] }).success,
+        kind,
+      ).toBe(true);
+    }
+  });
+
+  it('restores a one-contour nested before-state flat and refuses a multi-contour one', () => {
+    const one = restoreProperties(['complexPolygon'], {
+      ComplexPolygon: { complexPolygon: [['R', 0, 0, 1, 1, 0, 0]] },
     });
+    const many = restoreProperties(['complexPolygon'], {
+      ComplexPolygon: {
+        complexPolygon: [
+          ['R', 0, 0, 1, 1, 0, 0],
+          ['R', 5, 5, 1, 1, 0, 0],
+        ],
+      },
+    });
+    expect(one).toEqual({
+      properties: { complexPolygon: { $polygon: ['R', 0, 0, 1, 1, 0, 0] } },
+      missing: [],
+    });
+    expect(many).toEqual({ properties: {}, missing: ['complexPolygon'] });
   });
 });
 

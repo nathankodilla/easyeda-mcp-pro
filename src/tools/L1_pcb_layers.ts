@@ -175,7 +175,17 @@ interface LayerInventory {
   counts: Record<string, number>;
   unreadable: string[];
   uncounted: string[];
+  /** Set on the read-back state: the primitive inventory is counted pre-write only. */
+  notReRead?: string;
 }
+
+const INVENTORY_NOT_REREAD: LayerInventory = {
+  counts: {},
+  unreadable: [],
+  uncounted: [],
+  notReRead:
+    'Primitive counts are taken before the write only; the read-back is one PCB_Layer.getAllLayers call.',
+};
 
 interface RemoveState {
   rows: LayerRow[];
@@ -248,6 +258,7 @@ async function readLayerInventory(
 
 function removeCustomOp(input: ManageLayerInput): NativeOp<RemoveState> {
   const layer = input.layer ?? 0;
+  let preWriteRead = false;
   const ack =
     input.mode === 'apply' && input.acknowledgeLayerLoss !== true
       ? ['ACKNOWLEDGEMENT_REQUIRED: remove_custom apply needs acknowledgeLayerLoss=true.']
@@ -260,8 +271,12 @@ function removeCustomOp(input: ManageLayerInput): NativeOp<RemoveState> {
       ...ack,
       ...applyGate(input.mode, input.confirmWrite),
     ],
+    // runNativeOp calls readState once before the write and once as the read-back. The
+    // read-back (also after a timeout) must be a single inventory read: only the layer list.
     readState: async (ctx, pin) => {
       const rows = await readLayerRows(ctx, pin);
+      if (preWriteRead) return { rows, inventory: INVENTORY_NOT_REREAD };
+      preWriteRead = true;
       const present = findLayer(rows, layer) !== undefined;
       const empty = { counts: {}, unreadable: [], uncounted: [] };
       return { rows, inventory: present ? await readLayerInventory(ctx, pin, layer) : empty };
