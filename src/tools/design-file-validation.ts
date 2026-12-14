@@ -13,6 +13,15 @@ export const DESIGN_FILE_KIND_IDS = [
   'test_points',
   'pads_layout',
   'schematic_svg',
+  'dxf',
+  'pcb_png',
+  'schematic_png',
+  'altium',
+  'flying_probe',
+  'idx',
+  'shell_3d',
+  'autoroute_json',
+  'autolayout_json',
 ] as const;
 export type DesignFileKind = (typeof DESIGN_FILE_KIND_IDS)[number];
 
@@ -214,21 +223,134 @@ function validateSchematicSvg(buffer: Buffer, text: string | undefined): DesignF
   return reject('Schematic SVG export is neither an SVG document nor a ZIP of SVG pages.');
 }
 
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+/** OLE compound file (binary Altium .PcbDoc / .SchDoc). */
+const CFB_SIGNATURE = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]);
+const BINARY_DXF_SIGNATURE = Buffer.from('AutoCAD Binary DXF\r\n\x1a\x00', 'latin1');
+
+function startsWithBytes(buffer: Buffer, signature: Buffer): boolean {
+  return (
+    buffer.length >= signature.length && buffer.subarray(0, signature.length).equals(signature)
+  );
+}
+
+/** File entries (not directories) of a ZIP archive, or undefined if not a ZIP. */
+function zipFiles(buffer: Buffer): string[] | undefined {
+  return zipEntryNames(buffer)?.filter((name) => !name.endsWith('/'));
+}
+
+function zipOnly(buffer: Buffer, extensions: readonly string[]): boolean | undefined {
+  const files = zipFiles(buffer);
+  if (!files) return undefined;
+  return (
+    files.length > 0 &&
+    files.every((name) => extensions.some((ext) => name.toLowerCase().endsWith(ext)))
+  );
+}
+
+function isAsciiDxf(text: string | undefined): boolean {
+  if (!text) return false;
+  const lines = nonEmptyLines(head(text)).map((line) => line.trim());
+  const tail = nonEmptyLines(text.slice(-64)).map((line) => line.trim());
+  return lines[0] === '0' && lines[1] === 'SECTION' && tail[tail.length - 1] === 'EOF';
+}
+
+/** DXF: ASCII DXF ending in EOF, binary DXF, or a ZIP holding only DXF files. */
+function validateDxf(buffer: Buffer, text: string | undefined): DesignFileValidation {
+  if (isAsciiDxf(text)) return accept('dxf', 'image/vnd.dxf');
+  if (startsWithBytes(buffer, BINARY_DXF_SIGNATURE)) return accept('dxf', 'image/vnd.dxf');
+  const archive = zipOnly(buffer, ['.dxf']);
+  if (archive) return accept('zip', 'application/zip');
+  return reject('DXF export is neither a DXF drawing nor a ZIP of DXF files.');
+}
+
+function validatePcbPng(buffer: Buffer): DesignFileValidation {
+  return startsWithBytes(buffer, PNG_SIGNATURE)
+    ? accept('png', 'image/png')
+    : reject('PCB PNG export has no PNG signature.');
+}
+
+/** Schematic PNG: one PNG, or (multi-page) a ZIP that contains only PNG pages. */
+function validateSchematicPng(buffer: Buffer): DesignFileValidation {
+  if (startsWithBytes(buffer, PNG_SIGNATURE)) return accept('png', 'image/png');
+  return zipOnly(buffer, ['.png'])
+    ? accept('zip', 'application/zip')
+    : reject('Schematic PNG export is neither a PNG image nor a ZIP of PNG pages.');
+}
+
+/** Altium Designer: a ZIP project archive or a binary OLE compound document. */
+function validateAltium(buffer: Buffer): DesignFileValidation {
+  if ((zipFiles(buffer)?.length ?? 0) > 0) return accept('zip', 'application/zip');
+  return startsWithBytes(buffer, CFB_SIGNATURE)
+    ? accept('PcbDoc', 'application/octet-stream')
+    : reject('Altium export is neither a ZIP archive nor an Altium binary document.');
+}
+
+/** Flying-probe test data: a ZIP archive or a non-empty text file. */
+function validateFlyingProbe(buffer: Buffer, text: string | undefined): DesignFileValidation {
+  if ((zipFiles(buffer)?.length ?? 0) > 0) return accept('zip', 'application/zip');
+  return text && nonEmptyLines(text).length > 0
+    ? accept('txt', 'text/plain')
+    : reject('Flying-probe export is neither a ZIP archive nor a text file.');
+}
+
+/** IDX (ProSTEP EDMD): an XML document, or a ZIP archive of it. */
+function validateIdx(buffer: Buffer, text: string | undefined): DesignFileValidation {
+  if (text && head(text).trimStart().startsWith('<')) return accept('idx', 'application/xml');
+  return (zipFiles(buffer)?.length ?? 0) > 0
+    ? accept('zip', 'application/zip')
+    : reject('IDX export is neither an XML document nor a ZIP archive.');
+}
+
+function isBinaryStl(buffer: Buffer): boolean {
+  return buffer.length >= 84 && 84 + buffer.readUInt32LE(80) * 50 === buffer.length;
+}
+
+/** 3D shell: STEP, ASCII or binary STL, OBJ, or a ZIP archive. */
+function validateShell3d(buffer: Buffer, text: string | undefined): DesignFileValidation {
+  const start = text ? head(text).trimStart() : '';
+  if (start.startsWith('ISO-10303-21')) return accept('step', 'model/step');
+  if (/^solid[\s\S]*facet/.test(start)) return accept('stl', 'model/stl');
+  if (/^v\s/m.test(start)) return accept('obj', 'model/obj');
+  if (isBinaryStl(buffer)) return accept('stl', 'model/stl');
+  return (zipFiles(buffer)?.length ?? 0) > 0
+    ? accept('zip', 'application/zip')
+    : reject('3D shell export is not a STEP, STL or OBJ model or a ZIP archive.');
+}
+
+/** Auto-route / auto-layout engine input: one JSON object or array. */
+function validateJson(label: string, text: string | undefined): DesignFileValidation {
+  if (!text) return reject(`${label} export is not a text JSON document.`);
+  try {
+    const parsed: unknown = JSON.parse(text.replace(/^\uFEFF/, ''));
+    if (typeof parsed === 'object' && parsed !== null) return accept('json', 'application/json');
+  } catch {
+    // fall through
+  }
+  return reject(`${label} export is not a JSON object or array.`);
+}
+
+type Validator = (buffer: Buffer, text: string | undefined) => DesignFileValidation;
+
+const VALIDATORS: Record<DesignFileKind, Validator> = {
+  ipc2581: (_b, text) => validateIpc2581(text),
+  ipc_d356: (_b, text) => validateIpcD356(text),
+  pcb_info: (_b, text) => validatePcbInfo(text),
+  test_points: (_b, text) => validateTestPoints(text),
+  pads_layout: validatePadsLayout,
+  schematic_svg: validateSchematicSvg,
+  dxf: validateDxf,
+  pcb_png: validatePcbPng,
+  schematic_png: validateSchematicPng,
+  altium: validateAltium,
+  flying_probe: validateFlyingProbe,
+  idx: validateIdx,
+  shell_3d: validateShell3d,
+  autoroute_json: (_b, text) => validateJson('Auto-route JSON', text),
+  autolayout_json: (_b, text) => validateJson('Auto-layout JSON', text),
+};
+
 export function validateDesignFile(kind: DesignFileKind, buffer: Buffer): DesignFileValidation {
   if (buffer.byteLength < MIN_BYTES) return reject(`Bridge returned an empty ${kind} file.`);
-  const text = decodeText(buffer);
-  switch (kind) {
-    case 'ipc2581':
-      return validateIpc2581(text);
-    case 'ipc_d356':
-      return validateIpcD356(text);
-    case 'pcb_info':
-      return validatePcbInfo(text);
-    case 'test_points':
-      return validateTestPoints(text);
-    case 'pads_layout':
-      return validatePadsLayout(buffer, text);
-    case 'schematic_svg':
-      return validateSchematicSvg(buffer, text);
-  }
+  return VALIDATORS[kind](buffer, decodeText(buffer));
 }

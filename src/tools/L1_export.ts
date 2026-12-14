@@ -242,6 +242,15 @@ function decodeDesignFilePayload(
   return validation.ok ? { base64, buffer, format: validation.format } : validation;
 }
 
+/** Kind-specific export options; only defined values reach the bridge. */
+function designFileOptions(options: {
+  width?: number;
+  height?: number;
+  shellFormat?: string;
+}): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(options).filter(([, value]) => value !== undefined));
+}
+
 /** Return the validated bytes inline, or write them inside ARTIFACT_DIR. */
 function deliverDesignFile(
   ctx: ToolContext,
@@ -1270,10 +1279,10 @@ function registerExportTools(
     name: 'easyeda_export_design_file',
     title: 'Export an additional design data file',
     description:
-      'Experimental: export IPC-2581C, IPC-D-356A, PCB info, test points or PADS (PCB focused) ' +
-      'or schematic SVG (schematic focused) via beta EasyEDA APIs. Payloads are format-checked; ' +
-      'file delivery writes to the server ARTIFACT_DIR, inline (Cloud) returns up to 1 MiB.',
-    profile: 'experimental',
+      'Export IPC-2581C, IPC-D-356A, PCB info, test points, PADS, DXF, PNG, Altium, flying ' +
+      'probe, IDX, 3D shell or autorouter JSON (PCB focused) or schematic SVG/PNG via beta ' +
+      'EasyEDA APIs. Payloads are format-checked; files go to ARTIFACT_DIR or inline (1 MiB).',
+    profile: 'full',
     evidence: ['official-docs'],
     risk: 'low',
     confirmWrite: false,
@@ -1305,6 +1314,24 @@ function registerExportTools(
         .enum(['Device', 'Manufacturer Part', 'Supplier Part', 'Comment'])
         .default('Manufacturer Part')
         .describe('IPC-2581 only: component attribute used as the OEM part number.'),
+      width: z
+        .number()
+        .int()
+        .min(1)
+        .max(4096)
+        .optional()
+        .describe('pcb_png / schematic_png only: image width in pixels (native default).'),
+      height: z
+        .number()
+        .int()
+        .min(1)
+        .max(4096)
+        .optional()
+        .describe('pcb_png / schematic_png only: image height in pixels (native default).'),
+      shellFormat: z
+        .enum(['step', 'stl', 'obj'])
+        .optional()
+        .describe('shell_3d only: 3D shell file type (default step).'),
     }),
     outputSchema: z.object({
       project_id: z.string(),
@@ -1321,14 +1348,18 @@ function registerExportTools(
       error: z.string().optional(),
     }),
     handler: async (ctx: ToolContext, params: unknown) => {
-      const { projectId, kind, filePath, delivery, unit, oemNumber } = params as {
-        projectId: string;
-        kind: DesignFileKind;
-        filePath?: string;
-        delivery?: DesignFileDelivery;
-        unit: 'mm' | 'inch';
-        oemNumber: string;
-      };
+      const { projectId, kind, filePath, delivery, unit, oemNumber, width, height, shellFormat } =
+        params as {
+          projectId: string;
+          kind: DesignFileKind;
+          filePath?: string;
+          delivery?: DesignFileDelivery;
+          unit: 'mm' | 'inch';
+          oemNumber: string;
+          width?: number;
+          height?: number;
+          shellFormat?: 'step' | 'stl' | 'obj';
+        };
       const failure = (error: string) => ({
         project_id: projectId,
         kind,
@@ -1342,7 +1373,14 @@ function registerExportTools(
       try {
         const result = await ctx.bridge.call(
           'export.designFile',
-          { projectId, kind, fileName: `${projectId}-${kind}`, unit, oemNumber },
+          {
+            projectId,
+            kind,
+            fileName: `${projectId}-${kind}`,
+            unit,
+            oemNumber,
+            ...designFileOptions({ width, height, shellFormat }),
+          },
           { timeoutMs: DESIGN_FILE_TIMEOUT_MS },
         );
         const payload = decodeDesignFilePayload(kind, result);

@@ -483,6 +483,39 @@ describe('design file export', () => {
     ],
     ['pads_layout', 3, 'PCB_ManufactureData.getPadsFile', ['p-pads_layout'], 'pads-layout.asc'],
     ['schematic_svg', 1, 'SCH_ManufactureData.getSvgFile', ['p-schematic_svg'], 'schematic.svg'],
+    ['dxf', 3, 'PCB_ManufactureData.getDxfFile', ['p-dxf'], 'board.dxf'],
+    [
+      'pcb_png',
+      3,
+      'PCB_ManufactureData.getPngFile',
+      ['p-pcb_png', undefined, undefined],
+      'board.png',
+    ],
+    ['schematic_png', 1, 'SCH_ManufactureData.getPngFile', ['p-schematic_png'], 'schematic.png'],
+    ['altium', 3, 'PCB_ManufactureData.getAltiumDesignerFile', ['p-altium'], 'altium.zip'],
+    [
+      'flying_probe',
+      3,
+      'PCB_ManufactureData.getFlyingProbeTestFile',
+      ['p-flying_probe'],
+      'flying-probe.zip',
+    ],
+    ['idx', 3, 'PCB_ManufactureData.getIdxFile', ['p-idx'], 'board.idx'],
+    ['shell_3d', 3, 'PCB_ManufactureData.get3DShellFile', ['p-shell_3d', 'step'], 'shell.step'],
+    [
+      'autoroute_json',
+      3,
+      'PCB_ManufactureData.getAutoRouteJsonFile',
+      ['p-autoroute_json'],
+      'autoroute.json',
+    ],
+    [
+      'autolayout_json',
+      3,
+      'PCB_ManufactureData.getAutoLayoutJsonFile',
+      ['p-autolayout_json'],
+      'autolayout.json',
+    ],
   ])(
     'exports %s from the focused document type %i inside the project scope',
     async (kind, documentType, method, args, fallback) => {
@@ -527,6 +560,44 @@ describe('design file export', () => {
       'xml',
       'mm',
       'Manufacturer Part',
+    );
+  });
+
+  it('passes bounded image sizes and the 3D shell format, dropping invalid values', async () => {
+    const { callFirst, operations } = designOperations(3, file);
+    await operations.exportDesignFile({
+      projectId: 'p',
+      kind: 'pcb_png',
+      width: 2048,
+      height: 9999,
+    });
+    expect(callFirst).toHaveBeenLastCalledWith(
+      ['PCB_ManufactureData.getPngFile'],
+      'p-pcb_png',
+      2048,
+      undefined,
+    );
+    await operations.exportDesignFile({ projectId: 'p', kind: 'shell_3d', shellFormat: 'stl' });
+    expect(callFirst).toHaveBeenLastCalledWith(
+      ['PCB_ManufactureData.get3DShellFile'],
+      'p-shell_3d',
+      'stl',
+    );
+    await operations.exportDesignFile({ projectId: 'p', kind: 'shell_3d', shellFormat: 'iges' });
+    expect(callFirst).toHaveBeenLastCalledWith(
+      ['PCB_ManufactureData.get3DShellFile'],
+      'p-shell_3d',
+      'step',
+    );
+  });
+
+  it('passes a schematic PNG resolution object with only the given sides', async () => {
+    const { callFirst, operations } = designOperations(1, file);
+    await operations.exportDesignFile({ projectId: 'p', kind: 'schematic_png', height: 1200 });
+    expect(callFirst).toHaveBeenLastCalledWith(
+      ['SCH_ManufactureData.getPngFile'],
+      'p-schematic_png',
+      { height: 1200 },
     );
   });
 
