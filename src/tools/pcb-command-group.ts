@@ -219,34 +219,76 @@ async function beginGroup(
   return { mechanism: 'command-group', groupId };
 }
 
+export interface GroupReservation {
+  /** Drop the reservation, unless something already replaced it. */
+  release(): void;
+}
+
 /**
- * Reserve the PCB synchronously (before the first await) as an internal open group, so a
- * concurrent writer that checked after this point gets COMMAND_GROUP_BUSY instead of racing
- * to a second native begin. beginGroup replaces the reservation (recordBegin/markDangling);
- * a refusal or a missing begin API releases it.
+ * Atomically (no await) reserve the PCB as an open group whose begin is in flight, so a
+ * concurrent begin from either entry point (the easyeda_pcb_command_group tool or an internal
+ * grouped writer) sees it and refuses instead of racing to a second native begin. Returns
+ * undefined when any group (open, dangling or reserved) is already tracked. The caller
+ * replaces the reservation with recordBegin/markDangling, or releases it when nothing was
+ * sent.
+ */
+export function reserveGroup(
+  pcbUuid: string,
+  name: string,
+  owner: TrackedCommandGroup['owner'],
+): GroupReservation | undefined {
+  if (groups.has(pcbUuid)) return undefined;
+  const reservation: TrackedCommandGroup = {
+    pcbUuid,
+    name,
+    owner,
+    state: 'open',
+    openedAt: Date.now(),
+  };
+  groups.set(pcbUuid, reservation);
+  return {
+    release: () => {
+      if (groups.get(pcbUuid) === reservation) groups.delete(pcbUuid);
+    },
+  };
+}
+
+/** An open tracked group without a native id is a begin still in flight. */
+export function isBeginInFlight(group: TrackedCommandGroup | undefined): boolean {
+  return group?.state === 'open' && group.groupId === undefined;
+}
+
+function busyError(groupId?: string): PcbCommandGroupError {
+  return new PcbCommandGroupError(
+    'COMMAND_GROUP_BUSY',
+    'Another PCB write or command-group begin is running on this PCB; retry after it finishes.',
+    {
+      mechanism: 'command-group',
+      ...(groupId !== undefined ? { groupId } : {}),
+      writeOutcome: 'not_attempted',
+      rollback: 'not_needed',
+    },
+  );
+}
+
+/**
+ * Reserve the PCB synchronously (before the first await) as an internal open group, then
+ * begin. beginGroup replaces the reservation (recordBegin/markDangling); a refusal or a
+ * missing begin API releases it.
  */
 async function beginReserved(
   ctx: ToolContext,
   name: string,
   opts: PcbCommandGroupOptions,
 ): Promise<BeginResult> {
-  const reservation: TrackedCommandGroup = {
-    pcbUuid: opts.pcbUuid,
-    name,
-    owner: 'internal',
-    state: 'open',
-    openedAt: Date.now(),
-  };
-  groups.set(opts.pcbUuid, reservation);
-  const release = () => {
-    if (groups.get(opts.pcbUuid) === reservation) groups.delete(opts.pcbUuid);
-  };
+  const reservation = reserveGroup(opts.pcbUuid, name, 'internal');
+  if (!reservation) throw busyError();
   try {
     const begin = await beginGroup(ctx, name, opts);
-    if (begin.mechanism === 'none') release();
+    if (begin.mechanism === 'none') reservation.release();
     return begin;
   } catch (err) {
-    release();
+    reservation.release();
     throw err;
   }
 }
@@ -475,18 +517,7 @@ export async function runInPcbCommandGroup<T>(
       },
     );
   }
-  if (tracked?.owner === 'internal') {
-    throw new PcbCommandGroupError(
-      'COMMAND_GROUP_BUSY',
-      'Another PCB write is running inside its own command group on this PCB; retry after it finishes.',
-      {
-        mechanism: 'command-group',
-        groupId: tracked.groupId,
-        writeOutcome: 'not_attempted',
-        rollback: 'not_needed',
-      },
-    );
-  }
+  if (tracked?.owner === 'internal' || isBeginInFlight(tracked)) throw busyError(tracked?.groupId);
   if (tracked) return runInExternalGroup(opts.pcbUuid, tracked, fn);
   const begin = await beginReserved(ctx, name, opts);
   if (begin.mechanism === 'none') return runUngrouped(fn);

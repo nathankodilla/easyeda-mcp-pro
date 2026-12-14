@@ -20,6 +20,7 @@ class FakePage {
   private create(store: Record<string, Json>, state: Json): Json {
     const id = `p${this.next++}`;
     store[id] = { ...state, PrimitiveId: id };
+    this.drift(store[id]);
     return { state: store[id] };
   }
 
@@ -41,19 +42,32 @@ class FakePage {
       const state = this.ports[id as string];
       return state ? { state } : null;
     },
-    'SCH_PrimitiveComponent.createOffPageConnector': ([direction, net, x, y]) =>
+    'SCH_PrimitiveComponent.createOffPageConnector': ([direction, net, x, y, rot, mirror]) =>
       this.create(this.components, {
         ComponentType: 'offPageConnector',
         Net: net,
         X: x,
         Y: y,
+        Rotation: rot ?? 0,
+        Mirror: mirror ?? false,
         direction,
       }),
-    'SCH_PrimitiveComponent.createShortCircuitFlag': ([x, y]) =>
-      this.create(this.components, { ComponentType: 'short_symbol', X: x, Y: y }),
-    'SCH_PrimitiveGenericPort.create': ([x, y, value]) =>
-      this.create(this.ports, { X: x, Y: y, Value: value }),
+    'SCH_PrimitiveComponent.createShortCircuitFlag': ([x, y, rot, mirror]) =>
+      this.create(this.components, {
+        ComponentType: 'short_symbol',
+        X: x,
+        Y: y,
+        Rotation: rot ?? 0,
+        Mirror: mirror ?? false,
+      }),
+    'SCH_PrimitiveGenericPort.create': ([x, y, value, rot, ...rest]) => {
+      const keys = ['Width', 'Height', 'IoType', 'HarnessType', 'StrokeWidth', 'StrokeStyle'];
+      const optional = Object.fromEntries(keys.map((key, i) => [key, rest[i] ?? null]));
+      return this.create(this.ports, { X: x, Y: y, Value: value, Rotation: rot ?? 0, ...optional });
+    },
   };
+  /** Optional mutation of the stored state after create (simulates native drift). */
+  drift: (state: Json) => void = () => undefined;
 
   call(path: string, args: unknown[]): unknown {
     const fault = this.faults.get(path);
@@ -222,5 +236,73 @@ describe('easyeda_schematic_add_connector', () => {
     const out = await run({ kind: 'short_circuit_flag', x: 0, y: 0, ...apply });
     expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
     expect(String((out.errors as string[])[0])).toMatch(/READ_BACK_MISMATCH: X is 999/);
+  });
+
+  it('does not verify an off-page connector whose Net is unreadable (R2 F10)', async () => {
+    page.drift = (state) => {
+      delete state.Net;
+    };
+    const out = await run({ kind: 'off_page', x: 1, y: 2, direction: 'IN', net: 'SDA', ...apply });
+    expect(out).toMatchObject({ writeOutcome: 'applied', verified: false });
+    expect(out.errors).toEqual([expect.stringMatching(/READ_BACK_FIELD_MISSING: requested Net/)]);
+  });
+
+  it('checks requested rotation and mirror on components', async () => {
+    page.drift = (state) => {
+      state.Rotation = 0;
+    };
+    const out = await run({ kind: 'short_circuit_flag', x: 1, y: 2, rotation: 90, ...apply });
+    expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+    expect(String((out.errors as string[])[0])).toMatch(/Rotation is 0, expected 90/);
+    page.drift = (state) => {
+      delete state.Mirror;
+    };
+    const mirror = await run({ kind: 'short_circuit_flag', x: 1, y: 2, mirror: true, ...apply });
+    expect(mirror.verified).toBe(false);
+  });
+
+  it('checks requested generic port dimensions and unreadable Value', async () => {
+    page.drift = (state) => {
+      state.Width = 10;
+    };
+    const out = await run({
+      kind: 'generic_port',
+      x: 0,
+      y: 0,
+      value: 'N',
+      width: 40,
+      height: 20,
+      ...apply,
+    });
+    expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+    expect(String((out.errors as string[])[0])).toMatch(/Width is 10, expected 40/);
+    page.drift = (state) => {
+      state.Value = null;
+    };
+    const blank = await run({ kind: 'generic_port', x: 0, y: 0, value: 'N', ...apply });
+    expect(blank).toMatchObject({ writeOutcome: 'applied', verified: false });
+  });
+
+  it('verifies matching rotation, mirror and dimensions', async () => {
+    const flag = await run({
+      kind: 'short_circuit_flag',
+      x: 1,
+      y: 2,
+      rotation: 270,
+      mirror: true,
+      ...apply,
+    });
+    expect(flag).toMatchObject({ writeOutcome: 'applied', verified: true });
+    const port = await run({
+      kind: 'generic_port',
+      x: 0,
+      y: 0,
+      value: 'N',
+      rotation: 90,
+      width: 40,
+      height: 20,
+      ...apply,
+    });
+    expect(port).toMatchObject({ writeOutcome: 'applied', verified: true, errors: [] });
   });
 });

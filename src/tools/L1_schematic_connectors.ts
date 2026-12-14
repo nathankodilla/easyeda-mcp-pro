@@ -68,8 +68,44 @@ interface ConnectorSpec {
   create: string;
   args: (input: ConnectorInput) => unknown[];
   validate: (input: ConnectorInput) => string[];
-  /** Expected read-back state fields beyond X/Y. */
+  /** Expected read-back state fields beyond X/Y: every supplied, contract-readable one. */
   expected: (input: ConnectorInput) => Record<string, unknown>;
+}
+
+function supplied(pairs: ReadonlyArray<readonly [string, unknown]>): Record<string, unknown> {
+  return Object.fromEntries(pairs.filter(([, value]) => value !== undefined));
+}
+
+/** ISCH_PrimitiveComponent getState_Rotation / getState_Mirror (d.ts 0.4.33). */
+function placementExpected(input: ConnectorInput): Record<string, unknown> {
+  return supplied([
+    ['Rotation', input.rotation],
+    ['Mirror', input.mirror],
+  ]);
+}
+
+/** ISCH_PrimitiveGenericPort getState_* for each create() optional (d.ts 0.4.33). */
+const GENERIC_PORT_STATE: Record<(typeof GENERIC_PORT_OPTIONALS)[number], string> = {
+  width: 'Width',
+  height: 'Height',
+  ioType: 'IoType',
+  harnessType: 'HarnessType',
+  strokeWidth: 'StrokeWidth',
+  strokeStyle: 'StrokeStyle',
+  strokeColor: 'StrokeColor',
+  fillColor: 'FillColor',
+  fontColor: 'FontColor',
+  fontFamily: 'FontFamily',
+  fontSize: 'FontSize',
+  textAlign: 'TextAlign',
+};
+
+function genericPortExpected(input: ConnectorInput): Record<string, unknown> {
+  return supplied([
+    ['Value', input.value],
+    ['Rotation', input.rotation],
+    ...GENERIC_PORT_OPTIONALS.map((key) => [GENERIC_PORT_STATE[key], input[key]] as const),
+  ]);
 }
 
 function placementArgs(input: ConnectorInput): unknown[] {
@@ -121,7 +157,7 @@ const SPECS: Record<ConnectorInput['kind'], ConnectorSpec> = {
       ...(i.net === undefined ? ['NET_REQUIRED: off_page needs net.'] : []),
       ...notFor(i, ['value', ...GENERIC_PORT_OPTIONALS]),
     ],
-    expected: (i) => ({ ComponentType: 'offPageConnector', Net: i.net }),
+    expected: (i) => ({ ComponentType: 'offPageConnector', Net: i.net, ...placementExpected(i) }),
   },
   short_circuit_flag: {
     readClass: 'SCH_PrimitiveComponent',
@@ -129,7 +165,7 @@ const SPECS: Record<ConnectorInput['kind'], ConnectorSpec> = {
     create: 'SCH_PrimitiveComponent.createShortCircuitFlag',
     args: (i) => [i.x, i.y, ...placementArgs(i)],
     validate: (i) => notFor(i, ['direction', 'net', 'value', ...GENERIC_PORT_OPTIONALS]),
-    expected: () => ({ ComponentType: 'short_symbol' }),
+    expected: (i) => ({ ComponentType: 'short_symbol', ...placementExpected(i) }),
   },
   generic_port: {
     readClass: 'SCH_PrimitiveGenericPort',
@@ -140,7 +176,7 @@ const SPECS: Record<ConnectorInput['kind'], ConnectorSpec> = {
       ...(i.value === undefined ? ['VALUE_REQUIRED: generic_port needs value.'] : []),
       ...notFor(i, ['direction', 'net', 'mirror']),
     ],
-    expected: (i) => ({ Value: i.value }),
+    expected: genericPortExpected,
   },
 };
 
@@ -156,30 +192,43 @@ async function listIds(
 }
 
 const COORD_TOLERANCE = 1e-6;
+const DIRECTION_UNREADABLE =
+  'DIRECTION_UNVERIFIED: the off-page connector direction has no state getter in the native contract.';
+
+function sameValue(key: string, got: unknown, want: unknown): boolean {
+  if (typeof want === 'number') {
+    if (typeof got !== 'number') return false;
+    const delta = key === 'Rotation' ? (((got - want) % 360) + 360) % 360 : Math.abs(got - want);
+    return delta <= COORD_TOLERANCE || (key === 'Rotation' && 360 - delta <= COORD_TOLERANCE);
+  }
+  if (key.endsWith('Color') && typeof got === 'string' && typeof want === 'string')
+    return got.toLowerCase() === want.toLowerCase();
+  return got === want;
+}
+
+interface StateCheck {
+  /** Read value differs from the request. */
+  problems: string[];
+  /** Requested field not reported by the read-back (cannot be verified). */
+  missing: string[];
+}
 
 function stateMismatches(
   state: Record<string, unknown> | undefined,
   input: ConnectorInput,
   spec: ConnectorSpec,
-): { problems: string[]; warnings: string[] } {
-  if (!state) return { problems: ['created primitive could not be read back.'], warnings: [] };
+): StateCheck {
+  if (!state) return { problems: ['created primitive could not be read back.'], missing: [] };
   const problems: string[] = [];
-  const warnings: string[] = [];
-  for (const [axis, want] of [
-    ['X', input.x],
-    ['Y', input.y],
-  ] as const) {
-    const got = state[axis];
-    if (typeof got !== 'number' || Math.abs(got - want) > COORD_TOLERANCE) {
-      problems.push(`${axis} is ${String(got)}, expected ${want}.`);
-    }
+  const missing: string[] = [];
+  const expected = { X: input.x, Y: input.y, ...spec.expected(input) };
+  for (const [key, want] of Object.entries(expected)) {
+    const got = state[key];
+    if (got === undefined || got === null) missing.push(key);
+    else if (!sameValue(key, got, want))
+      problems.push(`${key} is ${String(got)}, expected ${String(want)}.`);
   }
-  for (const [key, want] of Object.entries(spec.expected(input))) {
-    if (state[key] === undefined) warnings.push(`READ_BACK_FIELD_MISSING: ${key} not reported.`);
-    else if (state[key] !== want)
-      problems.push(`${key} is ${String(state[key])}, expected ${String(want)}.`);
-  }
-  return { problems, warnings };
+  return { problems, missing };
 }
 
 interface CreateRun {
@@ -217,17 +266,22 @@ async function verifyCreated(
       errors: [`READ_BACK_FAILED: ${read.error} Native returned primitive ${id}.`],
     });
   }
-  const { problems, warnings } = stateMismatches(read.state, input, spec);
+  const { problems, missing } = stateMismatches(read.state, input, spec);
+  // A mismatch leaves the outcome unknown; an unreadable requested field leaves the
+  // created primitive unverified. Either one prevents verified:true.
   return buildOpOutput(
     frame,
     [],
     {
       writeOutcome: problems.length === 0 ? 'applied' : 'unknown',
-      verified: problems.length === 0,
+      verified: problems.length === 0 && missing.length === 0,
       readBack: { primitiveId: id, state: read.state ?? null },
-      errors: problems.map((p) => `READ_BACK_MISMATCH: ${p}`),
+      errors: [
+        ...problems.map((p) => `READ_BACK_MISMATCH: ${p}`),
+        ...missing.map((key) => `READ_BACK_FIELD_MISSING: requested ${key} was not reported.`),
+      ],
     },
-    warnings,
+    input.kind === 'off_page' ? [DIRECTION_UNREADABLE] : [],
   );
 }
 

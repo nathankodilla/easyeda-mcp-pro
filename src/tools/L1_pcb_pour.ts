@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import { type EnvConfig } from '../config/env.js';
@@ -20,6 +19,8 @@ import {
   type PourGeometry,
   type PourRectangle,
 } from '../pcb-layout/pour-plan.js';
+import { imageReadBackProblems } from '../pcb-layout/image-readback.js';
+import { isFileRefusal, readArtifactFile } from './bridge-file-transfer.js';
 import { currentPcbProjectId } from './L1_pcb_primitives.js';
 import {
   bridgeErrorCode,
@@ -894,71 +895,19 @@ function frameLimit(ctx: ToolContext): number {
   return Math.max(0, max - FRAME_RESERVE_BYTES);
 }
 
-function isInside(parent: string, child: string): boolean {
-  const relative = path.relative(parent, child);
-  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
-}
-
 const IMAGE_EXTENSIONS: Record<ImageHeader['mimeType'], readonly string[]> = {
   'image/png': ['.png'],
   'image/jpeg': ['.jpg', '.jpeg'],
 };
 
-/** Open the canonical path once (no symlink follow) and read at most MAX_IMAGE_BYTES. */
-function readBoundedImage(target: string): Buffer | Refusal {
-  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Caller passes a realpath already verified inside ARTIFACT_DIR; O_NOFOLLOW.
-  const fd = fs.openSync(
-    target,
-    fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0),
-  );
-  try {
-    const before = fs.fstatSync(fd);
-    if (!before.isFile())
-      return { code: 'FILE_UNAVAILABLE', message: 'Image must be a regular file.' };
-    if (before.size > MAX_IMAGE_BYTES || before.size === 0) {
-      return { code: 'IMAGE_TOO_LARGE', message: `Image must be 1-${MAX_IMAGE_BYTES} bytes.` };
-    }
-    const buffer = Buffer.alloc(before.size);
-    let offset = 0;
-    while (offset < buffer.length) {
-      const count = fs.readSync(fd, buffer, offset, buffer.length - offset, null);
-      if (count === 0) break;
-      offset += count;
-    }
-    const after = fs.fstatSync(fd);
-    if (offset !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs) {
-      return { code: 'FILE_UNAVAILABLE', message: 'Image file changed while being read.' };
-    }
-    return buffer;
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
+/** Hardened ARTIFACT_DIR reader (bridge-file-transfer.ts); image-specific checks follow. */
 function loadImageFile(ctx: ToolContext, filePath: string): Buffer | Refusal {
-  if (ctx.config.MCP_BRIDGE_BACKEND === 'remote_relay') {
-    return {
-      code: 'HOSTED_FILE_UNSUPPORTED',
-      message: 'filePath reads a local file; use contentBase64.',
-    };
+  const bytes = readArtifactFile(ctx, filePath, MAX_IMAGE_BYTES);
+  if (!isFileRefusal(bytes)) return bytes;
+  if (bytes.code === 'FILE_TOO_LARGE' || bytes.code === 'FILE_EMPTY') {
+    return { code: 'IMAGE_TOO_LARGE', message: `Image must be 1-${MAX_IMAGE_BYTES} bytes.` };
   }
-  const artifactDir = path.resolve(ctx.config.artifactDir);
-  const target = path.resolve(artifactDir, filePath);
-  if (!isInside(artifactDir, target)) {
-    return { code: 'PATH_NOT_ALLOWED', message: 'filePath must stay inside ARTIFACT_DIR.' };
-  }
-  try {
-    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Configured local artifact directory.
-    const root = fs.realpathSync(artifactDir);
-    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Lexically confined to ARTIFACT_DIR above; canonical result checked below.
-    const resolved = fs.realpathSync(target);
-    if (!isInside(root, resolved)) {
-      return { code: 'PATH_NOT_ALLOWED', message: 'filePath resolves outside ARTIFACT_DIR.' };
-    }
-    return readBoundedImage(resolved);
-  } catch {
-    return { code: 'FILE_UNAVAILABLE', message: 'The image file could not be read.' };
-  }
+  return bytes;
 }
 
 function decodeImage(content: string): Buffer | Refusal {
@@ -1153,10 +1102,20 @@ async function applyImage(
       withPinnedTarget(imageBridgeParams(input, prepared), pinned),
       { timeoutMs: IMAGE_TIMEOUT_MS },
     );
-    return mapImageReply(reply, source);
+    return checkImageReadBack(mapImageReply(reply, source), input);
   } catch (err) {
     return imageFailure(ctx, pinned, before, source, err);
   }
+}
+
+/** An applied image is verified only when every requested property read back equal. */
+function checkImageReadBack(out: ImageOutput, input: ImageInput): ImageOutput {
+  if (out.writeOutcome !== 'applied') return out;
+  const { x, y, layer, width, height, rotation, mirror, lock } = input;
+  const request = { x, y, layer, width, height, rotation, mirror, lock };
+  const problems = imageReadBackProblems(request, out.readBack);
+  if (problems.length === 0) return out;
+  return { ...out, success: false, verified: false, errors: [...out.errors, ...problems] };
 }
 
 export async function handlePcbAddImage(ctx: ToolContext, raw: unknown): Promise<ImageOutput> {

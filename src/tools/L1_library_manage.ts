@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import { type EnvConfig } from '../config/env.js';
@@ -19,7 +18,7 @@ import {
   type SourceComparison,
   type SourceKind,
 } from '../library-authoring/source-edit.js';
-import { isFileRefusal, writeArtifactFile } from './bridge-file-transfer.js';
+import { isFileRefusal, readArtifactFile, writeArtifactFile } from './bridge-file-transfer.js';
 import {
   NATIVE_API_CONTRACT,
   bridgeErrorCode,
@@ -901,66 +900,32 @@ function payloadLimit(ctx: ToolContext): number {
   return Math.max(0, max - FRAME_RESERVE_BYTES);
 }
 
-function isInside(parent: string, child: string): boolean {
-  const relative = path.relative(parent, child);
-  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
-}
-
-/** Open the canonical path once (no symlink follow) and read a bounded UTF-8 regular file. */
-function readBoundedText(target: string, maxBytes: number): string | Refusal {
-  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Caller passes a realpath already verified inside ARTIFACT_DIR; O_NOFOLLOW.
-  const fd = fs.openSync(
-    target,
-    fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0),
-  );
-  try {
-    const stat = fs.fstatSync(fd);
-    if (!stat.isFile())
-      return { code: 'FILE_UNAVAILABLE', message: 'Source must be a regular file.' };
-    if (stat.size > maxBytes)
-      return { code: 'SOURCE_TOO_LARGE', message: `Source file exceeds ${maxBytes} bytes.` };
-    const buffer = Buffer.alloc(stat.size);
-    let offset = 0;
-    while (offset < buffer.length) {
-      const count = fs.readSync(fd, buffer, offset, buffer.length - offset, null);
-      if (count === 0) break;
-      offset += count;
-    }
-    if (offset !== stat.size)
-      return { code: 'FILE_UNAVAILABLE', message: 'Source file changed while being read.' };
-    return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
-  } catch {
-    return { code: 'FILE_UNAVAILABLE', message: 'Source file is unreadable or not valid UTF-8.' };
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
+/**
+ * Read a replacement source through the hardened ARTIFACT_DIR reader (bridge-file-transfer.ts:
+ * lexical + realpath confinement, O_NOFOLLOW, fd identity re-check), then apply the
+ * source-specific extension and strict UTF-8 checks.
+ */
 function readSourceFile(ctx: ToolContext, relative: string, maxBytes: number): string | Refusal {
   if (isHosted(ctx))
     return {
       code: 'HOSTED_FILE_UNSUPPORTED',
       message: 'sourcePath reads a local file; with a remote relay pass source instead.',
     };
-  const artifactDir = path.resolve(ctx.config.artifactDir);
-  const target = path.resolve(artifactDir, relative);
-  if (!SOURCE_FILE_EXTENSIONS.includes(path.extname(target).toLowerCase()))
+  if (!SOURCE_FILE_EXTENSIONS.includes(path.extname(relative).toLowerCase()))
     return {
       code: 'FILE_EXTENSION_MISMATCH',
       message: `sourcePath must end with ${SOURCE_FILE_EXTENSIONS.join(', ')}.`,
     };
-  if (!isInside(artifactDir, target))
-    return { code: 'PATH_NOT_ALLOWED', message: 'sourcePath must stay inside ARTIFACT_DIR.' };
+  const bytes = readArtifactFile(ctx, relative, maxBytes);
+  if (isFileRefusal(bytes)) {
+    return bytes.code === 'FILE_TOO_LARGE'
+      ? { code: 'SOURCE_TOO_LARGE', message: `Source file exceeds ${maxBytes} bytes.` }
+      : bytes;
+  }
   try {
-    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Configured local artifact directory.
-    const root = fs.realpathSync(artifactDir);
-    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Lexically confined to ARTIFACT_DIR above; canonical result checked below.
-    const resolved = fs.realpathSync(target);
-    if (!isInside(root, resolved))
-      return { code: 'PATH_NOT_ALLOWED', message: 'sourcePath resolves outside ARTIFACT_DIR.' };
-    return readBoundedText(resolved, maxBytes);
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   } catch {
-    return { code: 'FILE_UNAVAILABLE', message: 'The source file could not be read.' };
+    return { code: 'FILE_UNAVAILABLE', message: 'Source file is not valid UTF-8.' };
   }
 }
 

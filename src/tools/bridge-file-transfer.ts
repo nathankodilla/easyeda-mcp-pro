@@ -386,26 +386,81 @@ function outsideArtifactDir(): FileRefusal {
   return { code: 'PATH_NOT_ALLOWED', message: 'File path resolves outside ARTIFACT_DIR.' };
 }
 
+/*
+ * Artifact creation below ARTIFACT_DIR (R2 F12). Node exposes no openat/mkdirat or directory
+ * handles (and nothing equivalent on Windows), so creation cannot be anchored to a verified
+ * directory descriptor. What is done instead:
+ * - directories are created one component at a time; immediately before each mkdir the parent
+ *   is re-checked (lstat: not a link/junction; realpath: unchanged), and after it the new
+ *   directory must canonicalize to exactly `parent/segment`;
+ * - files are created O_CREAT|O_EXCL|O_NOFOLLOW and the descriptor identity is re-checked;
+ * - when a post-check fails, the directory or file this call just created is removed (a file
+ *   only if the path still names the created descriptor; a directory only while empty).
+ * Residual race: a parent swapped for a link between the last re-check and the mkdir/open
+ * syscall can still create one empty directory or empty file outside ARTIFACT_DIR; it is
+ * removed best-effort and the write is refused, so no bytes are written outside. Running
+ * with an ARTIFACT_DIR whose chain is not writable by other local users closes this window.
+ */
+
+/** The path is a real directory (not a link/junction) that still canonicalizes to itself. */
+function isStableRealDirectory(dir: string): boolean {
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- A realpath previously verified inside ARTIFACT_DIR.
+  const stat = fs.lstatSync(dir);
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Same verified path, re-canonicalized.
+  return stat.isDirectory() && !stat.isSymbolicLink() && fs.realpathSync(dir) === dir;
+}
+
+/** mkdir one level; true when this call created it (false when it already existed). */
+function makeDirectory(next: string): boolean {
+  try {
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Parent re-verified inside ARTIFACT_DIR just before; result re-checked by the caller.
+    fs.mkdirSync(next);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+    throw error;
+  }
+}
+
+function removeCreatedDirectory(dir: string): void {
+  try {
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Removes only the (still empty) directory this call just created.
+    fs.rmdirSync(dir);
+  } catch {
+    // Best effort: a non-empty or vanished directory is left alone.
+  }
+}
+
+/** Create or accept `current/segment`; its canonical path, or a refusal. */
+function childDirectory(root: string, current: string, segment: string): string | FileRefusal {
+  if (!isStableRealDirectory(current)) return outsideArtifactDir();
+  const next = path.join(current, segment);
+  const created = makeDirectory(next);
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Canonicalized and checked against ARTIFACT_DIR below.
+  const real = fs.realpathSync(next);
+  const confined = isInside(root, real) && (!created || real === next);
+  if (!confined) {
+    if (created) removeCreatedDirectory(next);
+    return outsideArtifactDir();
+  }
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Verified realpath inside ARTIFACT_DIR.
+  if (!fs.statSync(real).isDirectory()) {
+    return { code: 'PATH_NOT_ALLOWED', message: `${segment} is not a directory.` };
+  }
+  return real;
+}
+
 /**
  * Canonical directory for `relativeDir` below the real ARTIFACT_DIR `root`. Every existing
- * component is realpath-checked inside root BEFORE anything is created, and each missing
- * component is created one level at a time directly below an already-verified real path, so a
- * link/junction inside ARTIFACT_DIR can never make the server create directories elsewhere.
+ * component is realpath-checked inside root, and each missing component is created one level
+ * at a time directly below a re-verified real path (see the residual-race note above).
  */
 function ensureRealDirectory(root: string, relativeDir: string): string | FileRefusal {
   let current = root;
   for (const segment of relativeDir.split(path.sep).filter(Boolean)) {
-    const next = path.join(current, segment);
-    // eslint-disable-next-line security/detect-non-literal-fs-filename -- `current` is a realpath verified inside ARTIFACT_DIR.
-    if (!fs.existsSync(next)) fs.mkdirSync(next);
-    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Canonicalized and checked against ARTIFACT_DIR below.
-    const real = fs.realpathSync(next);
-    if (!isInside(root, real)) return outsideArtifactDir();
-    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Verified realpath inside ARTIFACT_DIR.
-    if (!fs.statSync(real).isDirectory()) {
-      return { code: 'PATH_NOT_ALLOWED', message: `${segment} is not a directory.` };
-    }
-    current = real;
+    const next = childDirectory(root, current, segment);
+    if (isFileRefusal(next)) return next;
+    current = next;
   }
   return current;
 }
@@ -450,6 +505,44 @@ function createNewFile(
   return undefined;
 }
 
+function safeIdentityCheck(fd: number, root: string, filePath: string): boolean {
+  try {
+    return openedIsTarget(fd, root, filePath);
+  } catch {
+    return false;
+  }
+}
+
+/** Remove a file this call created, only while the path still names that same file. */
+function removeCreatedFile(filePath: string, identity: fs.BigIntStats): void {
+  try {
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Compared with the descriptor identity before any unlink.
+    if (sameFile(identity, fs.lstatSync(filePath, { bigint: true }))) fs.unlinkSync(filePath);
+  } catch {
+    // Best effort: a vanished or replaced path is left alone.
+  }
+}
+
+/**
+ * Write into the newly created file after re-checking its identity; on a failed check the
+ * (empty) file is closed and removed and false is returned.
+ */
+function writeCreated(
+  root: string,
+  created: { fd: number; filePath: string },
+  bytes: Uint8Array,
+): boolean {
+  let stray: fs.BigIntStats | undefined;
+  try {
+    if (safeIdentityCheck(created.fd, root, created.filePath)) writeAll(created.fd, bytes);
+    else stray = fs.fstatSync(created.fd, { bigint: true });
+  } finally {
+    fs.closeSync(created.fd);
+  }
+  if (stray) removeCreatedFile(created.filePath, stray);
+  return stray === undefined;
+}
+
 function writeAll(fd: number, bytes: Uint8Array): void {
   let offset = 0;
   while (offset < bytes.length) {
@@ -485,12 +578,7 @@ export function writeArtifactFile(
     if (isFileRefusal(realDir)) return realDir;
     const created = createNewFile(realDir, path.basename(lexical), opts.uniqueName === true);
     if (!created) return fileExists(lexical);
-    try {
-      if (!openedIsTarget(created.fd, root, created.filePath)) return outsideArtifactDir();
-      writeAll(created.fd, bytes);
-    } finally {
-      fs.closeSync(created.fd);
-    }
+    if (!writeCreated(root, created, bytes)) return outsideArtifactDir();
     // Report the caller-facing (lexical) path; only the chosen basename may differ.
     return { filePath: path.join(path.dirname(lexical), path.basename(created.filePath)) };
   } catch (error) {

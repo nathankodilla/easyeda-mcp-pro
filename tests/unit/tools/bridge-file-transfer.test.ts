@@ -321,3 +321,91 @@ describe('artifact read identity check (review L2)', () => {
     expect(readArtifactFile(ctxWith(), 'a.elibz', 100)).toEqual(Buffer.from('hello'));
   });
 });
+
+describe('artifact creation parent-swap races (R2 F12)', () => {
+  /** Replace `parent` with a junction to a fresh outside directory; false when unsupported. */
+  function swapForJunction(parent: string, target: string): boolean {
+    fs.renameSync(parent, `${parent}-old`);
+    try {
+      fs.symlinkSync(target, parent, 'junction');
+      return true;
+    } catch {
+      fs.renameSync(`${parent}-old`, parent);
+      return false;
+    }
+  }
+
+  it('re-checks the parent right before mkdir and refuses a swapped parent', (ctx) => {
+    const parent = path.join(dir, 'pre-swap');
+    fs.mkdirSync(parent);
+    const target = fs.mkdtempSync(path.join(outside, 'pre-'));
+    const realStat = fs.statSync;
+    let swapped: boolean | undefined;
+    const spy = vi.spyOn(fs, 'statSync').mockImplementation(((p: fs.PathLike, o?: unknown) => {
+      const result = realStat(p, o as fs.StatSyncOptions);
+      if (swapped === undefined && String(p) === fs.realpathSync(parent)) {
+        swapped = swapForJunction(parent, target);
+      }
+      return result;
+    }) as typeof fs.statSync);
+    let result: unknown;
+    try {
+      result = writeArtifactFile(ctxWith(), 'pre-swap/child/x.bin', Buffer.from('a'));
+    } finally {
+      spy.mockRestore();
+    }
+    if (!swapped) ctx.skip();
+    expect(result).toMatchObject({ code: 'PATH_NOT_ALLOWED' });
+    expect(fs.readdirSync(target)).toEqual([]);
+  });
+
+  it('removes a directory created outside when the parent is swapped during mkdir', (ctx) => {
+    const parent = path.join(dir, 'mk-swap');
+    fs.mkdirSync(parent);
+    const target = fs.mkdtempSync(path.join(outside, 'mk-'));
+    const realMkdir = fs.mkdirSync;
+    let swapped: boolean | undefined;
+    const spy = vi.spyOn(fs, 'mkdirSync').mockImplementation(((p: fs.PathLike, o?: unknown) => {
+      if (swapped === undefined && String(p).endsWith(path.join('mk-swap', 'child'))) {
+        swapped = swapForJunction(parent, target);
+      }
+      return realMkdir(p, o as fs.MakeDirectoryOptions);
+    }) as typeof fs.mkdirSync);
+    let result: unknown;
+    try {
+      result = writeArtifactFile(ctxWith(), 'mk-swap/child/x.bin', Buffer.from('a'));
+    } finally {
+      spy.mockRestore();
+    }
+    if (!swapped) ctx.skip();
+    expect(result).toMatchObject({ code: 'PATH_NOT_ALLOWED' });
+    expect(fs.readdirSync(target)).toEqual([]);
+  });
+
+  it('removes a file created outside when the parent is swapped before open', (ctx) => {
+    const parent = path.join(dir, 'open-swap');
+    fs.mkdirSync(parent);
+    const target = fs.mkdtempSync(path.join(outside, 'open-'));
+    const realOpen = fs.openSync;
+    let swapped: boolean | undefined;
+    const spy = vi.spyOn(fs, 'openSync').mockImplementation(((
+      p: fs.PathLike,
+      flags?: fs.OpenMode,
+      mode?: fs.Mode,
+    ) => {
+      if (swapped === undefined && String(p).endsWith(path.join('open-swap', 'x.bin'))) {
+        swapped = swapForJunction(parent, target);
+      }
+      return realOpen(p, flags, mode);
+    }) as typeof fs.openSync);
+    let result: unknown;
+    try {
+      result = writeArtifactFile(ctxWith(), 'open-swap/x.bin', Buffer.from('secret'));
+    } finally {
+      spy.mockRestore();
+    }
+    if (!swapped) ctx.skip();
+    expect(result).toMatchObject({ code: 'PATH_NOT_ALLOWED' });
+    expect(fs.readdirSync(target)).toEqual([]);
+  });
+});

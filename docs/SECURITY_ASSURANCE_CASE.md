@@ -92,6 +92,7 @@ The main threats are documented in `docs/security-architecture.md` and include:
 - Signed release tags are planned but not yet fully documented as a mandatory release gate.
 - Some supplier APIs are external systems whose availability, terms, and data quality are outside project control.
 - Users can intentionally enable unsafe or experimental modes; those modes must remain clearly documented and disabled by default.
+- Artifact writes under `ARTIFACT_DIR` cannot be anchored to directory handles: Node has no `openat`/`mkdirat` (and no Windows equivalent). The server re-checks each parent (lstat + realpath) immediately before every `mkdir`, creates files with `O_CREAT|O_EXCL|O_NOFOLLOW`, re-verifies identity afterwards, and removes any directory or file it just created when a check fails. A local process that can swap a parent directory for a link or junction in the instant between the last check and the syscall can still cause one empty directory or empty file to be created outside `ARTIFACT_DIR` (removed best-effort; no bytes are written). Keep `ARTIFACT_DIR` and its parents unwritable by other local users to close this window. Artifact reads use the same realpath + descriptor-identity check and are not affected.
 
 ## Review cadence
 
