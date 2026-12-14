@@ -1,11 +1,812 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
+import { z } from 'zod';
 import { type EnvConfig } from '../config/env.js';
+import {
+  callNative,
+  isBridgeNotSent,
+  isBridgeTimeout,
+  isNativeUnavailable,
+  nativeWriteEnvelope,
+  nativeWriteEnvelopeShape,
+  type NativeWriteEnvelopeInput,
+  type RollbackStatus,
+  type WriteOutcome,
+} from './native-call.js';
+import {
+  isTargetDocumentError,
+  pinTargetDocument,
+  pinnedNativeOptions,
+  type PinnedTargetDocument,
+} from './native-call-target.js';
 import { type ToolRegistry } from './registry.js';
+import { type ToolContext, type ToolDefinition } from './types.js';
+import {
+  checkRuleDocument,
+  deepEqualJson,
+  diffJson,
+  findTruncationMarkers,
+  proposeRuleDocument,
+  sha256Json,
+  unwrapRuleConfiguration,
+  type RuleDocumentKind,
+} from '../pcb-layout/rule-patch.js';
 
 // Stream D: rules_edit
+
+/** api.call result depth for rule documents (extension maximum). */
+const RULE_READ_DEPTH = 16;
+const RULE_WRITE_TIMEOUT_MS = 30_000;
+/** Proposed documents up to this size are echoed in full in the result. */
+const MAX_ECHO_BYTES = 64 * 1024;
+const DIFF_CAP = 200;
+const BACKUP_SUBDIR = 'design-rule-backups';
+
+type RuleTarget = 'current' | 'net' | 'net_by_net' | 'region';
+
+interface TargetSpec {
+  getter: string;
+  setter: string;
+  kind: RuleDocumentKind;
+  /** Getter may return the documented { config, name } wrapper. */
+  wrapped: boolean;
+  label: string;
+}
+
+/** d.ts PCB_Drc: getters 12528/12688/12718/12745, overwrites 12667/12711/12738/12765. */
+const RULE_TARGETS: Record<RuleTarget, TargetSpec> = {
+  current: {
+    getter: 'PCB_Drc.getCurrentRuleConfiguration',
+    setter: 'PCB_Drc.overwriteCurrentRuleConfiguration',
+    kind: 'object',
+    wrapped: true,
+    label: 'current rule configuration',
+  },
+  net: {
+    getter: 'PCB_Drc.getNetRules',
+    setter: 'PCB_Drc.overwriteNetRules',
+    kind: 'array',
+    wrapped: false,
+    label: 'net rules',
+  },
+  net_by_net: {
+    getter: 'PCB_Drc.getNetByNetRules',
+    setter: 'PCB_Drc.overwriteNetByNetRules',
+    kind: 'object',
+    wrapped: false,
+    label: 'net-by-net rules',
+  },
+  region: {
+    getter: 'PCB_Drc.getRegionRules',
+    setter: 'PCB_Drc.overwriteRegionRules',
+    kind: 'array',
+    wrapped: false,
+    label: 'region rules',
+  },
+};
+
+// ── schemas ─────────────────────────────────────────────────────────────────
+
+const inputSchema = z.object({
+  mode: z
+    .enum(['preview', 'apply'])
+    .default('preview')
+    .describe('preview reads and diffs only; apply writes and needs confirmWrite=true.'),
+  target: z
+    .enum(['current', 'net', 'net_by_net', 'region'])
+    .describe(
+      'current = the PCB rule configuration (object); net = net rules (array); net_by_net = net-to-net rules (object); region = region rules (array).',
+    ),
+  patch: z
+    .unknown()
+    .optional()
+    .describe(
+      'RFC 7396 JSON merge patch applied to the current document (null deletes a key, arrays are replaced whole). Exactly one of patch or replace.',
+    ),
+  replace: z
+    .unknown()
+    .optional()
+    .describe(
+      'Complete replacement document of the same JSON type. Exactly one of patch or replace.',
+    ),
+  saveAs: z
+    .object({
+      name: z.string().trim().min(1).max(128),
+      allowOverwrite: z.boolean().default(false),
+    })
+    .optional()
+    .describe(
+      'target=current only: save the edited configuration under this name instead of overwriting the PCB current configuration.',
+    ),
+  allowEmptyBaseline: z
+    .boolean()
+    .default(false)
+    .describe(
+      'Allow editing an empty net_by_net or region document. The current configuration and net rules never accept an empty baseline.',
+    ),
+  expectedBaselineSha256: z
+    .string()
+    .regex(/^[a-f0-9]{64}$/)
+    .optional()
+    .describe('baselineSha256 from a preview; apply refuses when the rules changed since.'),
+  confirmWrite: z
+    .literal(true)
+    .optional()
+    .describe('Must be the literal boolean true to allow mode=apply.'),
+});
+type RulesEditInput = z.infer<typeof inputSchema>;
+
+const diffEntrySchema = z.object({
+  path: z.string(),
+  op: z.enum(['add', 'remove', 'replace']),
+  before: z.unknown().optional(),
+  after: z.unknown().optional(),
+});
+
+const outputSchema = z.object({
+  ...nativeWriteEnvelopeShape,
+  target: z.enum(['current', 'net', 'net_by_net', 'region']),
+  pcbUuid: z.string().optional(),
+  configurationName: z.string().optional(),
+  baselineSha256: z.string().optional(),
+  proposedSha256: z.string().optional(),
+  diff: z
+    .object({ total: z.number().int(), truncated: z.boolean(), entries: z.array(diffEntrySchema) })
+    .optional(),
+  proposed: z.unknown().optional(),
+  saveAs: z
+    .object({ name: z.string(), existed: z.boolean(), allowOverwrite: z.boolean() })
+    .optional(),
+  backup: z
+    .object({ path: z.string(), sha256: z.string(), byteLength: z.number().int() })
+    .optional(),
+  preflight: z.object({ ok: z.boolean(), problems: z.array(z.string()) }),
+});
+type RulesEditOutput = z.infer<typeof outputSchema>;
+
+// ── errors ──────────────────────────────────────────────────────────────────
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function describeError(err: unknown, where: string): string {
+  if (isNativeUnavailable(err)) {
+    return `NATIVE_API_UNAVAILABLE: ${where} is not available in this EasyEDA runtime. ${errorText(err)}`;
+  }
+  if (isBridgeNotSent(err))
+    return `BRIDGE_NOT_SENT: ${errorText(err)} The request did not reach EasyEDA.`;
+  if (isBridgeTimeout(err)) {
+    return `BRIDGE_TIMEOUT: ${where} timed out; the native outcome is unknown. It was not retried.`;
+  }
+  return `NATIVE_CALL_FAILED: ${where}: ${errorText(err)}`;
+}
+
+// ── context of one request ──────────────────────────────────────────────────
+
+/** Where the write lands and what was there before it. */
+interface WriteLocation {
+  label: string;
+  /** Pre-state of the write location (undefined = absent named configuration). */
+  before: unknown;
+  read: (ctx: ToolContext) => Promise<unknown>;
+  write: (ctx: ToolContext, doc: unknown) => Promise<unknown>;
+  restore: (ctx: ToolContext) => Promise<unknown>;
+}
+
+interface EditContext {
+  input: RulesEditInput;
+  spec: TargetSpec;
+  pinned: PinnedTargetDocument;
+  baseline: unknown;
+  configurationName?: string;
+  proposed: unknown;
+  location: WriteLocation;
+  saveAs?: { name: string; existed: boolean; allowOverwrite: boolean };
+}
+
+function opts(pinned: PinnedTargetDocument, timeoutMs?: number) {
+  return pinnedNativeOptions(pinned, {
+    maxDepth: RULE_READ_DEPTH,
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+  });
+}
+
+async function readTargetDocument(
+  ctx: ToolContext,
+  spec: TargetSpec,
+  pinned: PinnedTargetDocument,
+): Promise<{ document: unknown; name?: string }> {
+  const raw = await callNative(ctx, spec.getter, [], opts(pinned));
+  if (!spec.wrapped) return { document: raw ?? undefined };
+  const view = unwrapRuleConfiguration(raw);
+  return view ? { document: view.document, name: view.name } : { document: raw ?? undefined };
+}
+
+async function readNamedConfiguration(
+  ctx: ToolContext,
+  name: string,
+  pinned: PinnedTargetDocument,
+): Promise<unknown> {
+  const raw = await callNative(ctx, 'PCB_Drc.getRuleConfiguration', [name], opts(pinned));
+  if (raw === null || raw === undefined) return undefined;
+  return unwrapRuleConfiguration(raw)?.document ?? raw;
+}
+
+function targetLocation(
+  spec: TargetSpec,
+  pinned: PinnedTargetDocument,
+  baseline: unknown,
+): WriteLocation {
+  return {
+    label: spec.label,
+    before: baseline,
+    read: async (ctx) => (await readTargetDocument(ctx, spec, pinned)).document,
+    write: (ctx, doc) => callNative(ctx, spec.setter, [doc], opts(pinned, RULE_WRITE_TIMEOUT_MS)),
+    restore: (ctx) => callNative(ctx, spec.setter, [baseline], opts(pinned, RULE_WRITE_TIMEOUT_MS)),
+  };
+}
+
+function namedLocation(
+  name: string,
+  allowOverwrite: boolean,
+  pinned: PinnedTargetDocument,
+  before: unknown,
+): WriteLocation {
+  const save = (ctx: ToolContext, doc: unknown, overwrite: boolean) =>
+    callNative(
+      ctx,
+      'PCB_Drc.saveRuleConfiguration',
+      [doc, name, overwrite],
+      opts(pinned, RULE_WRITE_TIMEOUT_MS),
+    );
+  return {
+    label: `rule configuration "${name}"`,
+    before,
+    read: (ctx) => readNamedConfiguration(ctx, name, pinned),
+    write: (ctx, doc) => save(ctx, doc, allowOverwrite),
+    restore: (ctx) =>
+      before === undefined
+        ? callNative(
+            ctx,
+            'PCB_Drc.deleteRuleConfiguration',
+            [name],
+            opts(pinned, RULE_WRITE_TIMEOUT_MS),
+          )
+        : save(ctx, before, true),
+  };
+}
+
+// ── output helpers ──────────────────────────────────────────────────────────
+
+function baseOutput(input: RulesEditInput, edit?: Partial<EditContext>): RulesEditOutput {
+  return {
+    ...nativeWriteEnvelope({ mode: input.mode, writeOutcome: 'not_attempted' }),
+    target: input.target,
+    ...(edit?.pinned ? { pcbUuid: edit.pinned.uuid } : {}),
+    ...(edit?.configurationName !== undefined ? { configurationName: edit.configurationName } : {}),
+    preflight: { ok: true, problems: [] },
+  };
+}
+
+function refusal(
+  input: RulesEditInput,
+  problems: string[],
+  edit?: Partial<EditContext>,
+  extra: Partial<RulesEditOutput> = {},
+): RulesEditOutput {
+  return {
+    ...baseOutput(input, edit),
+    ...extra,
+    errors: problems,
+    preflight: { ok: false, problems },
+  };
+}
+
+function editSummary(edit: EditContext): Partial<RulesEditOutput> {
+  const diff = diffJson(edit.baseline, edit.proposed, DIFF_CAP);
+  const proposedText = JSON.stringify(edit.proposed) ?? '';
+  return {
+    baselineSha256: sha256Json(edit.baseline),
+    proposedSha256: sha256Json(edit.proposed),
+    diff,
+    ...(Buffer.byteLength(proposedText, 'utf8') <= MAX_ECHO_BYTES
+      ? { proposed: edit.proposed }
+      : {}),
+    ...(edit.saveAs ? { saveAs: edit.saveAs } : {}),
+  };
+}
+
+function withEnvelope(
+  edit: EditContext,
+  envelope: NativeWriteEnvelopeInput,
+  extra: Partial<RulesEditOutput> = {},
+): RulesEditOutput {
+  return {
+    ...baseOutput(edit.input, edit),
+    ...editSummary(edit),
+    ...extra,
+    ...nativeWriteEnvelope(envelope),
+  };
+}
+
+// ── preflight ───────────────────────────────────────────────────────────────
+
+function staticProblems(input: RulesEditInput): string[] {
+  const problems: string[] = [];
+  if (input.mode === 'apply' && input.confirmWrite !== true) {
+    problems.push('CONFIRM_WRITE_REQUIRED: mode=apply needs confirmWrite=true.');
+  }
+  if ((input.patch === undefined) === (input.replace === undefined)) {
+    problems.push('INVALID_EDIT: provide exactly one of patch or replace.');
+  }
+  if (input.saveAs && input.target !== 'current') {
+    problems.push('INVALID_EDIT: saveAs is only valid with target=current.');
+  }
+  return problems;
+}
+
+function baselineAllowsEmpty(input: RulesEditInput): boolean {
+  return input.allowEmptyBaseline && (input.target === 'net_by_net' || input.target === 'region');
+}
+
+function documentProblems(edit: EditContext): string[] {
+  const allowEmpty = baselineAllowsEmpty(edit.input);
+  const kind = edit.spec.kind;
+  const baseline = checkRuleDocument(edit.baseline, { kind, allowEmpty, role: 'BASELINE' });
+  if (baseline.length > 0) return baseline;
+  const proposed = checkRuleDocument(edit.proposed, { kind, allowEmpty, role: 'PROPOSED' });
+  if (proposed.length > 0) return proposed;
+  const problems: string[] = [];
+  const expected = edit.input.expectedBaselineSha256;
+  if (expected !== undefined && expected !== sha256Json(edit.baseline)) {
+    problems.push(
+      'BASELINE_CHANGED: the rules changed since the preview (baselineSha256 differs).',
+    );
+  }
+  if (!edit.saveAs && deepEqualJson(edit.baseline, edit.proposed)) {
+    problems.push('NO_CHANGE: the edit leaves the rules document unchanged.');
+  }
+  return problems;
+}
+
+function saveAsProblems(edit: EditContext): string[] {
+  const saveAs = edit.saveAs;
+  if (!saveAs?.existed) return [];
+  if (!saveAs.allowOverwrite) {
+    return [
+      `NAME_EXISTS: rule configuration "${saveAs.name}" exists; set saveAs.allowOverwrite=true.`,
+    ];
+  }
+  const existing = checkRuleDocument(edit.location.before, {
+    kind: 'object',
+    allowEmpty: false,
+    role: 'BASELINE',
+  });
+  return existing.map((p) => `${p} (existing configuration "${saveAs.name}")`);
+}
+
+async function buildEditContext(
+  ctx: ToolContext,
+  input: RulesEditInput,
+  pinned: PinnedTargetDocument,
+): Promise<EditContext> {
+  const spec = RULE_TARGETS[input.target];
+  const read = await readTargetDocument(ctx, spec, pinned);
+  const proposed = proposeRuleDocument({
+    baseline: read.document,
+    patch: input.patch,
+    replace: input.replace,
+  });
+  const edit: EditContext = {
+    input,
+    spec,
+    pinned,
+    baseline: read.document,
+    ...(read.name !== undefined ? { configurationName: read.name } : {}),
+    proposed,
+    location: targetLocation(spec, pinned, read.document),
+  };
+  if (input.saveAs) await attachSaveAs(ctx, edit, input.saveAs);
+  return edit;
+}
+
+async function attachSaveAs(
+  ctx: ToolContext,
+  edit: EditContext,
+  saveAs: NonNullable<RulesEditInput['saveAs']>,
+): Promise<void> {
+  const before = await readNamedConfiguration(ctx, saveAs.name, edit.pinned);
+  edit.saveAs = {
+    name: saveAs.name,
+    existed: before !== undefined,
+    allowOverwrite: saveAs.allowOverwrite,
+  };
+  edit.location = namedLocation(saveAs.name, saveAs.allowOverwrite, edit.pinned, before);
+}
+
+// ── backup ──────────────────────────────────────────────────────────────────
+
+interface BackupInfo {
+  path: string;
+  sha256: string;
+  byteLength: number;
+}
+
+function safeToken(value: string): string {
+  return value.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 16) || 'pcb';
+}
+
+/** Exclusive-create a JSON backup under ARTIFACT_DIR; server-chosen name, never a caller path. */
+export function writeRuleBackup(ctx: ToolContext, edit: EditContext): BackupInfo {
+  const root = path.resolve(ctx.config.artifactDir);
+  const dir = path.resolve(root, BACKUP_SUBDIR);
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const file = path.resolve(
+    dir,
+    `${edit.input.target}-${safeToken(edit.pinned.uuid)}-${stamp}-${randomBytes(4).toString('hex')}.json`,
+  );
+  const relative = path.relative(root, file);
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    throw new Error('Backup path escaped the artifact directory.');
+  }
+  const payload = {
+    kind: 'easyeda-pcb-design-rules-backup',
+    version: 1,
+    capturedAt: new Date().toISOString(),
+    pcbUuid: edit.pinned.uuid,
+    target: edit.input.target,
+    writeLocation: edit.location.label,
+    configurationName: edit.configurationName ?? null,
+    saveAs: edit.saveAs ?? null,
+    before: edit.location.before ?? null,
+    baseline: edit.baseline,
+    proposedSha256: sha256Json(edit.proposed),
+  };
+  const text = `${JSON.stringify(payload, null, 2)}\n`;
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(file, text, { flag: 'wx', mode: 0o600 });
+  return {
+    path: file,
+    sha256: createHash('sha256').update(text).digest('hex'),
+    byteLength: Buffer.byteLength(text, 'utf8'),
+  };
+}
+
+// ── apply ───────────────────────────────────────────────────────────────────
+
+interface ReadBack {
+  state?: unknown;
+  error?: string;
+}
+
+/** One read of the write location; truncated or (for a target) missing data is an error. */
+async function readLocation(ctx: ToolContext, edit: EditContext): Promise<ReadBack> {
+  try {
+    const state = await edit.location.read(ctx);
+    if (state === undefined && !edit.saveAs) {
+      return { error: 'READ_BACK_UNREADABLE: the rules getter returned nothing.' };
+    }
+    if (findTruncationMarkers(state).length > 0) {
+      return { error: 'READ_BACK_TRUNCATED: the read-back contains serialisation placeholders.' };
+    }
+    return { state };
+  } catch (err) {
+    return { error: describeError(err, 'rules read-back') };
+  }
+}
+
+function readBackSummary(edit: EditContext, after: ReadBack, extra: Record<string, unknown> = {}) {
+  if (after.state === undefined && after.error !== undefined)
+    return { error: after.error, ...extra };
+  return {
+    afterSha256: after.state === undefined ? null : sha256Json(after.state),
+    matchesProposed: deepEqualJson(after.state, edit.proposed),
+    matchesBefore: deepEqualJson(after.state, edit.location.before),
+    ...extra,
+  };
+}
+
+interface RestoreResult {
+  rollback: RollbackStatus;
+  outcome: WriteOutcome;
+  errors: string[];
+  readBack: Record<string, unknown>;
+}
+
+function rollbackStatus(edit: EditContext, after: ReadBack, ackOk: boolean): RollbackStatus {
+  if (after.error === undefined && deepEqualJson(after.state, edit.location.before)) {
+    return 'compensated';
+  }
+  return ackOk ? 'partial' : 'failed';
+}
+
+/** Exactly one restore attempt after a confirmed mismatch, then one read. */
+async function restoreOnce(
+  ctx: ToolContext,
+  edit: EditContext,
+  mismatch: ReadBack,
+): Promise<RestoreResult> {
+  let restoreAck: unknown;
+  let restoreError: string | undefined;
+  try {
+    restoreAck = await edit.location.restore(ctx);
+  } catch (err) {
+    restoreError = describeError(err, `restore of ${edit.location.label}`);
+  }
+  const after = await readLocation(ctx, edit);
+  const ackOk = restoreAck === true;
+  const rollback = rollbackStatus(edit, after, ackOk);
+  const errors = [
+    ...(restoreError ? [restoreError] : []),
+    ...(!restoreError && !ackOk
+      ? [`RESTORE_REJECTED: restore returned ${JSON.stringify(restoreAck) ?? 'undefined'}.`]
+      : []),
+    ...(after.error ? [after.error] : []),
+  ];
+  return {
+    rollback,
+    outcome: rollback === 'compensated' ? 'not_applied' : 'unknown',
+    errors,
+    readBack: {
+      mismatch: readBackSummary(edit, mismatch),
+      afterRestore: readBackSummary(edit, after),
+    },
+  };
+}
+
+async function finishWithRestore(
+  ctx: ToolContext,
+  edit: EditContext,
+  backup: BackupInfo,
+  after: ReadBack,
+  leadErrors: string[],
+): Promise<RulesEditOutput> {
+  const restore = await restoreOnce(ctx, edit, after);
+  return withEnvelope(
+    edit,
+    {
+      mode: 'apply',
+      writeOutcome: restore.outcome,
+      rollback: restore.rollback,
+      readBack: restore.readBack,
+      errors: [
+        ...leadErrors,
+        ...restore.errors,
+        `BACKUP: pre-write rules saved at ${backup.path}.`,
+      ],
+    },
+    { backup },
+  );
+}
+
+async function onWriteThrew(
+  ctx: ToolContext,
+  edit: EditContext,
+  backup: BackupInfo,
+  err: unknown,
+): Promise<RulesEditOutput> {
+  const message = describeError(err, edit.spec.setter);
+  if (isBridgeNotSent(err) || isNativeUnavailable(err)) {
+    return withEnvelope(
+      edit,
+      { mode: 'apply', writeOutcome: 'not_attempted', errors: [message] },
+      { backup },
+    );
+  }
+  // Timeout or native throw: one read-back, never a retry or an automatic restore.
+  const after = await readLocation(ctx, edit);
+  return withEnvelope(
+    edit,
+    {
+      mode: 'apply',
+      writeOutcome: 'unknown',
+      readBack: readBackSummary(edit, after),
+      errors: [
+        message,
+        ...(after.error ? [after.error] : []),
+        `BACKUP: inspect the rules; the pre-write document is saved at ${backup.path}.`,
+      ],
+    },
+    { backup },
+  );
+}
+
+async function onWriteRejected(
+  ctx: ToolContext,
+  edit: EditContext,
+  backup: BackupInfo,
+  ack: unknown,
+): Promise<RulesEditOutput> {
+  const lead = `NATIVE_REJECTED: ${edit.spec.setter} returned ${JSON.stringify(ack) ?? 'undefined'} instead of true.`;
+  const after = await readLocation(ctx, edit);
+  if (after.error !== undefined) {
+    return withEnvelope(
+      edit,
+      {
+        mode: 'apply',
+        writeOutcome: 'unknown',
+        readBack: readBackSummary(edit, after),
+        errors: [lead, after.error],
+      },
+      { backup },
+    );
+  }
+  if (deepEqualJson(after.state, edit.location.before)) {
+    return withEnvelope(
+      edit,
+      {
+        mode: 'apply',
+        writeOutcome: 'not_applied',
+        readBack: readBackSummary(edit, after),
+        errors: [lead],
+      },
+      { backup },
+    );
+  }
+  if (deepEqualJson(after.state, edit.proposed)) {
+    return withEnvelope(
+      edit,
+      {
+        mode: 'apply',
+        writeOutcome: 'unknown',
+        readBack: readBackSummary(edit, after),
+        errors: [
+          lead,
+          'READ_BACK_MATCHES_PROPOSED: native refused but the rules now match the request.',
+        ],
+      },
+      { backup },
+    );
+  }
+  return finishWithRestore(ctx, edit, backup, after, [
+    lead,
+    'READ_BACK_MISMATCH: rules changed but not as requested.',
+  ]);
+}
+
+async function onWriteAcknowledged(
+  ctx: ToolContext,
+  edit: EditContext,
+  backup: BackupInfo,
+): Promise<RulesEditOutput> {
+  const after = await readLocation(ctx, edit);
+  if (after.error !== undefined) {
+    return withEnvelope(
+      edit,
+      {
+        mode: 'apply',
+        writeOutcome: 'applied',
+        verified: false,
+        readBack: readBackSummary(edit, after),
+        errors: [after.error, `Native acknowledged the write. Backup at ${backup.path}.`],
+      },
+      { backup },
+    );
+  }
+  if (deepEqualJson(after.state, edit.proposed)) {
+    return withEnvelope(
+      edit,
+      {
+        mode: 'apply',
+        writeOutcome: 'applied',
+        verified: true,
+        readBack: readBackSummary(edit, after),
+        errors: [],
+      },
+      { backup },
+    );
+  }
+  return finishWithRestore(ctx, edit, backup, after, [
+    'READ_BACK_MISMATCH: the rules read back differ from the proposed document.',
+  ]);
+}
+
+async function applyEdit(ctx: ToolContext, edit: EditContext): Promise<RulesEditOutput> {
+  let backup: BackupInfo;
+  try {
+    backup = writeRuleBackup(ctx, edit);
+  } catch (err) {
+    return refusal(
+      edit.input,
+      [`BACKUP_FAILED: ${errorText(err)} No write attempted.`],
+      edit,
+      editSummary(edit),
+    );
+  }
+  let ack: unknown;
+  try {
+    ack = await edit.location.write(ctx, edit.proposed);
+  } catch (err) {
+    return onWriteThrew(ctx, edit, backup, err);
+  }
+  return ack === true
+    ? onWriteAcknowledged(ctx, edit, backup)
+    : onWriteRejected(ctx, edit, backup, ack);
+}
+
+// ── handler ─────────────────────────────────────────────────────────────────
+
+async function pinOrRefuse(
+  ctx: ToolContext,
+  input: RulesEditInput,
+): Promise<PinnedTargetDocument | RulesEditOutput> {
+  try {
+    return await pinTargetDocument(ctx, input, 'pcb');
+  } catch (err) {
+    if (isTargetDocumentError(err)) return refusal(input, [err.message]);
+    throw err;
+  }
+}
+
+async function loadEdit(
+  ctx: ToolContext,
+  input: RulesEditInput,
+  pinned: PinnedTargetDocument,
+): Promise<EditContext | RulesEditOutput> {
+  try {
+    return await buildEditContext(ctx, input, pinned);
+  } catch (err) {
+    return refusal(input, [describeError(err, 'design-rule read')], { pinned });
+  }
+}
+
+export async function handleEditDesignRules(
+  ctx: ToolContext,
+  input: RulesEditInput,
+): Promise<RulesEditOutput> {
+  const problems = staticProblems(input);
+  if (problems.length > 0) return refusal(input, problems);
+  const pinned = await pinOrRefuse(ctx, input);
+  if ('target' in pinned) return pinned;
+  const edit = await loadEdit(ctx, input, pinned);
+  if ('target' in edit) return edit;
+  const blocking = [...documentProblems(edit), ...saveAsProblems(edit)];
+  if (blocking.length > 0) return refusal(input, blocking, edit, editSummaryIfSafe(edit));
+  if (input.mode === 'preview') {
+    return withEnvelope(edit, { mode: 'preview', writeOutcome: 'not_attempted', errors: [] });
+  }
+  return applyEdit(ctx, edit);
+}
+
+/** Diff/hashes only when both documents are well-formed enough to describe. */
+function editSummaryIfSafe(edit: EditContext): Partial<RulesEditOutput> {
+  const kind = edit.spec.kind;
+  const ok = (value: unknown) =>
+    checkRuleDocument(value, { kind, allowEmpty: true, role: 'BASELINE' }).length === 0;
+  return ok(edit.baseline) && ok(edit.proposed) ? editSummary(edit) : {};
+}
+
+// ── registration ────────────────────────────────────────────────────────────
+
+const editDesignRulesTool: ToolDefinition<typeof inputSchema, typeof outputSchema> = {
+  name: 'easyeda_pcb_edit_design_rules',
+  title: 'Edit PCB design rules',
+  description:
+    'Preview or apply an edit to the focused PCB design rules (rule configuration, net, ' +
+    'net-by-net or region rules) as an RFC 7396 merge patch or full replacement. Preview ' +
+    'returns a diff. Apply needs confirmWrite, saves a JSON backup first, re-reads the rules ' +
+    'and restores once on mismatch.',
+  profile: 'full',
+  evidence: ['pro-api-types', 'inferred'],
+  risk: 'high',
+  sideEffect: 'design-mutation',
+  confirmWrite: true,
+  confirmationPolicy: 'apply-mode',
+  group: 'pcb-write',
+  version: '1.0.0',
+  annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+  inputSchema,
+  outputSchema,
+  // The registry-parsed input keeps the injected expectedPcbUuid guard; do not re-parse it away.
+  handler: async (ctx, input) => handleEditDesignRules(ctx, input),
+};
+
 /** PCB design-rule edit tools. */
 export function registerPcbRulesEditTools(
-  _registry: Pick<ToolRegistry, 'register'>,
+  registry: Pick<ToolRegistry, 'register'>,
   _config?: EnvConfig,
 ): void {
-  // Tools are added by the owning implementation stream.
+  registry.register(editDesignRulesTool);
 }
