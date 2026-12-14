@@ -3,6 +3,8 @@ import type { CanvasOperations } from './canvas-operations.js';
 import type { DesignRuleCheckOperations } from './design-rule-check-operations.js';
 import type { ExportOperations } from './export-operations.js';
 import type { ExtensionRpcOperations } from './extension-rpc-operations.js';
+import type { LibraryEditorOperations } from './library-editor-operations.js';
+import type { Model3dUploadOperations } from './model3d-upload-operations.js';
 import type { PcbMutationOperations } from './pcb-mutation-operations.js';
 import type { PcbReadOperations } from './pcb-read-operations.js';
 import type { PcbWriteOperations } from './pcb-write-operations.js';
@@ -27,6 +29,8 @@ export interface DispatcherDomainRouterDependencies {
   pcbWriteOperations: PcbWriteOperations;
   pcbMutationOperations: PcbMutationOperations;
   pcbReadOperations: PcbReadOperations;
+  libraryEditorOperations: LibraryEditorOperations;
+  model3dUploadOperations: Model3dUploadOperations;
 }
 
 export type DispatcherDomainRouteResult = { handled: false } | { handled: true; value: unknown };
@@ -76,6 +80,9 @@ export function createDispatcherDomainRouter(
   const routes: DomainRoute[] = Object.entries({
     'library.updateDeviceMetadata': (params) =>
       dependencies.deviceMetadataOperations.updateDeviceMetadata(params),
+    'library.editorState': (params) => dependencies.libraryEditorOperations.editorState(params),
+    'library.editorApply': (params) => dependencies.libraryEditorOperations.editorApply(params),
+    'library.upload3dModel': (params) => dependencies.model3dUploadOperations.upload(params),
     'api.call': (params) => dependencies.systemApiOperations.apiCall(params),
     'api.read': (params) => dependencies.systemApiOperations.apiRead(params),
     'api.execute': (params) => dependencies.systemApiOperations.apiExecute(params),

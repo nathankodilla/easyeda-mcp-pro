@@ -838,6 +838,8 @@ describe('BridgeManager - method registry hash', () => {
       'pcb.addTrack',
       'pcb.rebuildCopper',
       'library.updateDeviceMetadata',
+      'library.editorApply',
+      'library.upload3dModel',
       'api.call',
       'api.execute',
       'board.exportGerbers',
@@ -859,6 +861,8 @@ describe('BridgeManager - method registry hash', () => {
       'pcb.zonePreflight',
       'schematic.listNets',
       'board.getDimensions',
+      'board.getDesignRules',
+      'library.editorState',
       'canvas.capture',
     ]) {
       const incoming = waitForMessage(socket);
@@ -870,7 +874,7 @@ describe('BridgeManager - method registry hash', () => {
       );
       await expect(result).resolves.toMatchObject({ safe: true });
     }
-    expect(transmitted).toHaveLength(7);
+    expect(transmitted).toHaveLength(9);
     socket.close();
     manager.disconnect('test complete');
   });

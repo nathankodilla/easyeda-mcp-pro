@@ -95,6 +95,7 @@ const VERSION_DRIFT_READ_ONLY_METHODS = new Set<string>([
   'board.listLayers',
   'board.getStackup',
   'board.getDimensions',
+  'board.getDesignRules',
   'board.getFeatures',
   'bom.validate',
   'inventory.search',
@@ -114,6 +115,7 @@ const VERSION_DRIFT_READ_ONLY_METHODS = new Set<string>([
   'canvas.locate',
   'library.getDeviceByLcscId',
   'library.getDeviceSubParts',
+  'library.editorState',
 ]);
 
 function isVersionDriftSafeBridgeMethod(method: string, hotSwapEnabled: boolean): boolean {

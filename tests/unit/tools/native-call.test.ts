@@ -1,0 +1,218 @@
+import { describe, expect, it, vi } from 'vitest';
+import type { ToolContext } from '../../../src/tools/types.js';
+import {
+  NATIVE_API_CONTRACT,
+  bridgeErrorCode,
+  callNative,
+  isBridgeNotSent,
+  isBridgeTimeout,
+  isMethodUnavailable,
+  isNativeUnavailable,
+  nativePrimitiveId,
+  nativeState,
+  nativeWriteEnvelope,
+  nativeWriteEnvelopeSchema,
+  trimTrailingUndefined,
+  writeOutcomeForError,
+} from '../../../src/tools/native-call.js';
+
+function contextWith(call: ReturnType<typeof vi.fn>): ToolContext {
+  return {
+    profile: 'full',
+    bridge: { connected: true, call: call as unknown as ToolContext['bridge']['call'] },
+    config: { bridgeTimeoutMs: 1000, artifactDir: '.easyeda-mcp-pro/artifacts' },
+    vendors: { lcsc: null, jlcpcb: null, mouser: null, digikey: null },
+  } as ToolContext;
+}
+
+function coded(message: string, code?: string): Error {
+  return Object.assign(new Error(message), code ? { code } : {});
+}
+
+describe('trimTrailingUndefined', () => {
+  it('drops only trailing undefined arguments', () => {
+    expect(trimTrailingUndefined([1, undefined, 'a', undefined, undefined])).toEqual([
+      1,
+      undefined,
+      'a',
+    ]);
+    expect(trimTrailingUndefined([undefined])).toEqual([]);
+    expect(trimTrailingUndefined([null, false, 0])).toEqual([null, false, 0]);
+  });
+});
+
+describe('callNative', () => {
+  it('calls api.call with trimmed args and returns the unwrapped native result', async () => {
+    const call = vi.fn(async () => ({
+      path: 'LIB_Footprint.get',
+      resolvedPath: 'eda.lib_Footprint.get',
+      result: { uuid: 'fp' },
+    }));
+    const ctx = contextWith(call);
+    await expect(callNative(ctx, 'LIB_Footprint.get', ['fp', 'lib', undefined])).resolves.toEqual({
+      uuid: 'fp',
+    });
+    expect(call).toHaveBeenCalledWith(
+      'api.call',
+      { path: 'LIB_Footprint.get', args: ['fp', 'lib'] },
+      undefined,
+    );
+  });
+
+  it('forwards guard params, maxDepth and timeoutMs only when provided', async () => {
+    const call = vi.fn(async () => ({ path: 'PCB_PrimitiveArc.create', result: null }));
+    const ctx = contextWith(call);
+    await expect(
+      callNative(ctx, 'PCB_PrimitiveArc.create', [''], {
+        expectedPcbUuid: 'pcb-1',
+        expectedProjectUuid: 'proj-1',
+        maxDepth: 6,
+        timeoutMs: 30_000,
+      }),
+    ).resolves.toBeNull();
+    expect(call).toHaveBeenCalledWith(
+      'api.call',
+      {
+        path: 'PCB_PrimitiveArc.create',
+        args: [''],
+        maxDepth: 6,
+        expectedPcbUuid: 'pcb-1',
+        expectedProjectUuid: 'proj-1',
+      },
+      { timeoutMs: 30_000 },
+    );
+
+    await callNative(ctx, 'SCH_PrimitiveBus.create', ['B'], {
+      expectedSchematicPageUuid: 'page-1',
+    });
+    expect(call).toHaveBeenLastCalledWith(
+      'api.call',
+      { path: 'SCH_PrimitiveBus.create', args: ['B'], expectedSchematicPageUuid: 'page-1' },
+      undefined,
+    );
+  });
+
+  it('returns undefined when native returned undefined and the field was dropped', async () => {
+    const ctx = contextWith(vi.fn(async () => ({ path: 'LIB_Symbol.get' })));
+    await expect(callNative(ctx, 'LIB_Symbol.get', ['s'])).resolves.toBeUndefined();
+  });
+
+  it('rejects a non-object envelope and propagates bridge errors unchanged', async () => {
+    await expect(callNative(contextWith(vi.fn(async () => 'x')), 'A_B.c')).rejects.toMatchObject({
+      code: 'NATIVE_RESULT_INVALID',
+    });
+    const failure = coded('nope', 'METHOD_NOT_FOUND');
+    await expect(
+      callNative(
+        contextWith(
+          vi.fn(async () => {
+            throw failure;
+          }),
+        ),
+        'A_B.c',
+      ),
+    ).rejects.toBe(failure);
+  });
+});
+
+describe('native value helpers', () => {
+  it('reads state and primitive id from normalised primitives', () => {
+    const primitive = { __class: 'X', state: { PrimitiveId: 'id1', Layer: 1 } };
+    expect(nativeState(primitive)).toEqual({ PrimitiveId: 'id1', Layer: 1 });
+    expect(nativePrimitiveId(primitive)).toBe('id1');
+    expect(nativePrimitiveId({ primitiveId: 'id2' })).toBe('id2');
+    expect(nativeState([{ state: {} }])).toBeUndefined();
+    for (const value of [null, undefined, true, 'id', { state: { PrimitiveId: '' } }]) {
+      expect(nativePrimitiveId(value)).toBeUndefined();
+    }
+    expect(nativePrimitiveId({ state: { PrimitiveId: ' id ' } })).toBeUndefined();
+  });
+});
+
+describe('error classifiers', () => {
+  it('classifies timeouts', () => {
+    expect(isBridgeTimeout(new Error('Bridge method "api.call" timed out after 15000ms'))).toBe(
+      true,
+    );
+    expect(isBridgeTimeout(coded('x', 'BRIDGE_TIMEOUT'))).toBe(true);
+    expect(isBridgeTimeout(coded('failed', 'METHOD_NOT_FOUND'))).toBe(false);
+  });
+
+  it('classifies missing native or bridge methods', () => {
+    expect(isNativeUnavailable(coded('x', 'METHOD_NOT_FOUND'))).toBe(true);
+    expect(isNativeUnavailable(coded('x', 'UNSUPPORTED_RUNTIME'))).toBe(true);
+    expect(isNativeUnavailable(new Error('No EasyEDA API implementation found for A_B.c'))).toBe(
+      true,
+    );
+    expect(isNativeUnavailable(coded('x', 'UNAUTHORIZED'))).toBe(false);
+    expect(isMethodUnavailable).toBe(isNativeUnavailable);
+  });
+
+  it('classifies pre-send refusals and maps write outcomes', () => {
+    expect(isBridgeNotSent(coded('x', 'BRIDGE_NOT_CONNECTED'))).toBe(true);
+    expect(isBridgeNotSent(coded('x', 'EXTENSION_VERSION_MISMATCH'))).toBe(true);
+    expect(isBridgeNotSent(new Error('timed out'))).toBe(false);
+    expect(writeOutcomeForError(coded('x', 'REGISTRY_MISMATCH'))).toBe('not_attempted');
+    expect(writeOutcomeForError(coded('x', 'METHOD_NOT_FOUND'))).toBe('not_attempted');
+    expect(writeOutcomeForError(new Error('timed out after 1ms'))).toBe('unknown');
+    expect(writeOutcomeForError(coded('native threw', 'INTERNAL'))).toBe('unknown');
+  });
+
+  it('extracts only well-formed codes', () => {
+    expect(bridgeErrorCode(coded('x', 'METHOD_NOT_FOUND'))).toBe('METHOD_NOT_FOUND');
+    expect(bridgeErrorCode(coded('x', 'bad code'))).toBeUndefined();
+    expect(bridgeErrorCode('METHOD_NOT_FOUND')).toBeUndefined();
+  });
+});
+
+describe('nativeWriteEnvelope', () => {
+  it('builds a schema-valid envelope with contract evidence', () => {
+    const envelope = nativeWriteEnvelope({
+      mode: 'apply',
+      writeOutcome: 'applied',
+      verified: true,
+      readBack: { count: 1 },
+      rollback: 'not_needed',
+    });
+    expect(envelope).toEqual({
+      mode: 'apply',
+      writeOutcome: 'applied',
+      verified: true,
+      readBack: { count: 1 },
+      rollback: 'not_needed',
+      evidence: { contract: NATIVE_API_CONTRACT, liveVerified: false },
+      errors: [],
+    });
+    expect(nativeWriteEnvelopeSchema.parse(envelope)).toEqual(envelope);
+  });
+
+  it('never marks a non-applied write as verified', () => {
+    for (const writeOutcome of ['not_attempted', 'not_applied', 'unknown'] as const) {
+      const envelope = nativeWriteEnvelope({
+        mode: 'apply',
+        writeOutcome,
+        verified: true,
+        errors: ['e'],
+      });
+      expect(envelope.verified).toBe(false);
+      expect(envelope).not.toHaveProperty('readBack');
+      expect(nativeWriteEnvelopeSchema.safeParse(envelope).success).toBe(true);
+    }
+    expect(nativeWriteEnvelope({ mode: 'preview', writeOutcome: 'not_attempted' }).verified).toBe(
+      false,
+    );
+  });
+
+  it('rejects envelopes claiming live verification or an unknown outcome', () => {
+    const base = nativeWriteEnvelope({ mode: 'apply', writeOutcome: 'applied' });
+    expect(
+      nativeWriteEnvelopeSchema.safeParse({
+        ...base,
+        evidence: { ...base.evidence, liveVerified: true },
+      }).success,
+    ).toBe(false);
+    expect(nativeWriteEnvelopeSchema.safeParse({ ...base, writeOutcome: 'ok' }).success).toBe(
+      false,
+    );
+  });
+});

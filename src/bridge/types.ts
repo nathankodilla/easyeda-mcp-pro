@@ -44,6 +44,7 @@ export const EasyedaApiMethodSchema = z.enum([
   'board.listLayers',
   'board.getStackup',
   'board.getDimensions',
+  'board.getDesignRules',
   'board.getFeatures',
   'board.exportGerbers',
   'board.export3d',
@@ -90,4 +91,7 @@ export const EasyedaApiMethodSchema = z.enum([
   'library.getDeviceByLcscId',
   'library.getDeviceSubParts',
   'library.updateDeviceMetadata',
+  'library.editorState',
+  'library.editorApply',
+  'library.upload3dModel',
 ]);

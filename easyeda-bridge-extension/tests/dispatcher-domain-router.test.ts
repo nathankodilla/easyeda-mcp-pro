@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { createDispatcherDomainRouter } from '../src/dispatcher-domain-router.js';
+import { METHOD_LIST } from '../src/method-list.mjs';
 import {
   assertSchematicReadScopeSupported,
   resolveSchematicReadSelector,
@@ -178,6 +179,22 @@ function createDependencies() {
       })),
       deletePrimitives: vi.fn(async () => ({ deleted: [], notFound: [] })),
     },
+    libraryEditorOperations: {
+      editorState: vi.fn(async (params: Record<string, unknown>) => ({
+        method: 'library.editorState',
+        params,
+      })),
+      editorApply: vi.fn(async (params: Record<string, unknown>) => ({
+        method: 'library.editorApply',
+        params,
+      })),
+    },
+    model3dUploadOperations: {
+      upload: vi.fn(async (params: Record<string, unknown>) => ({
+        method: 'library.upload3dModel',
+        params,
+      })),
+    },
     schematicTransactionOperations: {
       noteNativeWireMutation: vi.fn(),
       beginNativeWireMutation: vi.fn(() => 1),
@@ -304,9 +321,12 @@ const expectedMethods = [
   'extension.rpcCall',
   'inventory.getPrice',
   'inventory.search',
+  'library.editorApply',
+  'library.editorState',
   'library.getDeviceByLcscId',
   'library.getDeviceSubParts',
   'library.updateDeviceMetadata',
+  'library.upload3dModel',
   'pcb.addSilkscreenLine',
   'pcb.addText',
   'pcb.addTrack',
@@ -947,6 +967,45 @@ describe('createDispatcherDomainRouter', () => {
     for (const method of expectedMethods) {
       expect(dispatcherSource).not.toContain(`case '${method}':`);
     }
+  });
+
+  it.each([
+    ['library.editorState', 'libraryEditorOperations', 'editorState'],
+    ['library.editorApply', 'libraryEditorOperations', 'editorApply'],
+    ['library.upload3dModel', 'model3dUploadOperations', 'upload'],
+  ] as const)('routes %s without PCB/schematic project scoping', async (method, owner, handler) => {
+    const deps = createDependencies();
+    const router = createDispatcherDomainRouter(deps);
+    const params = { projectId: 'p1', uuid: 'u1', libraryUuid: 'l1' };
+    await expect(router.tryDispatch(method, params)).resolves.toEqual({
+      handled: true,
+      value: { method, params },
+    });
+    const operations = deps[owner] as unknown as Record<string, ReturnType<typeof vi.fn>>;
+    expect(operations[handler]).toHaveBeenCalledWith(params);
+    expect(deps.pcbReadOperations.readProjectScoped).not.toHaveBeenCalled();
+  });
+
+  it('keeps METHOD_LIST equal to the domain routes plus central dispatcher switch cases', () => {
+    const dispatcherSource = readFileSync(
+      fileURLToPath(new URL('../src/dispatcher.ts', import.meta.url)),
+      'utf8',
+    );
+    const switchStart = dispatcherSource.indexOf('switch (method) {');
+    expect(switchStart).toBeGreaterThan(-1);
+    const switchCases = [
+      ...dispatcherSource.slice(switchStart).matchAll(/^\s*case '([^']+)':/gm),
+    ].map((match) => match[1] as string);
+    expect(switchCases.length).toBeGreaterThan(0);
+    const routed = createDispatcherDomainRouter(createDependencies()).methodList;
+    const overlap = switchCases.filter((method) => routed.includes(method));
+    expect(overlap).toEqual([]);
+
+    const handled = [...new Set([...routed, ...switchCases])].sort();
+    expect(handled.filter((method) => !METHOD_LIST.includes(method))).toEqual([]);
+    expect(METHOD_LIST.filter((method) => !handled.includes(method))).toEqual([]);
+    expect(new Set(METHOD_LIST).size).toBe(METHOD_LIST.length);
+    expect([...METHOD_LIST]).toEqual([...METHOD_LIST].sort());
   });
 
   it('returns an explicit unhandled result for methods owned by the central dispatcher', async () => {

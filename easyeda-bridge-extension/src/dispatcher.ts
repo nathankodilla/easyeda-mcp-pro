@@ -40,6 +40,8 @@ import {
 } from './design-rule-check-operations.js';
 import { createExportOperations, type ExportOperations } from './export-operations.js';
 import { createExtensionRpcOperations } from './extension-rpc-operations.js';
+import { createLibraryEditorOperations } from './library-editor-operations.js';
+import { createModel3dUploadOperations } from './model3d-upload-operations.js';
 import {
   createPcbMutationOperations,
   type PcbMutationOperations,
@@ -2187,6 +2189,22 @@ export function createDispatcher(toolkit: DispatcherToolkit): Dispatcher {
     pcbMutationOperations,
     pcbReadOperations,
     systemApiOperations,
+    libraryEditorOperations: createLibraryEditorOperations({
+      callFirst,
+      readFirstPath,
+      createBridgeError: newBridgeError,
+      extractPrimitiveId,
+      readState: safeGetState,
+      isRecord,
+    }),
+    model3dUploadOperations: createModel3dUploadOperations({
+      callFirst,
+      readFirstPath,
+      createBridgeError: newBridgeError,
+      getGlobal: () => toolkit.getGlobal(),
+      getBridgeMaxPayloadSize: () => toolkit.getBridgeMaxPayloadSize(),
+      isRecord,
+    }),
   });
   textAlignModeCache.clear();
   log(`dispatcher initialized (build ${BUILD_ID}, ${METHOD_LIST.length} methods)`);
