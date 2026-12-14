@@ -156,6 +156,7 @@ function extensionRefusal(name: string, format: Input['format']): Refusal | unde
 
 /** Open the canonical path once and read it only if it is a regular file within `maxBytes`. */
 function readBounded(target: string, maxBytes: number): Buffer | Refusal {
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Caller verifies the canonical path is inside ARTIFACT_DIR.
   const fd = fs.openSync(
     target,
     fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0),
@@ -200,7 +201,9 @@ function loadFile(ctx: ToolContext, input: Input, limit: number): Buffer | Refus
     );
   }
   try {
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Configured local artifact directory.
     const root = fs.realpathSync(artifactDir);
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Lexically confined above; canonical result checked below.
     const resolved = fs.realpathSync(target);
     if (!isInside(root, resolved)) {
       return { code: 'PATH_NOT_ALLOWED', message: 'filePath resolves outside ARTIFACT_DIR.' };
