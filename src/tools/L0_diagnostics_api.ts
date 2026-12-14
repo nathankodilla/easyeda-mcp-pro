@@ -9,6 +9,13 @@ import {
 } from '../bridge/hotswap.js';
 import { fetchComponentPins } from './schematic-helpers.js';
 import { currentPcbProjectId } from './L1_pcb_primitives.js';
+import {
+  decodeBinaryPayload,
+  isFileRefusal,
+  safeFileName,
+  sha256Hex,
+  writeArtifactFile,
+} from './bridge-file-transfer.js';
 
 const apiCallInputSchema = z.object({
   path: z.string().regex(/^[A-Za-z]+_[A-Za-z0-9]+\.[A-Za-z][A-Za-z0-9_]*$/),
@@ -16,9 +23,18 @@ const apiCallInputSchema = z.object({
     .array(z.unknown())
     .default([])
     .describe(
-      'Positional EasyEDA API arguments. For documented IPCB_Polygon parameters on PCB_PrimitiveRegion/Pour/Fill/Polyline create or modify and PCB_PrimitiveImage.create, pass {$polygon: [...]} or {$complexPolygon: [[...], ...]}; serialized __class/__methods descriptors are rejected.',
+      'Positional EasyEDA API arguments. For documented IPCB_Polygon parameters on PCB_PrimitiveRegion/Pour/Fill/Polyline create or modify and PCB_PrimitiveImage.create, pass {$polygon: [...]} or {$complexPolygon: [[...], ...]}. File/Blob parameters of LIB_/PCB_/SCH_ methods take {$file: {base64, name, mimeType}} (inline, within the bridge payload size); serialized __class/__methods descriptors are rejected.',
     ),
   confirmWrite: z.boolean().default(false),
+  saveFileResultAs: z
+    .string()
+    .trim()
+    .min(1)
+    .max(260)
+    .optional()
+    .describe(
+      'When the native result is a file (returned as {$file: {base64, ...}}), write it to this path inside ARTIFACT_DIR and return its path and SHA-256 instead of the base64. Local server only.',
+    ),
   includeMethods: z
     .boolean()
     .default(false)
@@ -38,12 +54,14 @@ const apiCallInputSchema = z.object({
 
 // A separate lower-privilege read tool accepts only finite JSON scalars; the
 // extension independently checks the exact native class+method allowlist.
-const apiReadInputSchema = apiCallInputSchema.omit({ confirmWrite: true, args: true }).extend({
-  args: z
-    .array(z.union([z.string(), z.number().finite(), z.boolean(), z.null()]))
-    .max(8)
-    .default([]),
-});
+const apiReadInputSchema = apiCallInputSchema
+  .omit({ confirmWrite: true, args: true, saveFileResultAs: true })
+  .extend({
+    args: z
+      .array(z.union([z.string(), z.number().finite(), z.boolean(), z.null()]))
+      .max(8)
+      .default([]),
+  });
 
 // Defense-in-depth at the MCP boundary: this reviewed list must match the
 // extension's api.read allowlist. Never infer read-only from an arbitrary get* name.
@@ -396,6 +414,35 @@ async function runPcbRegression(
   });
 }
 
+const savedFileSchema = z.object({
+  file_path: z.string(),
+  file_name: z.string(),
+  mime_type: z.string(),
+  byte_length: z.number().int().nonnegative(),
+  sha256: z.string(),
+});
+
+type SavedFileResult =
+  { result: unknown; saved_file: z.infer<typeof savedFileSchema> } | { save_error: string };
+
+/** Write an api.call {$file} result into ARTIFACT_DIR and replace its base64 by path + sha256. */
+function saveApiFileResult(ctx: ToolContext, result: unknown, target: string): SavedFileResult {
+  const file = (result as { $file?: unknown } | null)?.$file;
+  if (file === undefined) return { save_error: 'The native result is not a file; nothing saved.' };
+  const decoded = decodeBinaryPayload(file);
+  if (isFileRefusal(decoded)) return { save_error: decoded.message };
+  const written = writeArtifactFile(ctx, target, decoded.bytes);
+  if (isFileRefusal(written)) return { save_error: written.message };
+  const saved = {
+    file_path: written.filePath,
+    file_name: safeFileName(decoded.payload.fileName, 'result.bin'),
+    mime_type: decoded.payload.mimeType ?? 'application/octet-stream',
+    byte_length: decoded.bytes.length,
+    sha256: sha256Hex(decoded.bytes),
+  };
+  return { result: { $file: saved }, saved_file: saved };
+}
+
 function registerDiagnosticsApi(
   registry: { register: (def: ToolDefinition) => void },
   config: EnvConfig,
@@ -430,9 +477,11 @@ function registerDiagnosticsApi(
       result: z.unknown().optional(),
       error: z.string().optional(),
       requires_confirmation: z.boolean().optional(),
+      saved_file: savedFileSchema.optional(),
+      save_error: z.string().optional(),
     }),
     handler: async (ctx: ToolContext, params: unknown) => {
-      const { path, args, confirmWrite, maxDepth, includeMethods } =
+      const { path, args, confirmWrite, maxDepth, includeMethods, saveFileResultAs } =
         apiCallInputSchema.parse(params);
       if (requiresWriteConfirmation(path) && !confirmWrite) {
         return {
@@ -457,11 +506,15 @@ function registerDiagnosticsApi(
             error: `EasyEDA returned ${String(data.result)} for "${path}": nothing was created.`,
           };
         }
+        const saved = saveFileResultAs
+          ? saveApiFileResult(ctx, data.result, saveFileResultAs)
+          : undefined;
         return {
           ok: true,
           path: data.path ?? path,
           resolvedPath: data.resolvedPath,
           result: data.result,
+          ...saved,
         };
       } catch (err) {
         return {

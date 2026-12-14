@@ -8,6 +8,13 @@ import {
   readMember,
   withClassNameVariants,
 } from './api-introspection.js';
+import { isBlobLike } from './binary-result.js';
+import { createBinaryResultNormalizer } from './binary-result-policy.js';
+import {
+  canonicalBase64Length,
+  resolveBridgeFile,
+  type BridgeFileDependencies,
+} from './bridge-file.js';
 import type { DispatcherToolkit } from './toolkit.js';
 import { isRecord, readPath, readPathParent, type JsonValue } from './utils.js';
 
@@ -18,7 +25,12 @@ export type BridgeErrorFactory = (
   data?: unknown,
 ) => Error;
 
-type ApiRootToolkit = Pick<DispatcherToolkit, 'getEda' | 'getEDA' | 'getApi'>;
+type ApiRootToolkit = Pick<DispatcherToolkit, 'getEda' | 'getEDA' | 'getApi'> &
+  Partial<Pick<DispatcherToolkit, 'getBridgeMaxPayloadSize'>>;
+
+/** Classes whose native methods may receive a {$file} argument (never DMT_). */
+const FILE_ARGUMENT_CLASS = /^(LIB|PCB|SCH)_/;
+const FILE_TAG_KEYS = ['base64', 'mimeType', 'name'];
 
 type ApiCandidate = {
   name: string;
@@ -53,6 +65,12 @@ export function createApiRuntime(
   createBridgeError: BridgeErrorFactory,
   globalRoot: unknown = globalThis,
 ): ApiRuntime {
+  const maxPayload = (): number => toolkit.getBridgeMaxPayloadSize?.() ?? 1_048_576;
+  const normalizeFileResult = createBinaryResultNormalizer({
+    getBridgeMaxPayloadSize: maxPayload,
+    createBridgeError,
+  });
+
   function getApiCandidates(): ApiCandidate[] {
     const candidates: ApiCandidate[] = [];
     const edaObj = toolkit.getEda();
@@ -140,15 +158,48 @@ export function createApiRuntime(
     return { matched: true, value: await callFirst(builder, source) };
   }
 
-  async function materializeApiArgument(value: unknown, argumentPath: string): Promise<unknown> {
+  /** {$file:{base64,name,mimeType}} → File, inline only and only for LIB_/PCB_/SCH_ classes. */
+  function materializeFileArgument(value: Record<string, unknown>, allowFile: boolean): File {
+    const tag = value.$file;
+    const invalid = (message: string) =>
+      createBridgeError('INVALID_PARAMS', message, 'Use {$file:{base64,name,mimeType}}.');
+    if (!allowFile) throw invalid('$file arguments are only accepted by LIB_/PCB_/SCH_ methods.');
+    if (Object.keys(value).length !== 1 || !isRecord(tag)) throw invalid('Malformed $file tag.');
+    const keys = Object.keys(tag).sort();
+    if (keys.join() !== FILE_TAG_KEYS.join()) throw invalid('Malformed $file tag.');
+    const base64 = typeof tag.base64 === 'string' ? tag.base64 : '';
+    return resolveBridgeFile(
+      {
+        inline: {
+          base64,
+          byteLength: canonicalBase64Length(base64) ?? -1,
+          fileName: tag.name,
+          mimeType: tag.mimeType,
+        },
+      },
+      {
+        getStagedFile: () => undefined,
+        FileCtor: (globalRoot as { File?: BridgeFileDependencies['FileCtor'] } | null)?.File,
+        createBridgeError,
+        maxBytes: maxPayload(),
+      },
+    );
+  }
+
+  async function materializeApiArgument(
+    value: unknown,
+    argumentPath: string,
+    allowFile = false,
+  ): Promise<unknown> {
     if (Array.isArray(value)) {
       const output: unknown[] = [];
       for (const [index, item] of value.entries()) {
-        output.push(await materializeApiArgument(item, `${argumentPath}[${index}]`));
+        output.push(await materializeApiArgument(item, `${argumentPath}[${index}]`, allowFile));
       }
       return output;
     }
     if (!isRecord(value)) return value;
+    if ('$file' in value) return materializeFileArgument(value, allowFile);
 
     if ('__class' in value || '__methods' in value) {
       throw createBridgeError(
@@ -164,7 +215,7 @@ export function createApiRuntime(
 
     const output: Record<string, unknown> = {};
     for (const [key, nested] of Object.entries(value)) {
-      output[key] = await materializeApiArgument(nested, `${argumentPath}.${key}`);
+      output[key] = await materializeApiArgument(nested, `${argumentPath}.${key}`, allowFile);
     }
     return output;
   }
@@ -232,20 +283,26 @@ export function createApiRuntime(
         const fn = readPath<unknown>(candidate.root, candidatePath);
         if (typeof fn !== 'function') continue;
         const parent = readPathParent(candidate.root, candidatePath);
+        const allowFile = FILE_ARGUMENT_CLASS.test(normalizeApiClassName(path.split('.')[0]));
         const materializedArgs: unknown[] = [];
         for (const [index, argument] of args.entries()) {
-          materializedArgs.push(await materializeApiArgument(argument, `args[${index}]`));
+          materializedArgs.push(
+            await materializeApiArgument(argument, `args[${index}]`, allowFile),
+          );
         }
         const result = await fn.apply(parent, materializedArgs);
         return {
           path,
           resolvedPath: `${candidate.name}.${candidatePath}`,
-          result: normalizeValue(
-            result,
-            clampApiResultDepth(maxDepth),
-            new WeakSet<object>(),
-            includeMethods,
-          ),
+          // Blob/File results would serialise to {}; return them as a budgeted base64 $file.
+          result: isBlobLike(result)
+            ? { $file: await normalizeFileResult(result, `${path.split('.')[1]}.bin`) }
+            : normalizeValue(
+                result,
+                clampApiResultDepth(maxDepth),
+                new WeakSet<object>(),
+                includeMethods,
+              ),
         };
       }
     }
