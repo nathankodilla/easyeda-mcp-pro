@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { bridgeErrorCode, isBridgeNotSent } from './native-call.js';
 import type { ToolDefinition } from './types.js';
 import { writeModeSchema } from './transaction.js';
 
@@ -102,6 +103,45 @@ export const deviceMetadataOutputSchema = z.object({
   ),
 });
 
+type DeviceMetadataParams = Omit<z.infer<typeof deviceMetadataInputSchema>, 'writeMode'>;
+
+function bridgeFailureError(mode: string, error: unknown) {
+  // The server refused before sending (disconnected, stale dispatcher, oversized):
+  // the request never reached the extension, so nothing was written.
+  if (isBridgeNotSent(error)) {
+    return {
+      code: bridgeErrorCode(error) ?? 'BRIDGE_NOT_SENT',
+      message: `${String(error)}. The request was not sent; no write was attempted.`,
+    };
+  }
+  if (mode === 'apply') {
+    return {
+      code: 'BRIDGE_WRITE_OUTCOME_UNKNOWN',
+      message: `${String(error)}. Write outcome unknown. Read back the Device before any retry; no automatic retry was made.`,
+    };
+  }
+  return {
+    code: 'BRIDGE_READ_FAILED',
+    message: `${String(error)}. Native preview failed; no write was attempted.`,
+  };
+}
+
+function bridgeFailureResult(params: DeviceMetadataParams, error: unknown) {
+  // An apply transport failure may follow a committed native write. Never retry.
+  const unknown = params.mode === 'apply' && !isBridgeNotSent(error);
+  return {
+    libraryUuid: params.libraryUuid,
+    deviceUuid: params.deviceUuid,
+    status: unknown ? ('uncertain' as const) : ('rejected' as const),
+    writeOutcome: unknown ? ('unknown' as const) : ('not_attempted' as const),
+    verified: false as const,
+    requested: { properties: params.properties },
+    changedFields: [],
+    preservationChecks: [],
+    errors: [bridgeFailureError(params.mode, error)],
+  };
+}
+
 export function registerLibraryTools(registry: { register: (def: ToolDefinition) => void }): void {
   registry.register({
     name: 'easyeda_library_update_device_metadata',
@@ -152,28 +192,7 @@ export function registerLibraryTools(registry: { register: (def: ToolDefinition)
       try {
         return await ctx.bridge.call('library.updateDeviceMetadata', params);
       } catch (error) {
-        // An apply transport failure may follow a committed native write. Never retry.
-        return {
-          libraryUuid: params.libraryUuid,
-          deviceUuid: params.deviceUuid,
-          status: params.mode === 'apply' ? 'uncertain' : 'rejected',
-          writeOutcome: params.mode === 'apply' ? 'unknown' : 'not_attempted',
-          verified: false,
-          requested: {
-            properties: params.properties,
-          },
-          changedFields: [],
-          preservationChecks: [],
-          errors: [
-            {
-              code: params.mode === 'apply' ? 'BRIDGE_WRITE_OUTCOME_UNKNOWN' : 'BRIDGE_READ_FAILED',
-              message:
-                params.mode === 'apply'
-                  ? `${String(error)}. Write outcome unknown. Read back the Device before any retry; no automatic retry was made.`
-                  : `${String(error)}. Native preview failed; no write was attempted.`,
-            },
-          ],
-        };
+        return bridgeFailureResult(params, error);
       }
     },
   });
