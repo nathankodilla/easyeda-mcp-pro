@@ -8,6 +8,7 @@ import {
   revertDispatcher,
 } from '../bridge/hotswap.js';
 import { fetchComponentPins } from './schematic-helpers.js';
+import { currentPcbProjectId } from './L1_pcb_primitives.js';
 
 const apiCallInputSchema = z.object({
   path: z.string().regex(/^[A-Za-z]+_[A-Za-z0-9]+\.[A-Za-z][A-Za-z0-9_]*$/),
@@ -313,11 +314,26 @@ async function runSchematicRegression(
  * ids it didn't own). Requires a focused PCB tab; each step reports its own
  * failure rather than aborting the sequence.
  */
-async function runPcbRegression(ctx: ToolContext, steps: RegressionStep[]): Promise<void> {
+async function runPcbRegression(
+  ctx: ToolContext,
+  steps: RegressionStep[],
+  projectId: string,
+): Promise<void> {
   const suffix = String(Date.now()).slice(-6);
   const netName = `MCP_REGR_PCB_${suffix}`;
   let viaId: string | undefined;
   let trackIds: string[] = [];
+  // The extension scopes every pcb.list* read to a projectId and rejects reads without one.
+  let pcbProjectId = projectId || undefined;
+  const listViaItems = async (): Promise<Array<{ primitiveId?: string }>> => {
+    pcbProjectId ??= await currentPcbProjectId(ctx);
+    const vias = (await ctx.bridge.call('pcb.listVias', {
+      projectId: pcbProjectId,
+      limit: 200,
+      offset: 0,
+    })) as { items?: Array<{ primitiveId?: string }> };
+    return vias?.items ?? [];
+  };
 
   await runRegressionStep(steps, 'pcb.add_via', async () => {
     const r = (await ctx.bridge.call('pcb.addVia', {
@@ -348,10 +364,7 @@ async function runPcbRegression(ctx: ToolContext, steps: RegressionStep[]): Prom
   });
 
   await runRegressionStep(steps, 'pcb.verify_readback', async () => {
-    const vias = (await ctx.bridge.call('pcb.listVias', { limit: 200, offset: 0 })) as {
-      items?: Array<{ primitiveId?: string }>;
-    };
-    const found = (vias?.items ?? []).some((v) => v.primitiveId === viaId);
+    const found = (await listViaItems()).some((v) => v.primitiveId === viaId);
     if (!found) throw new Error(`via ${viaId} not found in pcb.listVias readback`);
     return 'via found in readback';
   });
@@ -367,10 +380,7 @@ async function runPcbRegression(ctx: ToolContext, steps: RegressionStep[]): Prom
         `delete left ${notFound.length} primitive(s) unresolved: ${notFound.join(', ')}`,
       );
     }
-    const vias = (await ctx.bridge.call('pcb.listVias', { limit: 200, offset: 0 })) as {
-      items?: Array<{ primitiveId?: string }>;
-    };
-    const stillThere = (vias?.items ?? []).some((v) => v.primitiveId === viaId);
+    const stillThere = (await listViaItems()).some((v) => v.primitiveId === viaId);
     if (stillThere) throw new Error(`via ${viaId} still present after delete`);
     return `deleted ${idsToDelete.length} primitive(s), confirmed gone`;
   });
@@ -889,7 +899,7 @@ function registerDiagnosticsApi(
         createdSchematicIds = await runSchematicRegression(ctx, projectId, testDeviceItem, steps);
       }
       if (scope === 'pcb' || scope === 'both') {
-        await runPcbRegression(ctx, steps);
+        await runPcbRegression(ctx, steps, projectId);
       }
 
       if (createdSchematicIds.length > 0) {

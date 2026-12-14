@@ -15,6 +15,7 @@ interface Layer {
 
 /** Stateful stand-in for the native EasyEDA layer/DRC/routing API behind api.call. */
 class FakeBoard {
+  static readonly projectId = 'proj-setup';
   layers: Layer[] = [
     { id: 1, name: 'Top', type: 'SIGNAL', layerStatus: 1 },
     { id: 2, name: 'Bottom', type: 'SIGNAL', layerStatus: 1 },
@@ -141,6 +142,7 @@ class FakeBoard {
 
   private reading(path: string): unknown {
     const table: Record<string, () => unknown> = {
+      'DMT_Project.getCurrentProjectInfo': () => ({ uuid: FakeBoard.projectId }),
       'PCB_Layer.getAllLayers': () => this.layers.map((l) => ({ ...l })),
       'PCB_Net.getAllNetsName': () => [...this.nets],
       'PCB_Drc.getAllNetClasses': () =>
@@ -175,6 +177,10 @@ class FakeBoard {
 
   bridge(method: string, params: Json, opts?: { timeoutMs?: number }): unknown {
     if (method === 'api.call') return this.apiCall(params, opts);
+    // Mirrors the extension: every pcb.list* read is scoped to the focused project.
+    if (method.startsWith('pcb.list') && params.projectId !== FakeBoard.projectId) {
+      throw new Error(`${method}: PCB project identity unavailable`);
+    }
     if (method === 'pcb.listTracks') return { total: this.tracks, items: [] };
     if (method === 'pcb.listVias') return { total: this.vias, items: [] };
     if (method === 'pcb.listComponents') {

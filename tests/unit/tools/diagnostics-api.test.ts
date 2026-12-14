@@ -294,6 +294,7 @@ describe('diagnostics API tools', () => {
 
       let viaDeleted = false;
       const bridgeCall = vi.fn(async (method: string) => {
+        if (method === 'api.call') return { result: { uuid: 'proj-focused' } };
         if (method === 'pcb.addVia') return { primitiveId: 'via1' };
         if (method === 'pcb.addTrack') return { primitiveIds: ['trk1'] };
         if (method === 'pcb.listVias') {
@@ -323,6 +324,70 @@ describe('diagnostics API tools', () => {
       expect(byId['pcb.add_track']?.ok).toBe(true);
       expect(byId['pcb.verify_readback']?.ok).toBe(true);
       expect(byId['pcb.delete_and_verify_gone']?.ok).toBe(true);
+      // pcb.list* reads are project-scoped by the extension: the focused project id is resolved once.
+      const viaReads = bridgeCall.mock.calls.filter(([method]) => method === 'pcb.listVias');
+      expect(viaReads).toHaveLength(2);
+      for (const [, params] of viaReads as unknown as Array<[string, Record<string, unknown>]>) {
+        expect(params).toMatchObject({ projectId: 'proj-focused' });
+      }
+      expect(bridgeCall.mock.calls.filter(([method]) => method === 'api.call')).toHaveLength(1);
+    });
+
+    it('scopes pcb via read-back to the supplied projectId without resolving focus', async () => {
+      const registry = createDevRegistry();
+      const tool = registry.get('easyeda_live_write_regression');
+
+      let viaDeleted = false;
+      const bridgeCall = vi.fn(async (method: string) => {
+        if (method === 'pcb.addVia') return { primitiveId: 'via1' };
+        if (method === 'pcb.addTrack') return { primitiveIds: ['trk1'] };
+        if (method === 'pcb.listVias') {
+          return { items: viaDeleted ? [] : [{ primitiveId: 'via1' }] };
+        }
+        if (method === 'pcb.deleteComponent') {
+          viaDeleted = true;
+          return { notFound: [] };
+        }
+        return null;
+      });
+
+      const result = (await tool?.handler(createDevContext(bridgeCall), {
+        projectId: 'proj-explicit',
+        testDeviceItem,
+        scope: 'pcb',
+        confirmWrite: true,
+      })) as { ok: boolean };
+
+      expect(result.ok).toBe(true);
+      expect(bridgeCall).toHaveBeenCalledWith(
+        'pcb.listVias',
+        expect.objectContaining({ projectId: 'proj-explicit' }),
+      );
+      expect(bridgeCall.mock.calls.some(([method]) => method === 'api.call')).toBe(false);
+    });
+
+    it('fails the via read-back step when the focused project id is unavailable', async () => {
+      const registry = createDevRegistry();
+      const tool = registry.get('easyeda_live_write_regression');
+
+      const bridgeCall = vi.fn(async (method: string) => {
+        if (method === 'api.call') return { result: null };
+        if (method === 'pcb.addVia') return { primitiveId: 'via1' };
+        if (method === 'pcb.addTrack') return { primitiveIds: ['trk1'] };
+        if (method === 'pcb.listVias') return { items: [{ primitiveId: 'via1' }] };
+        return null;
+      });
+
+      const result = (await tool?.handler(createDevContext(bridgeCall), {
+        testDeviceItem,
+        scope: 'pcb',
+        confirmWrite: true,
+      })) as { steps: Array<{ id: string; ok: boolean; error?: string }> };
+
+      const byId = Object.fromEntries(result.steps.map((s) => [s.id, s]));
+      expect(byId['pcb.verify_readback']?.ok).toBe(false);
+      expect(byId['pcb.verify_readback']?.error).toContain('project UUID is unavailable');
+      expect(bridgeCall.mock.calls.some(([method]) => method === 'pcb.listVias')).toBe(false);
     });
 
     it('fails the delete_and_verify_gone step when a primitive survives deletion', async () => {
@@ -330,6 +395,7 @@ describe('diagnostics API tools', () => {
       const tool = registry.get('easyeda_live_write_regression');
 
       const bridgeCall = vi.fn(async (method: string) => {
+        if (method === 'api.call') return { result: { uuid: 'proj-focused' } };
         if (method === 'pcb.addVia') return { primitiveId: 'via1' };
         if (method === 'pcb.addTrack') return { primitiveIds: ['trk1'] };
         if (method === 'pcb.listVias') return { items: [{ primitiveId: 'via1' }] };

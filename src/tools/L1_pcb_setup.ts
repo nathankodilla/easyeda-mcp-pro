@@ -10,6 +10,7 @@ import {
   nativeWriteEnvelopeShape,
   type WriteOutcome,
 } from './native-call.js';
+import { currentPcbProjectId } from './L1_pcb_primitives.js';
 import { type ToolRegistry } from './registry.js';
 import { type ToolContext, type ToolDefinition } from './types.js';
 import {
@@ -361,8 +362,9 @@ function totalOf(value: unknown, method: string): number {
   return total;
 }
 
-async function readRoutingCounts(ctx: ToolContext): Promise<RoutingCounts> {
-  const page = { limit: 1, offset: 0 };
+/** The extension rejects pcb.list* reads that do not name the focused project. */
+async function readRoutingCounts(ctx: ToolContext, projectId?: string): Promise<RoutingCounts> {
+  const page = { projectId: projectId ?? (await currentPcbProjectId(ctx)), limit: 1, offset: 0 };
   const tracks = await ctx.bridge.call<typeof page, unknown>('pcb.listTracks', page);
   const vias = await ctx.bridge.call<typeof page, unknown>('pcb.listVias', page);
   return { tracks: totalOf(tracks, 'pcb.listTracks'), vias: totalOf(vias, 'pcb.listVias') };
@@ -604,8 +606,10 @@ interface FanoutState {
   componentIds: string[];
 }
 
-async function readComponentIds(ctx: ToolContext): Promise<string[]> {
-  const reply = await ctx.bridge.call<Record<string, never>, unknown>('pcb.listComponents', {});
+async function readComponentIds(ctx: ToolContext, projectId: string): Promise<string[]> {
+  const reply = await ctx.bridge.call<{ projectId: string }, unknown>('pcb.listComponents', {
+    projectId,
+  });
   const items = (reply as { items?: unknown } | null)?.items;
   if (!Array.isArray(items)) throw invalidResult('pcb.listComponents');
   return items
@@ -624,10 +628,13 @@ function fanoutOp(input: z.infer<typeof fanoutInput>): SetupOp<FanoutState> {
   return {
     mode,
     staticProblems: applyGate(mode, confirmWrite),
-    readState: async (ctx) => ({
-      counts: await readRoutingCounts(ctx),
-      componentIds: await readComponentIds(ctx),
-    }),
+    readState: async (ctx) => {
+      const projectId = await currentPcbProjectId(ctx);
+      return {
+        counts: await readRoutingCounts(ctx, projectId),
+        componentIds: await readComponentIds(ctx, projectId),
+      };
+    },
     preflight: (s) => preflightFanout(req, s.componentIds),
     steps: [
       {
