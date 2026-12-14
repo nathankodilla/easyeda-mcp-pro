@@ -33,6 +33,31 @@ export function createPcbWriteOperations({
     return id;
   }
 
+  /** Deletes the segments one addTrack call created. rolledBack is true only when a readable
+   * getAllPrimitiveId read-back no longer lists any of them; a delete acknowledgement alone
+   * is 'unconfirmed', and an unreadable read-back never proves absence. */
+  async function rollbackSegments(ids: string[]): Promise<Record<string, unknown>> {
+    const deleteAck = await callFirst(['PCB_PrimitiveLine.delete'], ids).then(
+      (deleted) => deleted === true,
+      () => false,
+    );
+    const live = await callFirst(['PCB_PrimitiveLine.getAllPrimitiveId']).then(
+      (list) => (Array.isArray(list) ? new Set(list.map(String)) : undefined),
+      () => undefined,
+    );
+    if (!live) {
+      return { rolledBack: false, rollbackStatus: 'unconfirmed', deleteAck, remainingIds: ids };
+    }
+    const remainingIds = ids.filter((id) => live.has(id));
+    const rolledBack = remainingIds.length === 0;
+    const rollbackStatus = rolledBack
+      ? 'confirmed'
+      : remainingIds.length < ids.length
+        ? 'partial'
+        : 'failed';
+    return { rolledBack, rollbackStatus, deleteAck, remainingIds };
+  }
+
   async function addTrack(params: Record<string, unknown>): Promise<unknown> {
     // PCB_PrimitiveLine.create(net, layer, startX, startY, endX, endY, lineWidth, locked).
     const points: Array<{ x: number; y: number }> = Array.isArray(params.points)
@@ -68,15 +93,12 @@ export function createPcbWriteOperations({
     } catch (error) {
       if (ids.length === 0) throw error;
       // Best-effort removal of the segments this call created; report them either way.
-      const rolledBack = await callFirst(['PCB_PrimitiveLine.delete'], ids).then(
-        (deleted) => deleted === true,
-        () => false,
-      );
+      const rollback = await rollbackSegments(ids);
       throw createBridgeError(
         'TRACK_PARTIAL',
         (error as Error)?.message ?? String(error),
         'Inspect the PCB before any retry.',
-        { createdIds: ids, rolledBack },
+        { createdIds: ids, ...rollback },
       );
     }
 

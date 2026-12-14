@@ -1266,6 +1266,43 @@ describe('PCB Write Tools', () => {
     });
   });
 
+  it('easyeda_pcb_add_track surfaces an unconfirmed rollback and the remaining segments', async () => {
+    const tool = registry.get('easyeda_pcb_add_track');
+    bridgeCall.mockRejectedValue(
+      Object.assign(new Error('segment 3 rejected'), {
+        code: 'TRACK_PARTIAL',
+        data: {
+          createdIds: ['seg-1', 'seg-2'],
+          rolledBack: false,
+          rollbackStatus: 'unconfirmed',
+          deleteAck: true,
+          remainingIds: ['seg-1', 'seg-2'],
+        },
+      }),
+    );
+
+    const result = await tool?.handler(context, {
+      points: [
+        { x: 0, y: 0 },
+        { x: 10, y: 0 },
+        { x: 20, y: 0 },
+        { x: 30, y: 0 },
+      ],
+      layer: 1,
+      width: 10,
+      confirmWrite: true,
+    });
+
+    expect(result).toEqual({
+      success: false,
+      error: 'segment 3 rejected',
+      createdPrimitiveIds: ['seg-1', 'seg-2'],
+      rolledBack: false,
+      rollbackStatus: 'unconfirmed',
+      remainingPrimitiveIds: ['seg-1', 'seg-2'],
+    });
+  });
+
   it('easyeda_pcb_add_via places a via and verifies it by pcb.listVias read-back', async () => {
     const tool = registry.get('easyeda_pcb_add_via');
     bridgeCall.mockResolvedValueOnce({ primitiveId: 'via-999' }).mockResolvedValueOnce({

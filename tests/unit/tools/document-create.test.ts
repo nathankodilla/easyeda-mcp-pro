@@ -3,6 +3,9 @@ import { registerDocumentCreateTools } from '../../../src/tools/L1_document_crea
 import { ToolRegistry } from '../../../src/tools/registry.js';
 import type { ToolContext } from '../../../src/tools/types.js';
 
+const FOCUS_PATH = 'DMT_SelectControl.getCurrentDocumentInfo';
+const FOCUSED_PAGE = { uuid: 'page-focused', documentType: 1, parentProjectUuid: 'proj' };
+
 type Handlers = Record<string, (args: unknown[], params: Record<string, unknown>) => unknown>;
 
 function setup(handlers: Handlers) {
@@ -13,7 +16,7 @@ function setup(handlers: Handlers) {
     if (method !== 'api.call') throw new Error(`unexpected ${method}`);
     const path = String(params.path);
     paths.push(path);
-    const handler = handlers[path];
+    const handler = handlers[path] ?? (path === FOCUS_PATH ? () => FOCUSED_PAGE : undefined);
     if (!handler) throw Object.assign(new Error('missing'), { code: 'METHOD_NOT_FOUND' });
     return { path, result: handler(params.args as unknown[], params) };
   });
@@ -277,6 +280,7 @@ describe('easyeda_schematic_add_bus', () => {
       'SCH_PrimitiveBus.getAll': () => [],
       'SCH_PrimitiveBus.create': () => undefined,
     });
+    // Post-list readable and unchanged: native undefined + no new bus is not_applied.
     expect(await none.run(BUS, { ...input, mode: 'apply' })).toMatchObject({
       writeOutcome: 'not_applied',
       verified: false,
@@ -309,6 +313,101 @@ describe('easyeda_schematic_add_bus', () => {
     expect(await run(BUS, { ...input, mode: 'apply' })).toMatchObject({
       writeOutcome: 'not_attempted',
       errorCode: 'NATIVE_API_UNAVAILABLE',
+    });
+  });
+
+  describe('target page pinning and read-back honesty (review M1, LM2)', () => {
+    it('refuses when a symbol or footprint editor is focused and writes nothing', async () => {
+      const { run, paths } = setup({
+        [FOCUS_PATH]: () => ({ uuid: 'sym-1', documentType: 2, parentProjectUuid: 'proj' }),
+        'SCH_PrimitiveBus.getAll': () => [],
+        'SCH_PrimitiveBus.create': () => bus('b1', 'DATA[0..7]'),
+      });
+      const out = await run(BUS, { ...input, mode: 'apply' });
+      expect(out).toMatchObject({
+        writeOutcome: 'not_attempted',
+        errorCode: 'TARGET_DOCUMENT_MISMATCH',
+        verified: false,
+      });
+      expect(paths).toEqual([FOCUS_PATH]);
+    });
+
+    it('pins the focused page on the pre-read, the create and the read-back', async () => {
+      let created = false;
+      const { run, call } = setup({
+        'SCH_PrimitiveBus.getAll': () => (created ? [bus('b1', 'DATA[0..7]')] : []),
+        'SCH_PrimitiveBus.create': () => {
+          created = true;
+          return bus('b1', 'DATA[0..7]');
+        },
+      });
+      const out = await run(BUS, { ...input, mode: 'apply' });
+      expect(out).toMatchObject({ writeOutcome: 'applied', verified: true });
+      const pinned = call.mock.calls.filter(([, params]) => params.path !== FOCUS_PATH);
+      expect(pinned).toHaveLength(3);
+      for (const [, params] of pinned) {
+        expect(params).toMatchObject({ expectedSchematicPageUuid: 'page-focused' });
+      }
+    });
+
+    it('maps a page switch refused by the extension guard at the create to not_attempted', async () => {
+      const { run, paths } = setup({
+        'SCH_PrimitiveBus.getAll': () => [],
+        'SCH_PrimitiveBus.create': () => {
+          throw Object.assign(new Error('Refusing'), { code: 'TARGET_DOCUMENT_MISMATCH' });
+        },
+      });
+      const out = await run(BUS, { ...input, mode: 'apply' });
+      expect(out).toMatchObject({
+        writeOutcome: 'not_attempted',
+        errorCode: 'TARGET_DOCUMENT_MISMATCH',
+      });
+      expect(paths.filter((p) => p === 'SCH_PrimitiveBus.getAll')).toHaveLength(1);
+    });
+
+    it('treats an undefined create with an unreadable post-list as unknown, not not_applied', async () => {
+      let reads = 0;
+      const { run } = setup({
+        'SCH_PrimitiveBus.getAll': () => {
+          reads += 1;
+          if (reads > 1) throw new Error('read failed');
+          return [];
+        },
+        'SCH_PrimitiveBus.create': () => undefined,
+      });
+      const out = await run(BUS, { ...input, mode: 'apply' });
+      expect(out).toMatchObject({
+        writeOutcome: 'unknown',
+        errorCode: 'READBACK_FAILED',
+        readBack: { before: 0, after: null },
+      });
+    });
+
+    it('treats a non-list post-read as unknown too', async () => {
+      let reads = 0;
+      const { run } = setup({
+        'SCH_PrimitiveBus.getAll': () => (reads++ === 0 ? [] : null),
+        'SCH_PrimitiveBus.create': () => undefined,
+      });
+      expect(await run(BUS, { ...input, mode: 'apply' })).toMatchObject({
+        writeOutcome: 'unknown',
+      });
+    });
+
+    it('flags an unreadable post-list after a native throw as unproven absence', async () => {
+      let reads = 0;
+      const { run } = setup({
+        'SCH_PrimitiveBus.getAll': () => {
+          if (reads++ > 0) throw new Error('read failed');
+          return [];
+        },
+        'SCH_PrimitiveBus.create': () => {
+          throw new Error('native exploded');
+        },
+      });
+      const out = await run(BUS, { ...input, mode: 'apply' });
+      expect(out).toMatchObject({ writeOutcome: 'unknown', readBack: { after: null } });
+      expect(out.errors[0]).toContain('absence is not proven');
     });
   });
 });

@@ -287,4 +287,20 @@ describe('catalog read-back comparators', () => {
     const symbol = { ...want, kind: 'symbol' } as const;
     expect(checkEditorDocument({ documentType: 2, uuid: 'u' }, symbol)).toEqual([]);
   });
+
+  it('accepts every EDMT symbol editor document type and nothing else (review L5)', () => {
+    const symbol = { kind: 'symbol', uuid: 'u', libraryUuid: LIB } as const;
+    for (const documentType of [2, 17, 18, 19, 20, 21, 22, 25]) {
+      expect(checkEditorDocument({ documentType, uuid: 'u' }, symbol), `${documentType}`).toEqual(
+        [],
+      );
+    }
+    // 31 is an ELIB_SymbolType with no EDMT editor document type; 7/32 are simulation symbols.
+    for (const documentType of [31, 7, 32, 1, 3, 4]) {
+      expect(
+        checkEditorDocument({ documentType, uuid: 'u' }, symbol),
+        `${documentType}`,
+      ).toHaveLength(1);
+    }
+  });
 });

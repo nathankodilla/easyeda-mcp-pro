@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import {
   NATIVE_API_CONTRACT,
@@ -6,11 +7,19 @@ import {
   isBridgeNotSent,
   isBridgeTimeout,
   isNativeUnavailable,
+  isTargetGuardRefusal,
   nativeWriteEnvelope,
   nativeWriteEnvelopeShape,
   type WriteOutcome,
 } from './native-call.js';
 import { currentPcbProjectId } from './L1_pcb_primitives.js';
+import {
+  isTargetDocumentError,
+  pinTargetDocument,
+  pinnedNativeOptions,
+  withPinnedTarget,
+  type PinnedTargetDocument,
+} from './native-call-target.js';
 import { type ToolRegistry } from './registry.js';
 import { type ToolContext, type ToolDefinition } from './types.js';
 import {
@@ -76,6 +85,9 @@ const confirmField = z
 
 // ── shared write runner ─────────────────────────────────────────────────────
 
+/** The PCB every native call of one tool invocation is pinned to. */
+type PinTarget = Pick<PinnedTargetDocument, 'uuid' | 'documentType'>;
+
 interface SetupStep {
   path: string;
   args: (previous: unknown[]) => unknown[];
@@ -88,7 +100,8 @@ interface SetupOp<S> {
   mode: 'preview' | 'apply';
   /** Problems detectable without any bridge call; checked first. */
   staticProblems: string[];
-  readState: (ctx: ToolContext) => Promise<S>;
+  /** Every read carries the pinned PCB UUID (extension focused-document guard). */
+  readState: (ctx: ToolContext, target: PinTarget) => Promise<S>;
   /** Problems detectable from the before-state. */
   preflight: (before: S) => string[];
   steps: SetupStep[];
@@ -113,6 +126,10 @@ function describeError(err: unknown, where: string): string {
   if (isBridgeNotSent(err)) {
     return `BRIDGE_NOT_SENT: ${errorText(err)} The request did not reach EasyEDA.`;
   }
+  if (isTargetDocumentError(err)) return errorText(err);
+  if (isTargetGuardRefusal(err)) {
+    return `${bridgeErrorCode(err)}: ${errorText(err)}. Refused by the focused-document guard before ${where} ran; no write attempted.`;
+  }
   if (isBridgeTimeout(err)) {
     return `BRIDGE_TIMEOUT: ${where} timed out; the native outcome is unknown. Read state back before any retry. It was not retried.`;
   }
@@ -135,18 +152,28 @@ function buildOutput(
   };
 }
 
-interface StepRun {
+export interface StepRun {
   results: unknown[];
   failure?: { index: number; kind: 'rejected' | 'threw'; error: unknown };
 }
 
-async function executeSteps(ctx: ToolContext, steps: readonly SetupStep[]): Promise<StepRun> {
+async function executeSteps(
+  ctx: ToolContext,
+  steps: readonly SetupStep[],
+  target: PinTarget,
+): Promise<StepRun> {
   const results: unknown[] = [];
   for (const [index, step] of steps.entries()) {
     try {
-      const result = await callNative(ctx, step.path, step.args(results), {
-        ...(step.timeoutMs !== undefined ? { timeoutMs: step.timeoutMs } : {}),
-      });
+      const result = await callNative(
+        ctx,
+        step.path,
+        step.args(results),
+        pinnedNativeOptions(
+          target,
+          step.timeoutMs !== undefined ? { timeoutMs: step.timeoutMs } : {},
+        ),
+      );
       results.push(result);
       if (!step.accept(result)) {
         return { results, failure: { index, kind: 'rejected', error: result } };
@@ -161,9 +188,10 @@ async function executeSteps(ctx: ToolContext, steps: readonly SetupStep[]): Prom
 async function readAfter<S>(
   ctx: ToolContext,
   op: SetupOp<S>,
+  target: PinTarget,
 ): Promise<{ state?: S; error?: string }> {
   try {
-    return { state: await op.readState(ctx) };
+    return { state: await op.readState(ctx, target) };
   } catch (error) {
     return { error: describeError(error, 'read-back') };
   }
@@ -183,23 +211,22 @@ function notSent(run: StepRun): boolean {
     failure !== undefined &&
     failure.kind === 'threw' &&
     failure.index === 0 &&
-    (isBridgeNotSent(failure.error) || isNativeUnavailable(failure.error))
+    (isBridgeNotSent(failure.error) ||
+      isNativeUnavailable(failure.error) ||
+      isTargetGuardRefusal(failure.error))
   );
 }
 
-function failureOutcome<S>(
-  op: SetupOp<S>,
-  run: StepRun,
-  before: S,
-  after: S | undefined,
-): WriteOutcome {
+/**
+ * not_applied only when native explicitly refused (false/undefined/no acknowledgement) AND
+ * the post-state was read and deep-equals the pre-state. Anything else (unreadable
+ * post-state, any change, a timeout or native exception whose job may still land) is
+ * unknown; the caller reports both states. Exported for unit tests.
+ */
+export function failureOutcome<S>(run: StepRun, before: S, after: S | undefined): WriteOutcome {
   if (notSent(run)) return 'not_attempted';
-  const failure = run.failure;
-  if (failure?.index === 0 && failure.kind === 'rejected' && after !== undefined) {
-    // Native said no. If the board nevertheless matches the request, do not claim failure.
-    return op.check(before, after, run.results).length === 0 ? 'unknown' : 'not_applied';
-  }
-  return 'unknown';
+  if (after === undefined || run.failure?.kind !== 'rejected') return 'unknown';
+  return isDeepStrictEqual(before, after) ? 'not_applied' : 'unknown';
 }
 
 function applyFailure<S>(
@@ -220,7 +247,7 @@ function applyFailure<S>(
   if (after.error) errors.push(after.error);
   return buildOutput(op, plan, [], {
     mode: 'apply',
-    writeOutcome: failureOutcome(op, run, before, after.state),
+    writeOutcome: failureOutcome(run, before, after.state),
     readBack: {
       before: op.summarize(before),
       ...(after.state !== undefined ? { after: op.summarize(after.state) } : {}),
@@ -265,10 +292,11 @@ async function applyOp<S>(
   op: SetupOp<S>,
   before: S,
   plan: NativeStepPlan[],
+  target: PinTarget,
 ): Promise<SetupOutput> {
-  const run = await executeSteps(ctx, op.steps);
+  const run = await executeSteps(ctx, op.steps, target);
   // One read-back, never a retry: a timeout or native error may follow a committed write.
-  const after = notSent(run) ? {} : await readAfter(ctx, op);
+  const after = notSent(run) ? {} : await readAfter(ctx, op, target);
   return run.failure
     ? applyFailure(op, run, before, after, plan)
     : applySuccess(op, run, before, after, plan);
@@ -288,12 +316,19 @@ function refusal<S>(
   });
 }
 
-async function runSetupOp<S>(ctx: ToolContext, op: SetupOp<S>): Promise<SetupOutput> {
+/**
+ * Pin the target PCB before the first bridge call (preview reads state too), then run.
+ * `raw` is the unparsed handler input: the registry's expectedPcbUuid control is stripped
+ * by the domain schema, so it is read from there.
+ */
+async function runSetupOp<S>(ctx: ToolContext, op: SetupOp<S>, raw: unknown): Promise<SetupOutput> {
   const plan = renderPlan(op.steps);
   if (op.staticProblems.length > 0) return refusal(op, plan, op.staticProblems);
+  let target: PinTarget;
   let before: S;
   try {
-    before = await op.readState(ctx);
+    target = await pinTargetDocument(ctx, raw, 'pcb');
+    before = await op.readState(ctx, target);
   } catch (error) {
     return refusal(op, plan, [describeError(error, 'pre-write state read')]);
   }
@@ -308,7 +343,7 @@ async function runSetupOp<S>(ctx: ToolContext, op: SetupOp<S>): Promise<SetupOut
       errors: [],
     });
   }
-  return applyOp(ctx, op, before, plan);
+  return applyOp(ctx, op, before, plan, target);
 }
 
 function applyGate(mode: 'preview' | 'apply', confirm: true | undefined): string[] {
@@ -325,34 +360,52 @@ function invalidResult(path: string): Error {
   });
 }
 
-async function readLayers(ctx: ToolContext): Promise<LayerItem[]> {
-  const layers = normalizeLayers(await callNative(ctx, 'PCB_Layer.getAllLayers'));
+async function readLayers(ctx: ToolContext, target: PinTarget): Promise<LayerItem[]> {
+  const layers = normalizeLayers(
+    await callNative(ctx, 'PCB_Layer.getAllLayers', [], pinnedNativeOptions(target)),
+  );
   if (!layers) throw invalidResult('PCB_Layer.getAllLayers');
   return layers;
 }
 
 /** `getTheNumberOfCopperLayers` is @alpha: any failure or odd shape falls back to counting
  * enabled SIGNAL/PLANE copper layers from the layer list. */
-async function readNativeCopperCount(ctx: ToolContext): Promise<number | undefined> {
+async function readNativeCopperCount(
+  ctx: ToolContext,
+  target: PinTarget,
+): Promise<number | undefined> {
   try {
-    return normalizeCopperLayerCount(await callNative(ctx, 'PCB_Layer.getTheNumberOfCopperLayers'));
-  } catch {
+    return normalizeCopperLayerCount(
+      await callNative(
+        ctx,
+        'PCB_Layer.getTheNumberOfCopperLayers',
+        [],
+        pinnedNativeOptions(target),
+      ),
+    );
+  } catch (error) {
+    // A focus change is never an @alpha gap: fail closed instead of falling back.
+    if (isTargetGuardRefusal(error)) throw error;
     return undefined;
   }
 }
 
-async function readCopperLayerState(ctx: ToolContext): Promise<CopperLayerState> {
-  const layers = await readLayers(ctx);
-  return copperLayerState(layers, await readNativeCopperCount(ctx));
+async function readCopperLayerState(
+  ctx: ToolContext,
+  target: PinTarget,
+): Promise<CopperLayerState> {
+  const layers = await readLayers(ctx, target);
+  return copperLayerState(layers, await readNativeCopperCount(ctx, target));
 }
 
-async function readNetNames(ctx: ToolContext): Promise<string[]> {
+async function readNetNames(ctx: ToolContext, target: PinTarget): Promise<string[]> {
+  const opts = pinnedNativeOptions(target);
   let raw: unknown;
   try {
-    raw = await callNative(ctx, 'PCB_Net.getAllNetsName');
+    raw = await callNative(ctx, 'PCB_Net.getAllNetsName', [], opts);
   } catch (error) {
     if (!isNativeUnavailable(error)) throw error;
-    raw = await callNative(ctx, 'PCB_Net.getAllNetName');
+    raw = await callNative(ctx, 'PCB_Net.getAllNetName', [], opts);
   }
   if (!Array.isArray(raw) || !raw.every((n) => typeof n === 'string')) {
     throw invalidResult('PCB_Net.getAllNetsName');
@@ -360,16 +413,20 @@ async function readNetNames(ctx: ToolContext): Promise<string[]> {
   return raw as string[];
 }
 
-async function readNetGroups(ctx: ToolContext, kind: NetGroupKind): Promise<NetGroupItem[]> {
+async function readNetGroups(
+  ctx: ToolContext,
+  kind: NetGroupKind,
+  target: PinTarget,
+): Promise<NetGroupItem[]> {
   const path = NET_GROUP_PATHS[kind].list;
-  const groups = normalizeNetGroups(await callNative(ctx, path));
+  const groups = normalizeNetGroups(await callNative(ctx, path, [], pinnedNativeOptions(target)));
   if (!groups) throw invalidResult(path);
   return groups;
 }
 
-async function readDiffPairs(ctx: ToolContext): Promise<DiffPairItem[]> {
+async function readDiffPairs(ctx: ToolContext, target: PinTarget): Promise<DiffPairItem[]> {
   const path = 'PCB_Drc.getAllDifferentialPairs';
-  const pairs = normalizeDiffPairs(await callNative(ctx, path));
+  const pairs = normalizeDiffPairs(await callNative(ctx, path, [], pinnedNativeOptions(target)));
   if (!pairs) throw invalidResult(path);
   return pairs;
 }
@@ -392,12 +449,16 @@ function trackPage(value: unknown): { total: number; items: unknown[] } {
 
 /** Copper track segments only: pcb.listTracks lists every PCB_PrimitiveLine, including
  * silkscreen, board-outline and document lines, so rows are paged and filtered by layer. */
-async function countCopperTracks(ctx: ToolContext, projectId: string): Promise<number> {
+async function countCopperTracks(
+  ctx: ToolContext,
+  projectId: string,
+  target: PinTarget,
+): Promise<number> {
   let copper = 0;
   let seen = 0;
   let total: number | undefined;
   while (total === undefined || seen < total) {
-    const params = { projectId, limit: TRACK_PAGE_SIZE, offset: seen };
+    const params = withPinnedTarget({ projectId, limit: TRACK_PAGE_SIZE, offset: seen }, target);
     const page = trackPage(await ctx.bridge.call<typeof params, unknown>('pcb.listTracks', params));
     if (total !== undefined && page.total !== total) {
       throw invalidResult('pcb.listTracks (total changed across pages)');
@@ -412,10 +473,14 @@ async function countCopperTracks(ctx: ToolContext, projectId: string): Promise<n
 }
 
 /** The extension rejects pcb.list* reads that do not name the focused project. */
-async function readRoutingCounts(ctx: ToolContext, projectId?: string): Promise<RoutingCounts> {
-  const scope = projectId ?? (await currentPcbProjectId(ctx));
-  const page = { projectId: scope, limit: 1, offset: 0 };
-  const tracks = await countCopperTracks(ctx, scope);
+async function readRoutingCounts(
+  ctx: ToolContext,
+  target: PinTarget,
+  projectId?: string,
+): Promise<RoutingCounts> {
+  const scope = projectId ?? (await currentPcbProjectId(ctx, pinnedNativeOptions(target)));
+  const page = withPinnedTarget({ projectId: scope, limit: 1, offset: 0 }, target);
+  const tracks = await countCopperTracks(ctx, scope, target);
   // Vias are always copper (multi-layer), so the native total is the copper count.
   const vias = await ctx.bridge.call<typeof page, unknown>('pcb.listVias', page);
   return { tracks, vias: totalOf(vias, 'pcb.listVias') };
@@ -549,9 +614,9 @@ function netGroupOp(
   return {
     mode: input.mode,
     staticProblems: applyGate(input.mode, input.confirmWrite),
-    readState: async (ctx) => ({
-      groups: await readNetGroups(ctx, kind),
-      nets: await readNetNames(ctx),
+    readState: async (ctx, target) => ({
+      groups: await readNetGroups(ctx, kind, target),
+      nets: await readNetNames(ctx, target),
     }),
     preflight: (s) => preflightNetGroup(req, s.groups, s.nets),
     steps: planNetGroupSteps(req).map((planned) => ({
@@ -586,9 +651,9 @@ function diffPairOp(input: z.infer<typeof diffPairInput>): SetupOp<DiffPairState
   return {
     mode: input.mode,
     staticProblems: applyGate(input.mode, input.confirmWrite),
-    readState: async (ctx) => ({
-      pairs: await readDiffPairs(ctx),
-      nets: await readNetNames(ctx),
+    readState: async (ctx, target) => ({
+      pairs: await readDiffPairs(ctx, target),
+      nets: await readNetNames(ctx, target),
     }),
     preflight: (s) => preflightDiffPair(req, s.pairs, s.nets),
     steps: planDiffPairSteps(req).map((planned) => ({
@@ -658,10 +723,13 @@ interface FanoutState {
   componentIds: string[];
 }
 
-async function readComponentIds(ctx: ToolContext, projectId: string): Promise<string[]> {
-  const reply = await ctx.bridge.call<{ projectId: string }, unknown>('pcb.listComponents', {
-    projectId,
-  });
+async function readComponentIds(
+  ctx: ToolContext,
+  projectId: string,
+  target: PinTarget,
+): Promise<string[]> {
+  const params = withPinnedTarget({ projectId }, target);
+  const reply = await ctx.bridge.call<typeof params, unknown>('pcb.listComponents', params);
   const items = (reply as { items?: unknown } | null)?.items;
   if (!Array.isArray(items)) throw invalidResult('pcb.listComponents');
   return items
@@ -680,11 +748,11 @@ function fanoutOp(input: z.infer<typeof fanoutInput>): SetupOp<FanoutState> {
   return {
     mode,
     staticProblems: applyGate(mode, confirmWrite),
-    readState: async (ctx) => {
-      const projectId = await currentPcbProjectId(ctx);
+    readState: async (ctx, target) => {
+      const projectId = await currentPcbProjectId(ctx, pinnedNativeOptions(target));
       return {
-        counts: await readRoutingCounts(ctx, projectId),
-        componentIds: await readComponentIds(ctx, projectId),
+        counts: await readRoutingCounts(ctx, target, projectId),
+        componentIds: await readComponentIds(ctx, projectId, target),
       };
     },
     preflight: (s) => preflightFanout(req, s.componentIds),
@@ -729,7 +797,7 @@ function clearRoutingOp(input: z.infer<typeof clearRoutingInput>): SetupOp<Routi
   return {
     mode: input.mode,
     staticProblems,
-    readState: readRoutingCounts,
+    readState: (ctx, target) => readRoutingCounts(ctx, target),
     preflight: (c) =>
       c.tracks === 0 && c.vias === 0 ? ['NOTHING_TO_CLEAR: no tracks or vias exist.'] : [],
     steps: [
@@ -761,7 +829,7 @@ function registerSetupTool<I extends z.ZodType>(
   registry: SetupRegistry,
   meta: SetupToolMeta,
   inputSchema: I,
-  run: (ctx: ToolContext, input: z.infer<I>) => Promise<SetupOutput>,
+  run: (ctx: ToolContext, input: z.infer<I>, raw: unknown) => Promise<SetupOutput>,
 ): void {
   const definition: ToolDefinition<I, typeof setupOutputSchema> = {
     name: meta.name,
@@ -782,7 +850,7 @@ function registerSetupTool<I extends z.ZodType>(
     },
     inputSchema,
     outputSchema: setupOutputSchema,
-    handler: async (ctx, input) => run(ctx, inputSchema.parse(input) as z.infer<I>),
+    handler: async (ctx, input) => run(ctx, inputSchema.parse(input) as z.infer<I>, input),
   };
   registry.register(definition);
 }
@@ -801,7 +869,7 @@ function registerLayerTools(registry: SetupRegistry): void {
       destructive: true,
     },
     copperLayerInput,
-    (ctx, input) => runSetupOp(ctx, copperLayerOp(input)),
+    (ctx, input, raw) => runSetupOp(ctx, copperLayerOp(input), raw),
   );
   registerSetupTool(
     registry,
@@ -815,7 +883,7 @@ function registerLayerTools(registry: SetupRegistry): void {
       destructive: false,
     },
     customLayerInput,
-    (ctx, input) => runSetupOp(ctx, customLayerOp(input)),
+    (ctx, input, raw) => runSetupOp(ctx, customLayerOp(input), raw),
   );
 }
 
@@ -833,7 +901,7 @@ function registerGroupTools(registry: SetupRegistry): void {
       destructive: true,
     },
     netGroupInput,
-    (ctx, input) => runSetupOp(ctx, netGroupOp('net_class', input)),
+    (ctx, input, raw) => runSetupOp(ctx, netGroupOp('net_class', input), raw),
   );
   registerSetupTool(
     registry,
@@ -848,7 +916,7 @@ function registerGroupTools(registry: SetupRegistry): void {
       destructive: true,
     },
     diffPairInput,
-    (ctx, input) => runSetupOp(ctx, diffPairOp(input)),
+    (ctx, input, raw) => runSetupOp(ctx, diffPairOp(input), raw),
   );
   registerSetupTool(
     registry,
@@ -863,7 +931,7 @@ function registerGroupTools(registry: SetupRegistry): void {
       destructive: true,
     },
     netGroupInput,
-    (ctx, input) => runSetupOp(ctx, netGroupOp('equal_length_group', input)),
+    (ctx, input, raw) => runSetupOp(ctx, netGroupOp('equal_length_group', input), raw),
   );
 }
 
@@ -881,7 +949,7 @@ function registerRoutingTools(registry: SetupRegistry): void {
       destructive: true,
     },
     fanoutInput,
-    (ctx, input) => runSetupOp(ctx, fanoutOp(input)),
+    (ctx, input, raw) => runSetupOp(ctx, fanoutOp(input), raw),
   );
   registerSetupTool(
     registry,
@@ -896,7 +964,7 @@ function registerRoutingTools(registry: SetupRegistry): void {
       destructive: true,
     },
     clearRoutingInput,
-    (ctx, input) => runSetupOp(ctx, clearRoutingOp(input)),
+    (ctx, input, raw) => runSetupOp(ctx, clearRoutingOp(input), raw),
   );
 }
 

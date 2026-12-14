@@ -1,6 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ToolRegistry, handleRegisteredToolCall } from '../../../src/tools/registry.js';
-import { registerPcbSetupTools } from '../../../src/tools/L1_pcb_setup.js';
+import {
+  failureOutcome,
+  registerPcbSetupTools,
+  type StepRun,
+} from '../../../src/tools/L1_pcb_setup.js';
 import type { ToolContext } from '../../../src/tools/types.js';
 
 type Json = Record<string, unknown>;
@@ -38,6 +42,27 @@ class FakeBoard {
   calls: Array<{ path: string; args: unknown[]; timeoutMs?: number }> = [];
   pairsAsRecord = false;
   nextCustomId = 71;
+  /** Focused EasyEDA document (3 = PCB, 4 = footprint editor, 1 = schematic page). */
+  focus: { uuid: string; documentType: number } = { uuid: 'pcb-setup', documentType: 3 };
+  focusReads = 0;
+  /** Guard values seen on every bridge call after the focus read. */
+  guards: unknown[] = [];
+  /** Test hook run before any native write reaches the guard (focus-switch race). */
+  beforeWrite?: () => void;
+
+  /** Mirrors document-target-guard.ts: a pinned call on another focused tab is refused. */
+  private guard(params: Json): void {
+    if (params.expectedPcbUuid === undefined) {
+      this.guards.push(undefined);
+      return;
+    }
+    this.guards.push(params.expectedPcbUuid);
+    if (this.focus.documentType !== 3 || this.focus.uuid !== params.expectedPcbUuid) {
+      throw Object.assign(new Error('Refusing: focused document changed'), {
+        code: 'TARGET_DOCUMENT_MISMATCH',
+      });
+    }
+  }
 
   private fault(path: string): void {
     const fault = this.faults.get(path);
@@ -193,6 +218,12 @@ class FakeBoard {
   apiCall(params: Json, opts?: { timeoutMs?: number }): Json {
     const path = String(params.path);
     const args = (params.args as unknown[]) ?? [];
+    if (path === 'DMT_SelectControl.getCurrentDocumentInfo') {
+      this.focusReads += 1;
+      return { result: { ...this.focus, parentProjectUuid: FakeBoard.projectId } };
+    }
+    if (!this.isRead(path)) this.beforeWrite?.();
+    this.guard(params);
     this.calls.push({ path, args, ...(opts?.timeoutMs ? { timeoutMs: opts.timeoutMs } : {}) });
     this.fault(path);
     if (this.isRead(path)) return { result: this.reading(path) };
@@ -204,6 +235,7 @@ class FakeBoard {
 
   bridge(method: string, params: Json, opts?: { timeoutMs?: number }): unknown {
     if (method === 'api.call') return this.apiCall(params, opts);
+    this.guard(params);
     // Mirrors the extension: every pcb.list* read is scoped to the focused project.
     if (method.startsWith('pcb.list') && params.projectId !== FakeBoard.projectId) {
       throw new Error(`${method}: PCB project identity unavailable`);
@@ -995,6 +1027,121 @@ describe('PCB setup tools', () => {
       const out = await run(name, { ...apply, acknowledgeRoutingLoss: true });
       expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
       expect((out.errors as string[])[0]).toContain('NATIVE_CALL_FAILED');
+    });
+  });
+
+  describe('target document pinning (review M1)', () => {
+    const footprint = { uuid: 'fp-1', documentType: 4 };
+    const applyCases: Array<[string, Json]> = [
+      ['easyeda_pcb_set_copper_layer_count', { ...apply, layerCount: 4 }],
+      ['easyeda_pcb_add_custom_layer', { ...apply, name: 'Fab' }],
+      ['easyeda_pcb_manage_net_class', { ...apply, action: 'create', name: 'PWR', nets: ['VCC'] }],
+      [
+        'easyeda_pcb_manage_differential_pair',
+        { ...apply, action: 'create', name: 'USB', positiveNet: 'USB_DP', negativeNet: 'USB_DN' },
+      ],
+      [
+        'easyeda_pcb_manage_equal_length_group',
+        { ...apply, action: 'create', name: 'DATA', nets: ['D0', 'D1'] },
+      ],
+      ['easyeda_pcb_fanout', { ...apply, componentIds: ['comp-1'], fanoutType: 'BGA' }],
+      ['easyeda_pcb_clear_routing', { ...apply, acknowledgeRoutingLoss: true }],
+    ];
+
+    it.each(applyCases)(
+      '%s refuses a focused footprint editor without reading or writing',
+      async (name, input) => {
+        board.focus = footprint;
+        const out = await run(name, input);
+        expect(out).toMatchObject({ writeOutcome: 'not_attempted', verified: false });
+        expect((out.errors as string[])[0]).toContain('TARGET_DOCUMENT_MISMATCH');
+        expect(board.calls).toEqual([]);
+        expect(board.writes()).toEqual([]);
+      },
+    );
+
+    it.each(applyCases)('%s pins the focused PCB on every bridge call', async (name, input) => {
+      const out = await run(name, input);
+      expect(out).toMatchObject({ writeOutcome: 'applied', verified: true });
+      expect(board.focusReads).toBe(1);
+      expect(board.guards.length).toBeGreaterThan(0);
+      expect(new Set(board.guards)).toEqual(new Set(['pcb-setup']));
+    });
+
+    it('uses the caller expectedPcbUuid without a focus read', async () => {
+      const tool = registry.get('easyeda_pcb_set_copper_layer_count')!;
+      const out = (await tool.handler(ctx, {
+        ...apply,
+        layerCount: 4,
+        expectedPcbUuid: 'pcb-setup',
+      })) as Json;
+      expect(out).toMatchObject({ writeOutcome: 'applied', verified: true });
+      expect(board.focusReads).toBe(0);
+      expect(new Set(board.guards)).toEqual(new Set(['pcb-setup']));
+    });
+
+    it.each([
+      ['easyeda_pcb_fanout', { ...apply, componentIds: ['comp-1'], fanoutType: 'BGA' }],
+      ['easyeda_pcb_clear_routing', { ...apply, acknowledgeRoutingLoss: true }],
+    ] as Array<[string, Json]>)(
+      '%s: a tab switch after the pre-read is refused at the write (not_attempted)',
+      async (name, input) => {
+        board.beforeWrite = () => {
+          board.focus = footprint;
+        };
+        const before = { tracks: board.tracks, vias: board.vias };
+        const out = await run(name, input);
+        expect(out).toMatchObject({ writeOutcome: 'not_attempted', verified: false });
+        expect({ tracks: board.tracks, vias: board.vias }).toEqual(before);
+        expect((out.errors as string[])[0]).toContain('TARGET_DOCUMENT_MISMATCH');
+      },
+    );
+  });
+
+  describe('failureOutcome (review LM3)', () => {
+    const rejected: StepRun = {
+      results: [false],
+      failure: { index: 0, kind: 'rejected', error: false },
+    };
+    const state = { copperLayerCount: 2, layers: [{ id: 1 }, { id: 2 }] };
+
+    it('is not_applied only when native refused and the post-state deep-equals the pre-state', () => {
+      expect(failureOutcome(rejected, state, structuredClone(state))).toBe('not_applied');
+    });
+
+    it('is unknown when the post-state changed, even if it differs from the target', () => {
+      expect(failureOutcome(rejected, state, { ...state, copperLayerCount: 6 })).toBe('unknown');
+    });
+
+    it('is unknown when the post-state could not be read', () => {
+      expect(failureOutcome(rejected, state, undefined)).toBe('unknown');
+    });
+
+    it('is unknown after a native exception or timeout even with unchanged state', () => {
+      const threw: StepRun = {
+        results: [],
+        failure: { index: 0, kind: 'threw', error: new Error('native exploded') },
+      };
+      expect(failureOutcome(threw, state, structuredClone(state))).toBe('unknown');
+    });
+
+    it('is not_attempted when the first call was refused by the focused-document guard', () => {
+      const refused: StepRun = {
+        results: [],
+        failure: {
+          index: 0,
+          kind: 'threw',
+          error: Object.assign(new Error('refused'), { code: 'TARGET_DOCUMENT_MISMATCH' }),
+        },
+      };
+      expect(failureOutcome(refused, state, undefined)).toBe('not_attempted');
+    });
+
+    it('reports a partial write whose post-state changed as unknown with both states', async () => {
+      board.faults.set('PCB_Layer.modifyLayer', 'false');
+      const out = await run('easyeda_pcb_add_custom_layer', { ...apply, name: 'Fab' });
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect(out.readBack).toMatchObject({ before: { layerCount: 5 }, after: { layerCount: 6 } });
     });
   });
 });

@@ -227,11 +227,12 @@ function decodeContent(content: string, limit: number): Buffer | Refusal {
 }
 
 function loadBytes(ctx: ToolContext, input: Input, limit: number): Buffer | Refusal {
+  // fileName is the name the uploaded model keeps on both paths (the bridge receives it, not
+  // filePath), so it is held to the same format rule before any file read or decode.
+  const nameRefusal = extensionRefusal(input.fileName, input.format);
+  if (nameRefusal) return nameRefusal;
   if (input.contentBase64 === undefined) return loadFile(ctx, input, limit);
-  // fileName is the only name the model keeps on this path; hold it to the same format rule.
-  return (
-    extensionRefusal(input.fileName, input.format) ?? decodeContent(input.contentBase64, limit)
-  );
+  return decodeContent(input.contentBase64, limit);
 }
 
 function prepare(ctx: ToolContext, input: Input): Prepared | Refusal {

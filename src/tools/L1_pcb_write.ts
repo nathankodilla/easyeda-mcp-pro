@@ -1197,19 +1197,34 @@ const pcbAddTrackOutputSchema = z.object({
   primitiveId: z.string().optional(),
   primitiveIds: z.array(z.string()).optional(),
   createdPrimitiveIds: z.array(z.string()).optional(),
-  rolledBack: z.boolean().optional(),
+  rolledBack: z
+    .boolean()
+    .optional()
+    .describe('True only when a read-back after the delete no longer lists any created segment.'),
+  rollbackStatus: z.enum(['confirmed', 'partial', 'failed', 'unconfirmed']).optional(),
+  remainingPrimitiveIds: z.array(z.string()).optional(),
   error: z.string().optional(),
 });
+
+const TRACK_ROLLBACK_STATUSES = new Set(['confirmed', 'partial', 'failed', 'unconfirmed']);
 
 /** Partial-path failure: the extension reports the segments it created and its rollback. */
 function trackFailure(err: unknown) {
   const data = isPlainRecord(err) && isPlainRecord(err.data) ? err.data : {};
   const created = Array.isArray(data.createdIds) ? data.createdIds.filter(nonEmptyString) : [];
+  const remaining = Array.isArray(data.remainingIds)
+    ? data.remainingIds.filter(nonEmptyString)
+    : undefined;
+  const status = typeof data.rollbackStatus === 'string' ? data.rollbackStatus : undefined;
   return {
     success: false,
     error: errorMessage(err),
     ...(created.length > 0 ? { createdPrimitiveIds: created } : {}),
     ...(typeof data.rolledBack === 'boolean' ? { rolledBack: data.rolledBack } : {}),
+    ...(status !== undefined && TRACK_ROLLBACK_STATUSES.has(status)
+      ? { rollbackStatus: status as 'confirmed' | 'partial' | 'failed' | 'unconfirmed' }
+      : {}),
+    ...(remaining !== undefined ? { remainingPrimitiveIds: remaining } : {}),
   };
 }
 

@@ -119,11 +119,59 @@ function changed(op: string, focus: FocusCheck, after: FocusCheck, extra = {}) {
   });
 }
 
+type WizardParams = Record<string, unknown>;
+const positiveInt = (v: unknown): v is number => Number.isInteger(v) && (v as number) > 0;
+const sum = (p: WizardParams, keys: string[]) =>
+  keys.every((k) => positiveInt(p[k])) ? keys.reduce((n, k) => n + (p[k] as number), 0) : undefined;
+const grid = (p: WizardParams) =>
+  positiveInt(p.rowsPins) && positiveInt(p.columnsPins) ? p.rowsPins * p.columnsPins : undefined;
+
+/** Pads/pins a wizard must leave on the (cleared) canvas, when the params fix it exactly
+ * (pro-api-types 0.4.33 TLIB_*WizardParams). Unlisted types, omitted counts (native defaults
+ * are undocumented) and thermal pads (vias may add pads) are not determinable: undefined. */
+const WIZARD_COUNTS: Record<string, Record<string, (p: WizardParams) => number | undefined>> = {
+  footprint: {
+    BGA: grid,
+    'Header-H': grid,
+    'Header-V': grid,
+    DIP: (p) => sum(p, ['pins']),
+    SOT23: (p) => sum(p, ['pins']),
+    SOIC_SOP: (p) => (p.thermalPad === false ? sum(p, ['pins']) : undefined),
+  },
+  symbol: {
+    DIP: (p) => sum(p, ['pinsOnLeft', 'pinsOnRight']),
+    QFP: (p) => sum(p, ['pinsOnLeft', 'pinsOnRight', 'pinsOnTop', 'pinsOnBottom']),
+    SIP: (p) => sum(p, ['pinsOnLeft']),
+  },
+};
+
+export function expectedWizardCount(kind: EditorKind, params: WizardParams): number | undefined {
+  const table = WIZARD_COUNTS[kind];
+  const type = String(params.type);
+  return Object.prototype.hasOwnProperty.call(table, type) ? table[type](params) : undefined;
+}
+
+/** Native true with a readable, non-empty post count. verified only when the post count
+ * equals the count derived from the params; otherwise applied but unverified. */
+function judgeApplied(op: string, focus: FocusCheck, extra: Result, counts?: number[]) {
+  if (!counts) return { ...base(op, 'applied', focus, [], extra), verified: false };
+  const expected = extra.expectedCount;
+  if (typeof expected !== 'number') {
+    const why = 'COUNT_UNVERIFIED: the expected pad/pin count is not determinable from params';
+    return base(op, 'applied', focus, [why], extra);
+  }
+  if (counts[1] !== expected) {
+    const why = `READ_BACK_MISMATCH: ${counts[1]} pads/pins after the wizard, expected ${expected}`;
+    return base(op, 'applied', focus, [why], extra);
+  }
+  return { ...base(op, 'applied', focus, [], extra), verified: true };
+}
+
 /** Wizard/save outcome. Wizard success also needs pads/pins read back; save cannot be verified.
  * Counts of -1 are unreadable. A false footprint wizard may be deferred behind a dialog. */
 function judge(op: string, focus: FocusCheck, native: Settled, extra: Result, counts?: number[]) {
   if (native.r === true && (!counts || counts[1] > 0)) {
-    return { ...base(op, 'applied', focus, [], extra), verified: counts !== undefined };
+    return judgeApplied(op, focus, extra, counts);
   }
   if (native.r === false && extra.deferrable) {
     const why =
@@ -345,8 +393,11 @@ export function createLibraryEditorOperations(
     const focusAfter = await checkFocus(callFirst, t);
     if (!focusAfter.ok) return changed(op, focus, focusAfter);
     const counts = cls ? [before, await count(cls)] : undefined;
+    const expectedCount =
+      op === 'wizard' ? expectedWizardCount(t.kind, args[0] as Result) : undefined;
     const extra = {
       focusAfter: focusAfter.document,
+      ...(op === 'wizard' ? { expectedCount: expectedCount ?? null } : {}),
       nativeResult: typeof native.r === 'boolean' ? native.r : null,
       ...(counts ? { counts: { before, after: counts[1] } } : { persistenceVerified: false }),
       ...(op === 'wizard' && t.kind === 'footprint' ? { deferrable: true } : {}),

@@ -4,14 +4,21 @@ import {
   isBridgeNotSent,
   isBridgeTimeout,
   isNativeUnavailable,
+  isTargetGuardRefusal,
   nativePrimitiveId,
   nativeState,
   nativeWriteEnvelope,
   nativeWriteEnvelopeShape,
   nativeWriteModeSchema,
+  type NativeCallOptions,
   type NativeWriteMode,
   type WriteOutcome,
 } from './native-call.js';
+import {
+  isTargetDocumentError,
+  pinTargetDocument,
+  pinnedNativeOptions,
+} from './native-call-target.js';
 import { type ToolRegistry } from './registry.js';
 import { writeModeSchema } from './transaction.js';
 import type { ToolContext } from './types.js';
@@ -507,7 +514,10 @@ function busIds(value: unknown): Map<string, unknown> | undefined {
 
 const flatten = (points: BusInput['points']): number[] => points.flatMap((p) => [p.x, p.y]);
 
-async function listBuses(ctx: ToolContext, guard: Rec): Promise<Map<string, unknown> | undefined> {
+async function listBuses(
+  ctx: ToolContext,
+  guard: NativeCallOptions,
+): Promise<Map<string, unknown> | undefined> {
   return busIds(await callNative(ctx, 'SCH_PrimitiveBus.getAll', [], guard));
 }
 
@@ -532,6 +542,15 @@ function busVerdict(
   const id = nativePrimitiveId(created);
   const fresh = after ? [...after.keys()].filter((key) => !before.has(key)) : [];
   const readBack = { before: before.size, after: after?.size ?? null, newIds: fresh };
+  if (id === undefined && after === undefined) {
+    // An unreadable post-list is never proof that nothing was created.
+    return busUnknown(
+      input,
+      'READBACK_FAILED',
+      'SCH_PrimitiveBus.create returned no primitive and the buses could not be read back.',
+      readBack,
+    );
+  }
   if (id === undefined) {
     return fresh.length > 0
       ? busUnknown(
@@ -566,19 +585,19 @@ async function addBus(ctx: ToolContext, raw: unknown): Promise<BusOutput> {
   if (input.mode === 'preview') {
     return busResult(input, { success: true, status: 'preview', writeOutcome: 'not_attempted' });
   }
-  const guard: Rec =
-    input.expectedSchematicPageUuid !== undefined
-      ? { expectedSchematicPageUuid: input.expectedSchematicPageUuid }
-      : {};
+  let guard: NativeCallOptions;
   let before: Map<string, unknown> | undefined;
   try {
+    // Pin the schematic page once (input expectation, else the focused document must be a
+    // page); the pre-read, the create and the read-back all carry the same page UUID.
+    guard = pinnedNativeOptions(await pinTargetDocument(ctx, input, 'schematic'));
     before = await listBuses(ctx, guard);
   } catch (error) {
     return busResult(input, {
       success: false,
       status: 'rejected',
       writeOutcome: 'not_attempted',
-      errorCode: isNativeUnavailable(error) ? 'NATIVE_API_UNAVAILABLE' : 'PREFLIGHT_FAILED',
+      errorCode: busPreflightCode(error),
       errors: [message(error)],
     });
   }
@@ -605,28 +624,44 @@ async function addBus(ctx: ToolContext, raw: unknown): Promise<BusOutput> {
   return busVerdict(input, created, before, await listBuses(ctx, guard).catch(() => undefined));
 }
 
+function busPreflightCode(error: unknown): string {
+  if (isTargetDocumentError(error)) return error.code;
+  if (isTargetGuardRefusal(error)) return 'TARGET_DOCUMENT_MISMATCH';
+  return isNativeUnavailable(error) ? 'NATIVE_API_UNAVAILABLE' : 'PREFLIGHT_FAILED';
+}
+
+function busRefusalCode(error: unknown): string {
+  if (isNativeUnavailable(error)) return 'NATIVE_API_UNAVAILABLE';
+  if (isTargetGuardRefusal(error)) return 'TARGET_DOCUMENT_MISMATCH';
+  return 'BRIDGE_NOT_SENT';
+}
+
 async function busFailure(
   ctx: ToolContext,
   input: BusInput,
   before: Map<string, unknown>,
-  guard: Rec,
+  guard: NativeCallOptions,
   error: unknown,
 ): Promise<BusOutput> {
-  if (unsentOutcome(error)) {
+  if (unsentOutcome(error) || isTargetGuardRefusal(error)) {
     return busResult(input, {
       success: false,
       status: 'rejected',
       writeOutcome: 'not_attempted',
-      errorCode: isNativeUnavailable(error) ? 'NATIVE_API_UNAVAILABLE' : 'BRIDGE_NOT_SENT',
+      errorCode: busRefusalCode(error),
       errors: [message(error)],
     });
   }
   const after = await listBuses(ctx, guard).catch(() => undefined);
   const fresh = after ? [...after.keys()].filter((key) => !before.has(key)) : [];
+  const text =
+    after === undefined
+      ? `${message(error)} The buses could not be read back, so absence is not proven.`
+      : message(error);
   return busUnknown(
     input,
     isBridgeTimeout(error) ? 'BRIDGE_TIMEOUT' : 'CREATE_OUTCOME_UNKNOWN',
-    message(error),
+    text,
     { before: before.size, after: after?.size ?? null, newIds: fresh },
   );
 }

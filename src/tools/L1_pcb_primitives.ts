@@ -7,6 +7,7 @@ import {
   isBridgeNotSent,
   isBridgeTimeout,
   isNativeUnavailable,
+  isTargetGuardRefusal,
   nativePrimitiveId,
   nativeState,
   nativeWriteEnvelope,
@@ -19,6 +20,12 @@ import {
   type WriteOutcome,
 } from './native-call.js';
 import { writeModeSchema } from './transaction.js';
+import {
+  pinTargetDocument,
+  pinnedNativeOptions,
+  withPinnedTarget,
+  type PinnedTargetDocument,
+} from './native-call-target.js';
 
 /** Read-back tolerance for native PCB coordinates and widths (mil). */
 const MIL_TOLERANCE = 0.01;
@@ -210,6 +217,11 @@ function notAttempted(mode: NativeWriteMode, err: unknown, plan?: NativePlan): C
   return createResult(mode, 'not_attempted', { errors: [`${prefix}${errorText(err)}`], plan });
 }
 
+/** Nothing ran: refused before send, by the focused-document guard, or native missing. */
+function refusedBeforeWrite(err: unknown): boolean {
+  return isBridgeNotSent(err) || isNativeUnavailable(err) || isTargetGuardRefusal(err);
+}
+
 /** One read-back after an unacknowledged create. Never retries the write. */
 async function reconcileCreate(
   ctx: ToolContext,
@@ -238,8 +250,7 @@ async function createFailure(
   before: Set<string>,
   err: unknown,
 ): Promise<CreateOutput> {
-  if (isBridgeNotSent(err) || isNativeUnavailable(err))
-    return notAttempted('apply', err, planFor(spec));
+  if (refusedBeforeWrite(err)) return notAttempted('apply', err, planFor(spec));
   const timedOut = isBridgeTimeout(err);
   const message = timedOut
     ? `${errorText(err)}. Write outcome unknown; inspect the PCB before any retry.`
@@ -311,7 +322,15 @@ async function dispatchCreate(
   }
   if (confirmWrite !== true)
     return createResult('apply', 'not_attempted', { errors: [CONFIRM_REQUIRED] });
-  return runNativeCreate(ctx, spec);
+  // Pin the PCB before the first native call; every later call carries it, so a focused
+  // footprint/symbol editor or a tab switch is refused by the extension guard.
+  let pinned: PinnedTargetDocument;
+  try {
+    pinned = await pinTargetDocument(ctx, spec.guard, 'pcb');
+  } catch (err) {
+    return notAttempted('apply', err, planFor(spec));
+  }
+  return runNativeCreate(ctx, { ...spec, guard: pinnedNativeOptions(pinned, spec.guard) });
 }
 
 // ── easyeda_pcb_add_arc ────────────────────────────────────────────────────
@@ -628,10 +647,12 @@ async function preflightLibraryItem(
 async function listPlacedComponents(
   ctx: ToolContext,
   projectId: string,
+  pinned: PinnedTargetDocument,
 ): Promise<PlacedComponent[]> {
-  const result = await ctx.bridge.call<Record<string, unknown>, unknown>('pcb.listComponents', {
-    projectId,
-  });
+  const result = await ctx.bridge.call<Record<string, unknown>, unknown>(
+    'pcb.listComponents',
+    withPinnedTarget({ projectId }, pinned),
+  );
   const parsed = z
     .array(placedComponentSchema)
     .safeParse(isRecord(result) ? result.items : undefined);
@@ -724,11 +745,11 @@ export function classifyPlacement(pc: PlacementContext, added: PlacedComponent[]
 async function readBackPlacement(
   pc: PlacementContext,
   ctx: ToolContext,
-  projectId: string,
+  scope: { projectId: string; pinned: PinnedTargetDocument },
   before: Set<string>,
 ) {
   try {
-    const after = await listPlacedComponents(ctx, projectId);
+    const after = await listPlacedComponents(ctx, scope.projectId, scope.pinned);
     return classifyPlacement(
       pc,
       after.filter((component) => component.primitiveId && !before.has(component.primitiveId)),
@@ -764,19 +785,24 @@ async function applyPlacement(
 ): Promise<PlaceOutput> {
   let before: Set<string>;
   let projectId: string;
+  let pinned: PinnedTargetDocument;
   try {
-    projectId = await currentPcbProjectId(ctx, guard);
-    const listed = await listPlacedComponents(ctx, projectId);
+    // Pinned once; the pre-read, the create and the read-back all carry the same PCB UUID.
+    pinned = await pinTargetDocument(ctx, guard, 'pcb');
+    projectId = await currentPcbProjectId(ctx, pinnedNativeOptions(pinned, guard));
+    const listed = await listPlacedComponents(ctx, projectId, pinned);
     before = new Set(listed.map((component) => component.primitiveId));
   } catch (err) {
     return placeNotAttempted('apply', err, plan);
   }
   const pc: PlacementContext = { input, plan, libraryItem, status: 'acknowledged', errors: [] };
   try {
-    const created = await callNative(ctx, plan.path, plan.args, {
-      ...guard,
-      timeoutMs: COMPONENT_CREATE_TIMEOUT_MS,
-    });
+    const created = await callNative(
+      ctx,
+      plan.path,
+      plan.args,
+      pinnedNativeOptions(pinned, { ...guard, timeoutMs: COMPONENT_CREATE_TIMEOUT_MS }),
+    );
     pc.returnedId = nativePrimitiveId(created);
     if (pc.returnedId === undefined) {
       pc.status = 'no_result';
@@ -785,13 +811,12 @@ async function applyPlacement(
       );
     }
   } catch (err) {
-    if (isBridgeNotSent(err) || isNativeUnavailable(err))
-      return placeNotAttempted('apply', err, plan);
+    if (refusedBeforeWrite(err)) return placeNotAttempted('apply', err, plan);
     const failure = createErrorStatus(err);
     pc.status = failure.status;
     pc.errors.push(failure.message);
   }
-  return readBackPlacement(pc, ctx, projectId, before);
+  return readBackPlacement(pc, ctx, { projectId, pinned }, before);
 }
 
 function placementPrecheck(

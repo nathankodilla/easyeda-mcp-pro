@@ -340,13 +340,17 @@ describe('PCB write operations', () => {
 
   it('deletes already-created segments and reports them when a later track segment fails', async () => {
     const deleteCalls: unknown[][] = [];
+    const live = new Set(['other']);
     let creates = 0;
     const callFirst = vi.fn(async (paths: readonly string[], ...args: unknown[]) => {
       if (paths[0] === 'PCB_PrimitiveLine.delete') {
         deleteCalls.push(args);
+        for (const id of args[0] as string[]) live.delete(id);
         return true;
       }
+      if (paths[0] === 'PCB_PrimitiveLine.getAllPrimitiveId') return [...live];
       creates += 1;
+      if (creates < 3) live.add(`seg-${creates}`);
       if (creates === 3) throw new Error('segment 3 rejected');
       return { primitiveId: `seg-${creates}` };
     });
@@ -371,7 +375,13 @@ describe('PCB write operations', () => {
     ).rejects.toMatchObject({
       code: 'TRACK_PARTIAL',
       message: 'segment 3 rejected',
-      data: { createdIds: ['seg-1', 'seg-2'], rolledBack: true },
+      data: {
+        createdIds: ['seg-1', 'seg-2'],
+        rolledBack: true,
+        rollbackStatus: 'confirmed',
+        deleteAck: true,
+        remainingIds: [],
+      },
     });
     expect(deleteCalls).toEqual([[['seg-1', 'seg-2']]]);
     expect(callFirst.mock.calls[0]?.[1]).toBe('');
@@ -381,6 +391,7 @@ describe('PCB write operations', () => {
     let creates = 0;
     const callFirst = vi.fn(async (paths: readonly string[]) => {
       if (paths[0] === 'PCB_PrimitiveLine.delete') throw new Error('delete failed');
+      if (paths[0] === 'PCB_PrimitiveLine.getAllPrimitiveId') return ['seg-1'];
       creates += 1;
       return creates === 2 ? undefined : { primitiveId: `seg-${creates}` };
     });
@@ -404,8 +415,79 @@ describe('PCB write operations', () => {
       }),
     ).rejects.toMatchObject({
       code: 'TRACK_PARTIAL',
-      data: { createdIds: ['seg-1'], rolledBack: false },
+      data: { createdIds: ['seg-1'], rolledBack: false, rollbackStatus: 'failed' },
     });
+  });
+
+  function partialTrack(deleteResult: () => unknown, list: () => unknown) {
+    let creates = 0;
+    const callFirst = vi.fn(async (paths: readonly string[]) => {
+      if (paths[0] === 'PCB_PrimitiveLine.delete') return deleteResult();
+      if (paths[0] === 'PCB_PrimitiveLine.getAllPrimitiveId') return list();
+      creates += 1;
+      return creates === 3 ? undefined : { primitiveId: `seg-${creates}` };
+    });
+    const operations = createPcbWriteOperations({
+      callFirst,
+      extractPrimitiveId: (value) =>
+        String((value as { primitiveId?: unknown })?.primitiveId ?? ''),
+      createBridgeError: bridgeError,
+    });
+    return operations.addTrack({
+      points: [
+        { x: 0, y: 0 },
+        { x: 1, y: 0 },
+        { x: 2, y: 0 },
+        { x: 3, y: 0 },
+      ],
+      layer: 1,
+      width: 10,
+    });
+  }
+
+  it('does not trust a delete acknowledgement whose read-back still lists segments (review L7)', async () => {
+    await expect(
+      partialTrack(
+        () => true,
+        () => ['seg-2', 'x'],
+      ),
+    ).rejects.toMatchObject({
+      code: 'TRACK_PARTIAL',
+      data: {
+        createdIds: ['seg-1', 'seg-2'],
+        rolledBack: false,
+        rollbackStatus: 'partial',
+        deleteAck: true,
+        remainingIds: ['seg-2'],
+      },
+    });
+    await expect(
+      partialTrack(
+        () => true,
+        () => ['seg-1', 'seg-2'],
+      ),
+    ).rejects.toMatchObject({
+      data: { rolledBack: false, rollbackStatus: 'failed' },
+    });
+  });
+
+  it('reports an acknowledged delete with an unreadable read-back as unconfirmed', async () => {
+    for (const list of [
+      () => undefined,
+      () => {
+        throw new Error('read failed');
+      },
+    ]) {
+      await expect(partialTrack(() => true, list)).rejects.toMatchObject({
+        code: 'TRACK_PARTIAL',
+        data: {
+          rolledBack: false,
+          rollbackStatus: 'unconfirmed',
+          deleteAck: true,
+          remainingIds: ['seg-1', 'seg-2'],
+        },
+      });
+    }
   });
 
   it('rethrows a first-segment failure unchanged without attempting a delete', async () => {

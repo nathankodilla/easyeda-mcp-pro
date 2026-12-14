@@ -184,6 +184,59 @@ function unwrapCdpSheetResult(value: unknown): unknown {
   throw error;
 }
 
+/** Dotted identifiers only: the path is embedded in a page expression. */
+const API_PATH_RE = /^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)+$/;
+
+/** Refused before Runtime.evaluate: nothing reached EasyEDA (a not-sent code). */
+function cdpRequestInvalid(message: string): Error {
+  return Object.assign(new Error(message), { code: 'BRIDGE_REQUEST_INVALID' });
+}
+
+interface CdpDocumentGuard {
+  uuid: string;
+  documentType: 1 | 3;
+  projectUuid?: string;
+}
+
+const nonEmptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value.trim() !== '';
+
+/** Exactly one of expectedPcbUuid / expectedSchematicPageUuid, as document-target-guard.ts. */
+function guardedDocument(pcb: unknown, page: unknown): Omit<CdpDocumentGuard, 'projectUuid'> {
+  const uuid = pcb ?? page;
+  if ((pcb !== undefined && page !== undefined) || !nonEmptyString(uuid)) {
+    throw cdpRequestInvalid(
+      'Specify exactly one non-empty expectedPcbUuid or expectedSchematicPageUuid.',
+    );
+  }
+  return { uuid, documentType: pcb !== undefined ? 3 : 1 };
+}
+
+/** The extension's focused-document guard params for one api.call `path`. */
+function cdpDocumentGuard(
+  record: Record<string, unknown>,
+  path: string,
+): CdpDocumentGuard | undefined {
+  const { expectedPcbUuid: pcb, expectedSchematicPageUuid: page } = record;
+  const project = record.expectedProjectUuid;
+  if (project !== undefined && !nonEmptyString(project)) {
+    throw cdpRequestInvalid('expectedProjectUuid must be a non-empty string.');
+  }
+  if (pcb === undefined && page === undefined) {
+    if (project !== undefined)
+      throw cdpRequestInvalid('expectedProjectUuid needs a document UUID.');
+    return undefined;
+  }
+  const document = guardedDocument(pcb, page);
+  const wrongDomain = document.documentType === 3 ? 'SCH_' : 'PCB_';
+  if (path.toUpperCase().startsWith(wrongDomain)) {
+    throw cdpRequestInvalid(
+      `A ${document.documentType === 3 ? 'PCB' : 'schematic'} UUID cannot guard ${path}.`,
+    );
+  }
+  return { ...document, ...(project !== undefined ? { projectUuid: project } : {}) };
+}
+
 function copyStructuredCdpErrorFields(target: Error, error: unknown): void {
   if (!error || typeof error !== 'object') return;
   const record = error as Record<string, unknown>;
@@ -347,7 +400,9 @@ export class CdpBridgeManager extends EventEmitter {
       }
     }
     if (!this.connected) {
-      throw new Error(`CDP bridge not connected. Cannot call method "${method}".`);
+      throw Object.assign(new Error(`CDP bridge not connected. Cannot call method "${method}".`), {
+        code: 'BRIDGE_NOT_CONNECTED',
+      });
     }
 
     const timeoutMs = opts?.timeoutMs ?? this.config.BRIDGE_TIMEOUT_MS;
@@ -380,7 +435,9 @@ export class CdpBridgeManager extends EventEmitter {
     return new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.off('connected', onConnected);
-        reject(new Error('CDP bridge not connected'));
+        reject(
+          Object.assign(new Error('CDP bridge not connected'), { code: 'BRIDGE_NOT_CONNECTED' }),
+        );
       }, timeoutMs);
       const onConnected = () => {
         clearTimeout(timer);
@@ -415,7 +472,7 @@ export class CdpBridgeManager extends EventEmitter {
 
     if (method === 'api.call') {
       const expression = this.apiCallExpression(params);
-      return this.evaluateObject(expression, timeoutMs);
+      return unwrapCdpSheetResult(await this.evaluateObject(expression, timeoutMs));
     }
 
     if (method === 'schematic.getSheetInfo') {
@@ -607,19 +664,70 @@ export class CdpBridgeManager extends EventEmitter {
     return typeof value === 'string' ? value : undefined;
   }
 
+  /**
+   * api.call over CDP, matching the extension contract: `{ path, args }` (legacy
+   * `method`/`name` and `params` still accepted), resolved against the eda/EDA/api roots with
+   * the lower-case class-prefix variant, called with its owner as `this`, and answered with
+   * the `{ path, resolvedPath, result }` envelope callNative reads. The focused-document guard
+   * (expectedPcbUuid / expectedSchematicPageUuid / expectedProjectUuid) is enforced in the
+   * page before the native call. Invalid requests are refused before anything is sent with
+   * code BRIDGE_REQUEST_INVALID, so writes classify them as not attempted.
+   */
   private apiCallExpression(params: unknown): string {
     const record = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>;
-    const targetMethod = String(record.method ?? record.name ?? '');
-    const args = JSON.stringify(record.args ?? record.params ?? []);
-    if (!targetMethod) {
-      throw new Error('api.call requires method/name.');
+    const target = record.path ?? record.method ?? record.name;
+    if (typeof target !== 'string' || !target) {
+      throw cdpRequestInvalid('api.call requires path (or legacy method/name).');
     }
-    return `(() => {
-      const path = ${JSON.stringify(targetMethod)}.split('.');
-      let fn = globalThis;
-      for (const part of path) fn = fn?.[part];
-      if (typeof fn !== 'function') throw new Error('Runtime API function not found: ${targetMethod}');
-      return fn(...${args});
+    if (!API_PATH_RE.test(target)) {
+      throw cdpRequestInvalid(`api.call path is not a dotted API identifier: ${target}`);
+    }
+    const args = record.args ?? record.params ?? [];
+    if (!Array.isArray(args)) throw cdpRequestInvalid('api.call args must be an array.');
+    const guard = cdpDocumentGuard(record, target);
+    return `(async () => {
+      const roots = [];
+      try { if (typeof eda !== 'undefined' && eda) roots.push(['eda', eda]); } catch {}
+      try { if (typeof EDA !== 'undefined' && EDA) roots.push(['EDA', EDA]); } catch {}
+      try { if (typeof api !== 'undefined' && api) roots.push(['api', api]); } catch {}
+      roots.push(['globalThis', globalThis]);
+      const variants = (path) => {
+        const [head, ...rest] = path.split('.');
+        const lower = head.replace(/^[A-Z]+_/, (prefix) => prefix.toLowerCase());
+        return lower === head ? [path] : [path, [lower, ...rest].join('.')];
+      };
+      const resolve = (path) => {
+        for (const [name, root] of roots) for (const candidate of variants(path)) {
+          const parts = candidate.split('.');
+          let owner = root;
+          for (const part of parts.slice(0, -1)) owner = owner == null ? undefined : owner[part];
+          const fn = owner == null ? undefined : owner[parts[parts.length - 1]];
+          if (typeof fn === 'function') return { fn, owner, resolvedPath: name + '.' + candidate };
+        }
+        return undefined;
+      };
+      const refuse = (code, message, data) => ({ __easyedaBridgeError: { code, message, data } });
+      const guard = ${JSON.stringify(guard ?? null)};
+      if (guard) {
+        const focus = resolve('DMT_SelectControl.getCurrentDocumentInfo');
+        const doc = focus ? await focus.fn.call(focus.owner) : undefined;
+        if (!doc || typeof doc.uuid !== 'string' || !doc.uuid) {
+          return refuse('CONTEXT_UNAVAILABLE', 'Focused document identity is not readable; call refused.');
+        }
+        if (guard.projectUuid !== undefined && doc.parentProjectUuid !== guard.projectUuid) {
+          return refuse('TARGET_PROJECT_MISMATCH', 'The focused document belongs to a different project.');
+        }
+        if (doc.uuid !== guard.uuid || doc.documentType !== guard.documentType) {
+          return refuse('TARGET_DOCUMENT_MISMATCH', 'Refusing api.call: expected ' + guard.uuid + ', focused ' + doc.uuid + '.', {
+            expectedUuid: guard.uuid, focusedUuid: doc.uuid, focusedDocumentType: doc.documentType,
+          });
+        }
+      }
+      const path = ${JSON.stringify(target)};
+      const found = resolve(path);
+      if (!found) return refuse('METHOD_NOT_FOUND', 'No EasyEDA API implementation found for ' + path);
+      const result = await found.fn.apply(found.owner, ${JSON.stringify(args)});
+      return { path, resolvedPath: found.resolvedPath, result };
     })()`;
   }
 

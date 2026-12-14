@@ -124,12 +124,23 @@ const NOT_SENT_CODES = new Set([
   'REGISTRY_MISMATCH',
   'EXTENSION_VERSION_MISMATCH',
   'RPC_REQUEST_TOO_LARGE',
+  // CDP backend: request validation failed before Runtime.evaluate was issued.
+  'BRIDGE_REQUEST_INVALID',
 ]);
 
 /** True when the server refused before the request reached the extension. */
 export function isBridgeNotSent(err: unknown): boolean {
   const code = bridgeErrorCode(err);
   return code !== undefined && NOT_SENT_CODES.has(code);
+}
+
+const TARGET_GUARD_CODES = new Set(['TARGET_DOCUMENT_MISMATCH', 'TARGET_PROJECT_MISMATCH']);
+
+/** True when the extension's focused-document guard (document-target-guard.ts) refused the
+ * call before any native method ran: the pinned PCB/page is no longer the focused tab. */
+export function isTargetGuardRefusal(err: unknown): boolean {
+  const code = bridgeErrorCode(err);
+  return code !== undefined && TARGET_GUARD_CODES.has(code);
 }
 
 export const nativeWriteModeSchema = z.enum(['preview', 'apply']);
@@ -179,9 +190,12 @@ export function nativeWriteEnvelope(input: NativeWriteEnvelopeInput): NativeWrit
   };
 }
 
-/** Outcome for a SINGLE native write call that threw: refused-before-send or missing native
- * means nothing ran; anything else (timeout, native throw) is unknown until read back.
+/** Outcome for a SINGLE native write call that threw: refused-before-send, refused by the
+ * focused-document guard, or missing native means nothing ran; anything else (timeout,
+ * native throw) is unknown until read back.
  * Multi-step operations must track their own partial progress instead of using this. */
 export function writeOutcomeForError(err: unknown): WriteOutcome {
-  return isBridgeNotSent(err) || isNativeUnavailable(err) ? 'not_attempted' : 'unknown';
+  return isBridgeNotSent(err) || isNativeUnavailable(err) || isTargetGuardRefusal(err)
+    ? 'not_attempted'
+    : 'unknown';
 }

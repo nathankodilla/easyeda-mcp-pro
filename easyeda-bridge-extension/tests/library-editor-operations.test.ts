@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { createLibraryEditorOperations } from '../src/library-editor-operations.js';
+import {
+  createLibraryEditorOperations,
+  expectedWizardCount,
+} from '../src/library-editor-operations.js';
 import { checkFocus, editorKindOf, focusMatches } from '../src/library-editor-focus.js';
 import { FOOTPRINT_PRIMITIVES } from '../src/footprint-editor-primitives.js';
 import { SYMBOL_PRIMITIVES } from '../src/symbol-editor-primitives.js';
@@ -135,6 +138,14 @@ describe('library editor focus guard', () => {
     expect(editorKindOf(FOOTPRINT_DOC)).toBe('footprint');
     expect(editorKindOf(SYMBOL_DOC)).toBe('symbol');
     expect(editorKindOf({ documentType: 3 })).toBeUndefined();
+    // Review L5: every EDMT symbol editor type maps to symbol, consistent with catalog.ts.
+    for (const documentType of [2, 17, 18, 19, 20, 21, 22, 25]) {
+      expect(editorKindOf({ documentType })).toBe('symbol');
+    }
+    for (const documentType of [31, 7, 32, 1, 12, 15]) {
+      expect(editorKindOf({ documentType })).toBeUndefined();
+    }
+    expect(focusMatches({ ...SYMBOL_DOC, documentType: 18 }, SYMBOL_TARGET as never)).toBe(true);
     const target = { kind: 'footprint' as const, uuid: 'fp1', libraryUuid: 'lib1' };
     expect(focusMatches(FOOTPRINT_DOC, target)).toBe(true);
     expect(focusMatches({ ...FOOTPRINT_DOC, parentLibraryUuid: 'lib2' }, target)).toBe(false);
@@ -492,10 +503,66 @@ describe('library editor wizard and save', () => {
       rt.natives['PCB_PrimitivePad.create'](1, '1', 0, 0);
       return true;
     };
-    expect(await rt.operations.editorApply(wizard)).toMatchObject({
+    // Chip fixes no pad count in its params: applied, but never verified.
+    const chip = (await rt.operations.editorApply(wizard)) as Record<string, unknown>;
+    expect(chip).toMatchObject({
+      writeOutcome: 'applied',
+      verified: false,
+      expectedCount: null,
+      counts: { before: 0, after: 1 },
+    });
+    expect((chip.errors as string[])[0]).toMatch(/^COUNT_UNVERIFIED/);
+  });
+
+  function padsWizard(rt: ReturnType<typeof makeRuntime>, pads: number) {
+    rt.natives['LIB_Footprint.generateFootprintByWizard'] = () => {
+      rt.store.get('PCB_PrimitivePad')!.clear();
+      for (let i = 1; i <= pads; i += 1) rt.natives['PCB_PrimitivePad.create'](1, String(i), 0, 0);
+      return true;
+    };
+  }
+
+  it('verifies a wizard only when the pad count equals the count derived from params', async () => {
+    const rt = makeRuntime();
+    const dip = { ...FOOTPRINT_TARGET, operation: 'wizard', params: { type: 'DIP', pins: 8 } };
+    padsWizard(rt, 8);
+    expect(await rt.operations.editorApply(dip)).toMatchObject({
       writeOutcome: 'applied',
       verified: true,
-      counts: { before: 0, after: 1 },
+      expectedCount: 8,
+      counts: { before: 0, after: 8 },
+      errors: [],
+    });
+    padsWizard(rt, 7);
+    const short = (await rt.operations.editorApply(dip)) as Record<string, unknown>;
+    expect(short).toMatchObject({ writeOutcome: 'applied', verified: false, expectedCount: 8 });
+    expect((short.errors as string[])[0]).toMatch(/^READ_BACK_MISMATCH: 7 .* expected 8/);
+  });
+
+  it('verifies a symbol wizard against the summed side pin counts', async () => {
+    const rt = makeRuntime(SYMBOL_DOC);
+    const qfp = {
+      ...SYMBOL_TARGET,
+      operation: 'wizard',
+      params: { type: 'QFP', pinsOnLeft: 2, pinsOnRight: 2, pinsOnTop: 1, pinsOnBottom: 1 },
+    };
+    const pinsWizard = (pins: number) => {
+      rt.natives['LIB_Symbol.generateSymbolByWizard'] = () => {
+        rt.store.get('SCH_PrimitivePin')!.clear();
+        for (let i = 1; i <= pins; i += 1) rt.natives['SCH_PrimitivePin.create'](0, 0, String(i));
+        return true;
+      };
+    };
+    pinsWizard(6);
+    expect(await rt.operations.editorApply(qfp)).toMatchObject({
+      writeOutcome: 'applied',
+      verified: true,
+      expectedCount: 6,
+    });
+    pinsWizard(5);
+    expect(await rt.operations.editorApply(qfp)).toMatchObject({
+      writeOutcome: 'applied',
+      verified: false,
     });
   });
 
@@ -553,6 +620,36 @@ describe('library editor wizard and save', () => {
     expect(result).toMatchObject({ writeOutcome: 'not_attempted' });
     expect((result as { errors: string[] }).errors[0]).toMatch(/FOCUS_UNAVAILABLE/);
     expect(rt.calls('PCB_Document.save')).toHaveLength(0);
+  });
+});
+
+describe('expectedWizardCount', () => {
+  it.each([
+    ['footprint', { type: 'DIP', pins: 14 }, 14],
+    ['footprint', { type: 'SOT23', pins: 5 }, 5],
+    ['footprint', { type: 'BGA', rowsPins: 4, columnsPins: 6 }, 24],
+    ['footprint', { type: 'Header-H', rowsPins: 2, columnsPins: 10 }, 20],
+    ['footprint', { type: 'Header-V', rowsPins: 1, columnsPins: 3 }, 3],
+    ['footprint', { type: 'SOIC_SOP', pins: 8, thermalPad: false }, 8],
+    ['symbol', { type: 'DIP', pinsOnLeft: 4, pinsOnRight: 4 }, 8],
+    ['symbol', { type: 'QFP', pinsOnLeft: 1, pinsOnRight: 2, pinsOnTop: 3, pinsOnBottom: 4 }, 10],
+    ['symbol', { type: 'SIP', pinsOnLeft: 7 }, 7],
+  ] as const)('%s %o -> %d', (kind, params, expected) => {
+    expect(expectedWizardCount(kind, params)).toBe(expected);
+  });
+
+  it.each([
+    ['footprint', { type: 'DIP' }],
+    ['footprint', { type: 'BGA', rowsPins: 4 }],
+    ['footprint', { type: 'SOIC_SOP', pins: 8 }],
+    ['footprint', { type: 'SOIC_SOP', pins: 8, thermalPad: { thermalPadWidth: 1 } }],
+    ['footprint', { type: 'QFN', rowsPins: 4, columnsPins: 4 }],
+    ['footprint', { type: 'Chip' }],
+    ['footprint', { type: 'toString' }],
+    ['symbol', { type: 'DIP', pinsOnLeft: 4 }],
+    ['symbol', { type: 'SIP', pinsOnLeft: 1.5 }],
+  ] as const)('%s %o is not determinable', (kind, params) => {
+    expect(expectedWizardCount(kind, params as Record<string, unknown>)).toBeUndefined();
   });
 });
 

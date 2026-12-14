@@ -25,6 +25,7 @@ describe('PCB primitive tools', () => {
     registerPcbPrimitiveTools(registry);
     registerPcbWriteTools(registry, EnvSchema.parse({ NODE_ENV: 'test' }));
     calls = [];
+    focused = { uuid: 'pcb-focused', documentType: 3, parentProjectUuid: 'project-1' };
     respond = () => {
       throw new Error('unexpected bridge call');
     };
@@ -44,10 +45,17 @@ describe('PCB primitive tools', () => {
   });
 
   const PROJECT_PATH = 'DMT_Project.getCurrentProjectInfo';
+  const FOCUS_PATH = 'DMT_SelectControl.getCurrentDocumentInfo';
+  /** Focused document reported by the native focus read (pinTargetDocument). */
+  let focused: Record<string, unknown> = {
+    uuid: 'pcb-focused',
+    documentType: 3,
+    parentProjectUuid: 'project-1',
+  };
   const nativePaths = () =>
     calls
       .map((call) => String(call.params.path ?? call.method))
-      .filter((path) => path !== PROJECT_PATH);
+      .filter((path) => path !== PROJECT_PATH && path !== FOCUS_PATH);
 
   /** Respond to api.call by native path; other methods via `other`. */
   function native(
@@ -61,6 +69,9 @@ describe('PCB primitive tools', () => {
       }
       if (call.params.path === PROJECT_PATH && !handlers[PROJECT_PATH]) {
         return { result: { uuid: 'project-1' } };
+      }
+      if (call.params.path === FOCUS_PATH && !handlers[FOCUS_PATH]) {
+        return { result: focused };
       }
       const handler = handlers[String(call.params.path)];
       if (!handler) throw new Error(`unexpected ${String(call.params.path)}`);
@@ -751,6 +762,124 @@ describe('PCB primitive tools', () => {
 
       expect(result.isError).toBeFalsy();
       expect(result.structuredContent).toMatchObject({ success: true, mode: 'preview' });
+    });
+  });
+
+  describe('target document pinning (review M1)', () => {
+    const guardRefusal = () =>
+      Object.assign(new Error('Refusing api.call: expected pcb-focused, focused fp-1'), {
+        code: 'TARGET_DOCUMENT_MISMATCH',
+      });
+    const apply = { ...arcInput, mode: 'apply', confirmWrite: true };
+
+    it('refuses add_arc when a footprint editor is focused and writes nothing', async () => {
+      focused = { uuid: 'fp-1', documentType: 4, parentProjectUuid: 'project-1' };
+      native({});
+
+      const result = await registry.get('easyeda_pcb_add_arc')?.handler(context, apply);
+
+      expect(calls.map((call) => call.params.path)).toEqual([FOCUS_PATH]);
+      expect(result).toMatchObject({ success: false, writeOutcome: 'not_attempted' });
+      expect(result?.errors[0]).toContain('TARGET_DOCUMENT_MISMATCH');
+    });
+
+    it('refuses add_dimension when no document is focused', async () => {
+      focused = {};
+      native({});
+
+      const result = await registry.get('easyeda_pcb_add_dimension')?.handler(context, {
+        type: 'length',
+        coordinates: [0, 0, 0, -200, 2000, -200, 2000, 0],
+        mode: 'apply',
+        confirmWrite: true,
+      });
+
+      expect(nativePaths()).toEqual([]);
+      expect(result).toMatchObject({ writeOutcome: 'not_attempted' });
+      expect(result?.errors[0]).toContain('NO_FOCUSED_DOCUMENT');
+    });
+
+    it('pins the focused PCB on every native call of add_arc', async () => {
+      native({
+        'PCB_PrimitiveArc.getAllPrimitiveId': () => [],
+        'PCB_PrimitiveArc.create': () => ({ state: { PrimitiveId: 'arc-1' } }),
+        'PCB_PrimitiveArc.get': () => ({ state: arcState }),
+      });
+
+      const result = await registry.get('easyeda_pcb_add_arc')?.handler(context, apply);
+
+      expect(result).toMatchObject({ writeOutcome: 'applied', verified: true });
+      const pcbCalls = calls.filter((call) => call.params.path !== FOCUS_PATH);
+      expect(pcbCalls).toHaveLength(3);
+      for (const call of pcbCalls) expect(call.params.expectedPcbUuid).toBe('pcb-focused');
+    });
+
+    it('maps a focus switch refused by the extension guard on create to not_attempted', async () => {
+      native({
+        'PCB_PrimitiveArc.getAllPrimitiveId': () => [],
+        'PCB_PrimitiveArc.create': () => {
+          throw guardRefusal();
+        },
+      });
+
+      const result = await registry.get('easyeda_pcb_add_arc')?.handler(context, apply);
+
+      expect(nativePaths()).toEqual([
+        'PCB_PrimitiveArc.getAllPrimitiveId',
+        'PCB_PrimitiveArc.create',
+      ]);
+      expect(result).toMatchObject({ writeOutcome: 'not_attempted', verified: false });
+    });
+
+    it('carries the pinned PCB on the place_component pre-read, create and read-back', async () => {
+      const existing = { primitiveId: 'c-old', x: 0, y: 0, layer: 1, rotation: 0 };
+      const placed = { primitiveId: 'c-new', x: 1000, y: 2000, layer: 1, rotation: 90 };
+      let listed = 0;
+      native(
+        {
+          'LIB_Device.get': () => ({ uuid: 'dev-1', libraryUuid: 'lib-1' }),
+          'PCB_PrimitiveComponent.create': () => ({ state: { PrimitiveId: 'c-new' } }),
+        },
+        () => {
+          listed += 1;
+          const items = listed === 1 ? [existing] : [existing, placed];
+          return { total: items.length, items };
+        },
+      );
+
+      const result = await registry.get('easyeda_pcb_place_component')?.handler(context, {
+        component: { libraryUuid: 'lib-1', uuid: 'dev-1' },
+        x: 1000,
+        y: 2000,
+        rotation: 90,
+        mode: 'apply',
+        confirmWrite: true,
+      });
+
+      expect(result).toMatchObject({ writeOutcome: 'applied', verified: true });
+      const pinnedCalls = calls.filter(
+        (call) =>
+          call.method === 'pcb.listComponents' ||
+          call.params.path === 'PCB_PrimitiveComponent.create',
+      );
+      expect(pinnedCalls).toHaveLength(3);
+      for (const call of pinnedCalls) expect(call.params.expectedPcbUuid).toBe('pcb-focused');
+    });
+
+    it('refuses place_component in a symbol editor before any PCB read', async () => {
+      focused = { uuid: 'sym-1', documentType: 2, parentProjectUuid: 'project-1' };
+      native({ 'LIB_Device.get': () => ({ uuid: 'dev-1', libraryUuid: 'lib-1' }) });
+
+      const result = await registry.get('easyeda_pcb_place_component')?.handler(context, {
+        component: { libraryUuid: 'lib-1', uuid: 'dev-1' },
+        x: 1000,
+        y: 2000,
+        mode: 'apply',
+        confirmWrite: true,
+      });
+
+      expect(nativePaths()).toEqual(['LIB_Device.get']);
+      expect(result).toMatchObject({ writeOutcome: 'not_attempted' });
     });
   });
 });

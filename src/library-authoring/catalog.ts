@@ -58,8 +58,13 @@ export const KIND_CLASS: Readonly<Record<ItemKind, string>> = {
 
 /** Editor document types for library items (IDMT_EditorDocumentItem.documentType). */
 export const FOOTPRINT_DOCUMENT_TYPE = 4;
-/** SYMBOL_COMPONENT=2 plus the other symbol documents (net flag/port, drawing, ...). */
-export const SYMBOL_DOCUMENT_TYPES: readonly number[] = [2, 17, 18, 19, 20, 21, 22, 25, 31];
+/** Symbol editor documents in EDMT_EditorDocumentType (pro-api-types 0.4.33): SYMBOL_COMPONENT=2,
+ * SYMBOL_CBB=17, NET_FLAG=18, NET_PORT=19, DRAWING=20, NON_ELECTRICAL=21,
+ * SHORT_CIRCUIT_FLAG=22, OFF_PAGE_CONNECTOR_FLAG=25. ELIB_SymbolType 31 (differential-pairs
+ * flag) has no editor document type, so a type-31 symbol is never treated as an open symbol
+ * editor (open_in_editor stays unverified; editor tools refuse). Keep in sync with
+ * SYMBOL_EDITOR_DOCUMENT_TYPES in easyeda-bridge-extension/src/library-editor-focus.ts. */
+export const SYMBOL_DOCUMENT_TYPES: readonly number[] = [2, 17, 18, 19, 20, 21, 22, 25];
 
 const writeControls = {
   mode: z.enum(['preview', 'apply']).default('preview'),
@@ -106,7 +111,8 @@ export const createFootprintInputSchema = z
 
 /** ELIB_SymbolType members (pro-api-types): COMPONENT 2, CBB_SYMBOL 17, NET_FLAG 18, NET_PORT 19,
  * DRAWING 20, NON_ELECTRICAL 21, SHORT_CIRCUIT_FLAG 22, OFF_PAGE_CONNECTOR 25,
- * DIFFERENTIAL_PAIRS_FLAG 31. */
+ * DIFFERENTIAL_PAIRS_FLAG 31. Each maps to the same EDMT editor document type except 31,
+ * which has none (see SYMBOL_DOCUMENT_TYPES); creating one is allowed, editing it is not. */
 export const SYMBOL_TYPES = [2, 17, 18, 19, 20, 21, 22, 25, 31] as const;
 const symbolTypeSchema = z
   .number()
