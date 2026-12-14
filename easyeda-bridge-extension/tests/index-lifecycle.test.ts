@@ -51,6 +51,7 @@ class HarnessSocket {
   };
 
   readonly sent: Array<Record<string, unknown>> = [];
+  readonly sentBytes: number[] = [];
   readyState = 0;
   closeCalls = 0;
   onopen: (() => void) | null = null;
@@ -83,6 +84,7 @@ class HarnessSocket {
   send(payload: string): void {
     const parsed = JSON.parse(payload) as Record<string, unknown>;
     this.sent.push(parsed);
+    this.sentBytes.push(Buffer.byteLength(payload, 'utf8'));
     if (this.url.startsWith('ws://127.0.0.1:') && parsed.type === 'handshake') {
       queueMicrotask(() => this.receive(HarnessSocket.localHello));
     }
@@ -479,6 +481,51 @@ describe('extension loader lifecycle source', () => {
       ok: true,
       result: { activeDispatcher: 'baked', methodListHash: bakedHash },
     });
+  });
+
+  it('chunks by UTF-8 bytes and keeps every frame under a small server cap', async () => {
+    const cap = 4096;
+    vi.stubGlobal('crypto', deterministicCrypto());
+    vi.stubGlobal('__MCP_DEV_HOTSWAP__', true);
+    HarnessSocket.localBehavior = 'success';
+    HarnessSocket.localHello = {
+      type: 'hello',
+      contractVersion: 1,
+      supportedProtocolVersions: ['1.0.0'],
+      hotSwapEnabled: true,
+      maxPayloadSize: cap,
+      supportsChunking: true,
+    };
+    const { extension } = await loadExtension({ withWebSocket: true });
+    await extension.connect();
+    const socket = HarnessSocket.instances[0];
+    // 1500 CJK units: under cap/2 as UTF-16 length, but 4500 UTF-8 bytes.
+    const big = '\u754c'.repeat(1500);
+    const source = `globalThis.__mcpDispatcherFactory=()=>({dispatch:async()=>'${big}',methodList:['big.test'],buildId:'big'});`;
+    await sendLocalRequest(socket, 'b', 'system.hotSwap.begin', {
+      totalChunks: 1,
+      byteLength: Buffer.byteLength(source, 'utf8'),
+      sha256: createHash('sha256').update(source).digest('hex'),
+      buildId: 'big',
+    });
+    await sendLocalRequest(socket, 'c', 'system.hotSwap.chunk', { seq: 0, data: source });
+    await sendLocalRequest(socket, 'm', 'system.hotSwap.commit');
+    const before = socket.sent.length;
+
+    socket.receive({ id: 'big-1', type: 'request', method: 'big.test', params: {} });
+    await vi.waitFor(() => expect(socket.sent.length).toBeGreaterThan(before));
+    const frames = socket.sent.slice(before);
+    expect(Math.max(...socket.sentBytes.slice(before))).toBeLessThanOrEqual(cap);
+    expect(frames.every((frame) => frame.type === 'chunk')).toBe(true);
+    const total = frames[0].total as number;
+    await vi.waitFor(() => expect(socket.sent.length - before).toBe(total));
+    const response = JSON.parse(
+      socket.sent
+        .slice(before)
+        .map((frame) => frame.data as string)
+        .join(''),
+    ) as Record<string, unknown>;
+    expect(response).toMatchObject({ id: 'big-1', ok: true, result: big });
   });
 
   it('omits unavailable editor version rather than inventing a runtime version', async () => {
