@@ -1,11 +1,1785 @@
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { z } from 'zod';
 import { type EnvConfig } from '../config/env.js';
+import {
+  NATIVE_API_CONTRACT,
+  bridgeErrorCode,
+  callNative,
+  isBridgeNotSent,
+  isBridgeTimeout,
+  isNativeUnavailable,
+  nativePrimitiveId,
+  nativeState,
+  nativeWriteEnvelope,
+  nativeWriteEnvelopeShape,
+  type NativeCallOptions,
+  type NativeWriteEnvelopeInput,
+  type NativeWriteMode,
+  type RollbackStatus,
+  type WriteOutcome,
+} from './native-call.js';
+import {
+  isTargetDocumentError,
+  pinTargetDocument,
+  pinnedNativeOptions,
+  type PinnedTargetDocument,
+} from './native-call-target.js';
+import {
+  DANGLING_GROUP_HINT,
+  isPcbCommandGroupError,
+  markDangling,
+  runInPcbCommandGroup,
+  type CommandGroupMechanism,
+  type PcbCommandGroupHandle,
+  type PcbCommandGroupRun,
+} from './pcb-command-group.js';
 import { type ToolRegistry } from './registry.js';
+import { type ToolContext, type ToolDefinition } from './types.js';
+import {
+  DELETABLE_PRIMITIVE_KINDS,
+  NETLIST_TYPES,
+  PRIMITIVE_CLASS,
+  PRIMITIVE_PROPERTY_SCHEMAS,
+  checkPadPairReadBack,
+  classifyDeletion,
+  compareEdit,
+  diffNameSets,
+  isFillLayer,
+  nameSetsEqual,
+  normalizeNetlistText,
+  normalizePadPairGroups,
+  padHoleSchema,
+  padHoleTuple,
+  padPairGroupsEqual,
+  padShapeSchema,
+  padShapeTuple,
+  pickRequestedState,
+  planPadPairStep,
+  polygonInputSchema,
+  preflightPadPair,
+  requestedStateEqual,
+  restoreProperties,
+  taggedPolygon,
+  toNativeProperties,
+  validateDeleteRequest,
+  validatePadPairRequest,
+  type DeletionStatus,
+  type EditComparison,
+  type NativeStep,
+  type NetlistType,
+  type PadPairGroup,
+  type PadPairRequest,
+  type PrimitiveEditKind,
+} from '../pcb-layout/primitive-edit-plan.js';
 
-// Stream C: pcb_edit
+/** Result depth for primitive reads: polygons and pad tuples nest 3-4 levels. */
+const READ_DEPTH = 8;
+/** Shallow depth when only primitive ids are needed. */
+const ID_DEPTH = 3;
+const SLOW_TIMEOUT_MS = 60_000;
+const NETLIST_TIMEOUT_MS = 120_000;
+const GET_CHUNK = 50;
+
+// ── shared output contract ──────────────────────────────────────────────────
+
+const planStepSchema = z.object({ path: z.string(), args: z.array(z.unknown()) });
+
+export const pcbEditOutputSchema = z.object({
+  ...nativeWriteEnvelopeShape,
+  plan: z.array(planStepSchema).describe('Native write calls this request maps to.'),
+  targetPcbUuid: z.string().optional().describe('Pinned PCB document every native call targeted.'),
+  primitiveId: z.string().optional(),
+  commandGroup: z
+    .object({
+      mechanism: z.enum(['command-group', 'external-group', 'none']),
+      groupId: z.string().optional(),
+      rollbackReason: z.string().optional(),
+    })
+    .optional(),
+  comparison: z
+    .array(
+      z.object({
+        property: z.string(),
+        verdict: z.enum(['match', 'unchanged', 'mismatch', 'unverifiable']),
+      }),
+    )
+    .optional(),
+  deletion: z.record(z.string(), z.enum(['deleted', 'present', 'unreadable'])).optional(),
+  backup: z.object({ filePath: z.string(), sha256: z.string(), byteLength: z.number() }).optional(),
+  warnings: z.array(z.string()),
+});
+export type PcbEditOutput = z.infer<typeof pcbEditOutputSchema>;
+
+interface CommandGroupInfo {
+  mechanism: CommandGroupMechanism;
+  groupId?: string;
+  rollbackReason?: string;
+}
+
+interface OutputExtras {
+  plan: NativeStep[];
+  pinned?: PinnedTargetDocument;
+  primitiveId?: string;
+  commandGroup?: CommandGroupInfo;
+  comparison?: EditComparison;
+  deletion?: Record<string, DeletionStatus>;
+  backup?: PcbEditOutput['backup'];
+  warnings?: string[];
+}
+
+function editOutput(envelope: NativeWriteEnvelopeInput, extras: OutputExtras): PcbEditOutput {
+  return {
+    ...nativeWriteEnvelope(envelope),
+    plan: extras.plan,
+    ...(extras.pinned ? { targetPcbUuid: extras.pinned.uuid } : {}),
+    ...(extras.primitiveId !== undefined ? { primitiveId: extras.primitiveId } : {}),
+    ...(extras.commandGroup ? { commandGroup: extras.commandGroup } : {}),
+    ...(extras.comparison ? { comparison: extras.comparison.fields } : {}),
+    ...(extras.deletion ? { deletion: extras.deletion } : {}),
+    ...(extras.backup ? { backup: extras.backup } : {}),
+    warnings: extras.warnings ?? [],
+  };
+}
+
+function groupInfo(run: PcbCommandGroupRun<unknown>): CommandGroupInfo {
+  return {
+    mechanism: run.mechanism,
+    ...(run.groupId !== undefined ? { groupId: run.groupId } : {}),
+    ...(run.rollbackReason !== undefined ? { rollbackReason: run.rollbackReason } : {}),
+  };
+}
+
+// ── shared helpers ──────────────────────────────────────────────────────────
+
+export const editModeField = z
+  .enum(['preview', 'apply'])
+  .default('preview')
+  .describe('preview reads state and validates only; apply writes and needs confirmWrite=true.');
+export const editConfirmField = z
+  .literal(true)
+  .optional()
+  .describe('Must be the literal boolean true to allow mode=apply.');
+const primitiveIdField = z.string().trim().min(1).max(128).describe('Native primitive id.');
+
+export const CONFIRM_REQUIRED = 'CONFIRM_WRITE_REQUIRED: mode=apply needs confirmWrite=true.';
+
+export function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Stable "CODE: message" string for a bridge/native failure. */
+export function describeEditError(err: unknown, where: string): string {
+  if (isTargetDocumentError(err)) return err.message;
+  if (isNativeUnavailable(err)) {
+    return `NATIVE_API_UNAVAILABLE: ${where} is not available in this EasyEDA runtime or extension build. ${errorText(err)}`;
+  }
+  if (isBridgeNotSent(err)) {
+    return `BRIDGE_NOT_SENT: ${errorText(err)} The request did not reach EasyEDA.`;
+  }
+  if (isBridgeTimeout(err)) {
+    return `BRIDGE_TIMEOUT: ${where} timed out; the native outcome is unknown. It was not retried.`;
+  }
+  const code = bridgeErrorCode(err);
+  return `${code ?? 'NATIVE_CALL_FAILED'}: ${where}: ${errorText(err)}`;
+}
+
+function issuesText(error: z.ZodError): string {
+  return `INVALID_INPUT: ${error.issues
+    .map((issue) => `${issue.path.join('.') || 'input'}: ${issue.message}`)
+    .join('; ')}`;
+}
+
+function rawMode(raw: unknown): NativeWriteMode {
+  return typeof raw === 'object' && raw !== null && (raw as { mode?: unknown }).mode === 'apply'
+    ? 'apply'
+    : 'preview';
+}
+
+export interface PinnedPcb {
+  pinned: PinnedTargetDocument;
+  opts: NativeCallOptions;
+}
+
+/** Pin the target PCB once; every later native call carries the pinned uuid. */
+export async function pinPcb(ctx: ToolContext, raw: unknown): Promise<PinnedPcb | string> {
+  try {
+    const pinned = await pinTargetDocument(ctx, raw, 'pcb');
+    return { pinned, opts: pinnedNativeOptions(pinned, { maxDepth: READ_DEPTH }) };
+  } catch (err) {
+    return describeEditError(err, 'DMT_SelectControl.getCurrentDocumentInfo');
+  }
+}
+
+function refuse(mode: NativeWriteMode, errors: string[], extras: OutputExtras): PcbEditOutput {
+  return editOutput({ mode, writeOutcome: 'not_attempted', errors }, extras);
+}
+
+interface Prepared<T> {
+  input: T;
+  pin: PinnedPcb;
+}
+
+/** Parse, gate apply on confirmWrite, run static checks, then pin the PCB. */
+async function prepare<T extends { mode: NativeWriteMode; confirmWrite?: true }>(
+  ctx: ToolContext,
+  raw: unknown,
+  schema: z.ZodType<T>,
+  staticChecks: (input: T) => string[] = () => [],
+): Promise<Prepared<T> | PcbEditOutput> {
+  const parsed = schema.safeParse(raw);
+  if (!parsed.success) return refuse(rawMode(raw), [issuesText(parsed.error)], { plan: [] });
+  const input = parsed.data;
+  const problems = staticChecks(input);
+  if (input.mode === 'apply' && input.confirmWrite !== true) problems.push(CONFIRM_REQUIRED);
+  if (problems.length > 0) return refuse(input.mode, problems, { plan: [] });
+  const pin = await pinPcb(ctx, raw);
+  if (typeof pin === 'string') return refuse(input.mode, [pin], { plan: [] });
+  return { input, pin };
+}
+
+function isPrepared<T>(value: Prepared<T> | PcbEditOutput): value is Prepared<T> {
+  return 'pin' in value;
+}
+
+function invalidResult(where: string): Error {
+  return Object.assign(new Error(`${where} returned an unexpected shape.`), {
+    code: 'NATIVE_RESULT_INVALID',
+  });
+}
+
+async function readState(
+  ctx: ToolContext,
+  cls: string,
+  id: string,
+  opts: NativeCallOptions,
+): Promise<{ state?: Record<string, unknown>; error?: string }> {
+  try {
+    const state = nativeState(await callNative(ctx, `${cls}.get`, [id], opts));
+    return state
+      ? { state }
+      : { error: `PRIMITIVE_UNREADABLE: ${cls}.get(${id}) returned nothing.` };
+  } catch (err) {
+    return { error: describeEditError(err, `${cls}.get`) };
+  }
+}
+
+async function readIdSet(
+  ctx: ToolContext,
+  cls: string,
+  opts: NativeCallOptions,
+): Promise<Set<string>> {
+  const where = `${cls}.getAllPrimitiveId`;
+  const ids = await callNative(ctx, where, [], { ...opts, maxDepth: ID_DEPTH });
+  if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) throw invalidResult(where);
+  return new Set(ids as string[]);
+}
+
+async function tryReadIdSet(
+  ctx: ToolContext,
+  cls: string,
+  opts: NativeCallOptions,
+): Promise<{ ids?: Set<string>; error?: string }> {
+  try {
+    return { ids: await readIdSet(ctx, cls, opts) };
+  } catch (err) {
+    return { error: describeEditError(err, `${cls}.getAllPrimitiveId`) };
+  }
+}
+
+function groupOptions(pin: PinnedPcb) {
+  return { pcbUuid: pin.pinned.uuid };
+}
+
+/** Post-state probe used after errors and rollbacks: one read, never a retry. */
+interface Probe {
+  read(): Promise<{ unchanged?: boolean; readBack: unknown; error?: string }>;
+}
+
+interface WriteStage {
+  /** Set just before the first native write call. */
+  writeSent: boolean;
+}
+
+/** Extension guard refusals raised before the native method runs. */
+const GUARD_REFUSALS = new Set([
+  'TARGET_DOCUMENT_MISMATCH',
+  'TARGET_PROJECT_MISMATCH',
+  'CONTEXT_UNAVAILABLE',
+]);
+
+function writeNotSent(err: unknown): boolean {
+  const code = bridgeErrorCode(err);
+  return (
+    isBridgeNotSent(err) ||
+    isNativeUnavailable(err) ||
+    (code !== undefined && GUARD_REFUSALS.has(code))
+  );
+}
+
+/** Map an error thrown out of runInPcbCommandGroup to an honest result. */
+async function handleRunError(
+  err: unknown,
+  stage: WriteStage,
+  probe: Probe,
+  extras: OutputExtras,
+): Promise<PcbEditOutput> {
+  if (isPcbCommandGroupError(err)) {
+    const info = {
+      ...extras,
+      commandGroup: { mechanism: err.mechanism, ...(err.groupId ? { groupId: err.groupId } : {}) },
+    };
+    const message = `${err.code}: ${err.message}`;
+    if (err.writeOutcome === 'not_attempted') return refuse('apply', [message], info);
+    return probedFailure(
+      probe,
+      message,
+      err.code === 'COMMAND_GROUP_ROLLED_BACK',
+      err.rollback,
+      info,
+    );
+  }
+  if (!stage.writeSent || writeNotSent(err) || isTargetDocumentError(err)) {
+    return refuse('apply', [describeEditError(err, 'native write')], extras);
+  }
+  const timedOut = isBridgeTimeout(err);
+  return probedFailure(probe, describeEditError(err, 'native write'), !timedOut, undefined, extras);
+}
+
+/** One read-back after a failed write: not_applied only when post-state equals pre-state. */
+async function probedFailure(
+  probe: Probe,
+  message: string,
+  mayClaimNotApplied: boolean,
+  rollback: RollbackStatus | undefined,
+  extras: OutputExtras,
+): Promise<PcbEditOutput> {
+  const probed = await probe.read();
+  const unchanged = probed.unchanged === true;
+  const errors = [message, ...(probed.error ? [probed.error] : [])];
+  const effectiveRollback = rollback === 'compensated' && !unchanged ? 'partial' : rollback;
+  return editOutput(
+    {
+      mode: 'apply',
+      writeOutcome: mayClaimNotApplied && unchanged ? 'not_applied' : 'unknown',
+      readBack: probed.readBack,
+      ...(effectiveRollback !== undefined ? { rollback: effectiveRollback } : {}),
+      errors,
+    },
+    extras,
+  );
+}
+
+/** After a requested native group rollback, read back once and grade the rollback. */
+async function gradeGroupRollback(
+  run: PcbCommandGroupRun<unknown>,
+  probe: Probe,
+  reason: string,
+  extras: OutputExtras,
+): Promise<PcbEditOutput> {
+  const probed = await probe.read();
+  const undone = run.rollback === 'compensated' && probed.unchanged === true;
+  let rollback: RollbackStatus = run.rollback;
+  if (run.rollback === 'compensated' && !undone) rollback = 'partial';
+  const errors = [reason, ...(probed.error ? [probed.error] : [])];
+  if (run.rollback === 'failed')
+    errors.push(`COMMAND_GROUP_ROLLBACK_FAILED: ${DANGLING_GROUP_HINT}`);
+  return editOutput(
+    {
+      mode: 'apply',
+      writeOutcome: undone ? 'not_applied' : 'unknown',
+      readBack: probed.readBack,
+      rollback,
+      errors,
+    },
+    { ...extras, commandGroup: groupInfo(run) },
+  );
+}
+
+// ── easyeda_pcb_modify_primitive ────────────────────────────────────────────
+
+function editVariant<K extends PrimitiveEditKind>(kind: K) {
+  return z.object({
+    kind: z.literal(kind),
+    primitiveId: primitiveIdField,
+    properties: PRIMITIVE_PROPERTY_SCHEMAS[kind],
+  });
+}
+
+const editTargetSchema = z
+  .discriminatedUnion('kind', [
+    editVariant('line'),
+    editVariant('arc'),
+    editVariant('via'),
+    editVariant('string'),
+    editVariant('region'),
+    editVariant('pour'),
+    editVariant('fill'),
+    editVariant('dimension'),
+    editVariant('pad'),
+    editVariant('polyline'),
+    editVariant('component'),
+  ])
+  .describe('Primitive kind, id and the typed properties to change (mil, degrees).');
+
+export const pcbModifyPrimitiveInputSchema = z.object({
+  mode: editModeField,
+  primitive: editTargetSchema,
+  confirmWrite: editConfirmField,
+});
+type ModifyInput = z.infer<typeof pcbModifyPrimitiveInputSchema>;
+
+interface ModifyContext {
+  ctx: ToolContext;
+  pin: PinnedPcb;
+  cls: string;
+  id: string;
+  nativeProps: Record<string, unknown>;
+  keys: string[];
+  before: Record<string, unknown>;
+  stage: WriteStage;
+  extras: OutputExtras;
+}
+
+interface RestoreOutcome {
+  rollback: RollbackStatus;
+  errors: string[];
+  after?: Record<string, unknown>;
+}
+
+type ModifyResult =
+  | { status: 'not_sent'; error: unknown }
+  | { status: 'not_applied'; after: Record<string, unknown> }
+  | { status: 'applied'; after: Record<string, unknown>; comparison: EditComparison }
+  | { status: 'unacknowledged'; after: Record<string, unknown>; comparison: EditComparison }
+  | { status: 'unverified'; acknowledged: boolean; error: string }
+  | {
+      status: 'mismatch';
+      reason: string;
+      after: Record<string, unknown>;
+      comparison: EditComparison;
+      restore?: RestoreOutcome;
+    };
+
+function acknowledged(reply: unknown): boolean {
+  return nativeState(reply) !== undefined || nativePrimitiveId(reply) !== undefined;
+}
+
+function modifyProbe(mc: ModifyContext): Probe {
+  return {
+    async read() {
+      const read = await readState(mc.ctx, mc.cls, mc.id, mc.pin.opts);
+      if (!read.state)
+        return { readBack: { before: pickRequestedState(mc.keys, mc.before) }, error: read.error };
+      return {
+        unchanged: requestedStateEqual(mc.keys, mc.before, read.state),
+        readBack: {
+          before: pickRequestedState(mc.keys, mc.before),
+          after: pickRequestedState(mc.keys, read.state),
+        },
+      };
+    },
+  };
+}
+
+async function restoreSnapshot(
+  mc: ModifyContext,
+  mechanism: CommandGroupMechanism,
+): Promise<RestoreOutcome> {
+  const { properties, missing } = restoreProperties(mc.keys, mc.before);
+  const errors = missing.length
+    ? [`RESTORE_INCOMPLETE: no restorable before value for ${missing.join(', ')}.`]
+    : [];
+  try {
+    await callNative(mc.ctx, `${mc.cls}.modify`, [mc.id, properties], mc.pin.opts);
+  } catch (err) {
+    if (isBridgeTimeout(err) && mechanism === 'external-group') {
+      markDangling(mc.pin.pinned.uuid, `restore timed out: ${errorText(err)}`);
+    }
+    return { rollback: 'failed', errors: [...errors, describeEditError(err, 'restore modify')] };
+  }
+  const read = await readState(mc.ctx, mc.cls, mc.id, mc.pin.opts);
+  if (!read.state)
+    return {
+      rollback: 'failed',
+      errors: [...errors, `RESTORE_READ_BACK_FAILED: ${read.error ?? ''}`],
+    };
+  const restored = requestedStateEqual(mc.keys, mc.before, read.state);
+  if (!restored)
+    errors.push('RESTORE_MISMATCH: read-back after restore differs from the snapshot.');
+  return {
+    rollback: restored && missing.length === 0 ? 'compensated' : 'partial',
+    errors,
+    after: read.state,
+  };
+}
+
+async function undoModify(
+  mc: ModifyContext,
+  handle: PcbCommandGroupHandle,
+  reason: string,
+  after: Record<string, unknown>,
+  comparison: EditComparison,
+): Promise<ModifyResult> {
+  if (handle.requestRollback(reason)) return { status: 'mismatch', reason, after, comparison };
+  const restore = await restoreSnapshot(mc, handle.mechanism);
+  return { status: 'mismatch', reason, after, comparison, restore };
+}
+
+async function sendModify(mc: ModifyContext): Promise<{ reply: unknown } | { error: unknown }> {
+  try {
+    mc.stage.writeSent = true;
+    return {
+      reply: await callNative(mc.ctx, `${mc.cls}.modify`, [mc.id, mc.nativeProps], mc.pin.opts),
+    };
+  } catch (err) {
+    if (!writeNotSent(err)) throw err;
+    mc.stage.writeSent = false;
+    return { error: err };
+  }
+}
+
+async function modifyInGroup(
+  mc: ModifyContext,
+  handle: PcbCommandGroupHandle,
+): Promise<ModifyResult> {
+  const sent = await sendModify(mc);
+  if ('error' in sent) return { status: 'not_sent', error: sent.error };
+  const ack = acknowledged(sent.reply);
+  const read = await readState(mc.ctx, mc.cls, mc.id, mc.pin.opts);
+  if (!read.state)
+    return { status: 'unverified', acknowledged: ack, error: read.error ?? 'read-back failed' };
+  if (!ack && requestedStateEqual(mc.keys, mc.before, read.state)) {
+    return { status: 'not_applied', after: read.state };
+  }
+  const comparison = compareEdit(mc.nativeProps, mc.before, read.state);
+  if (comparison.mismatches.length === 0) {
+    return { status: ack ? 'applied' : 'unacknowledged', after: read.state, comparison };
+  }
+  const reason = `READ_BACK_MISMATCH: ${comparison.mismatches.join(', ')} did not take the requested value.`;
+  return undoModify(mc, handle, reason, read.state, comparison);
+}
+
+function readBackOf(mc: ModifyContext, after?: Record<string, unknown>) {
+  return {
+    before: pickRequestedState(mc.keys, mc.before),
+    ...(after ? { after: pickRequestedState(mc.keys, after) } : {}),
+  };
+}
+
+function unverifiableWarnings(comparison: EditComparison): string[] {
+  return comparison.unverifiable.map(
+    (property) =>
+      `UNVERIFIED_PROPERTY: ${property} changed but its read-back could not be matched exactly (possible native normalisation).`,
+  );
+}
+
+type ModifyFinalizer = (
+  mc: ModifyContext,
+  run: PcbCommandGroupRun<ModifyResult>,
+  extras: OutputExtras,
+) => Promise<PcbEditOutput> | PcbEditOutput;
+
+const MODIFY_FINALIZERS: Record<ModifyResult['status'], ModifyFinalizer> = {
+  not_sent: (_mc, run, extras) =>
+    refuse(
+      'apply',
+      [describeEditError((run.result as { error: unknown }).error, 'modify')],
+      extras,
+    ),
+  not_applied: (mc, run, extras) =>
+    editOutput(
+      {
+        mode: 'apply',
+        writeOutcome: 'not_applied',
+        readBack: readBackOf(mc, (run.result as { after: Record<string, unknown> }).after),
+        errors: ['NATIVE_UNDEFINED: modify returned no primitive and the read-back is unchanged.'],
+      },
+      extras,
+    ),
+  applied: (mc, run, extras) => {
+    const result = run.result as Extract<ModifyResult, { status: 'applied' }>;
+    return editOutput(
+      {
+        mode: 'apply',
+        writeOutcome: 'applied',
+        verified: result.comparison.unverifiable.length === 0,
+        readBack: readBackOf(mc, result.after),
+        errors: [],
+      },
+      {
+        ...extras,
+        comparison: result.comparison,
+        warnings: unverifiableWarnings(result.comparison),
+      },
+    );
+  },
+  unacknowledged: (mc, run, extras) => {
+    const result = run.result as Extract<ModifyResult, { status: 'unacknowledged' }>;
+    return editOutput(
+      {
+        mode: 'apply',
+        writeOutcome: 'unknown',
+        readBack: readBackOf(mc, result.after),
+        errors: [
+          'NATIVE_UNDEFINED: modify returned no primitive although the read-back shows the request; a native undefined is never success.',
+        ],
+      },
+      { ...extras, comparison: result.comparison },
+    );
+  },
+  unverified: (mc, run, extras) => {
+    const result = run.result as Extract<ModifyResult, { status: 'unverified' }>;
+    return editOutput(
+      {
+        mode: 'apply',
+        writeOutcome: result.acknowledged ? 'applied' : 'unknown',
+        readBack: readBackOf(mc),
+        errors: [`READ_BACK_FAILED: ${result.error}`],
+      },
+      extras,
+    );
+  },
+  mismatch: (mc, run, extras) => finalizeModifyMismatch(mc, run, extras),
+};
+
+async function finalizeModifyMismatch(
+  mc: ModifyContext,
+  run: PcbCommandGroupRun<ModifyResult>,
+  extras: OutputExtras,
+): Promise<PcbEditOutput> {
+  const result = run.result as Extract<ModifyResult, { status: 'mismatch' }>;
+  const withComparison = { ...extras, comparison: result.comparison };
+  if (!result.restore)
+    return gradeGroupRollback(run, modifyProbe(mc), result.reason, withComparison);
+  const restore = result.restore;
+  return editOutput(
+    {
+      mode: 'apply',
+      writeOutcome: restore.rollback === 'compensated' ? 'not_applied' : 'unknown',
+      readBack: {
+        ...readBackOf(mc, result.after),
+        ...(restore.after ? { restored: pickRequestedState(mc.keys, restore.after) } : {}),
+      },
+      rollback: restore.rollback,
+      errors: [result.reason, ...restore.errors],
+    },
+    withComparison,
+  );
+}
+
+async function applyModify(mc: ModifyContext): Promise<PcbEditOutput> {
+  let run: PcbCommandGroupRun<ModifyResult>;
+  try {
+    run = await runInPcbCommandGroup(
+      mc.ctx,
+      `easyeda-mcp modify ${mc.cls}`,
+      groupOptions(mc.pin),
+      (handle) => modifyInGroup(mc, handle),
+    );
+  } catch (err) {
+    return handleRunError(err, mc.stage, modifyProbe(mc), mc.extras);
+  }
+  const extras = { ...mc.extras, commandGroup: groupInfo(run) };
+  return MODIFY_FINALIZERS[run.result.status](mc, run, extras);
+}
+
+async function handleModifyPrimitive(ctx: ToolContext, raw: unknown): Promise<PcbEditOutput> {
+  const prepared = await prepare(ctx, raw, pcbModifyPrimitiveInputSchema as z.ZodType<ModifyInput>);
+  if (!isPrepared(prepared)) return prepared;
+  const { input, pin } = prepared;
+  const cls = PRIMITIVE_CLASS[input.primitive.kind];
+  const nativeProps = toNativeProperties(input.primitive.properties as Record<string, unknown>);
+  const id = input.primitive.primitiveId;
+  const extras: OutputExtras = {
+    plan: [{ path: `${cls}.modify`, args: [id, nativeProps] }],
+    pinned: pin.pinned,
+    primitiveId: id,
+  };
+  const before = await readState(ctx, cls, id, pin.opts);
+  if (!before.state) {
+    return refuse(
+      input.mode,
+      [`PRIMITIVE_NOT_FOUND: ${before.error ?? id} No write attempted.`],
+      extras,
+    );
+  }
+  const keys = Object.keys(nativeProps);
+  if (input.mode === 'preview') {
+    return editOutput(
+      {
+        mode: 'preview',
+        writeOutcome: 'not_attempted',
+        readBack: { before: pickRequestedState(keys, before.state) },
+      },
+      extras,
+    );
+  }
+  return applyModify({
+    ctx,
+    pin,
+    cls,
+    id,
+    nativeProps,
+    keys,
+    before: before.state,
+    stage: { writeSent: false },
+    extras,
+  });
+}
+
+// ── creates: easyeda_pcb_add_pad / easyeda_pcb_add_fill ─────────────────────
+
+interface CreateContext {
+  ctx: ToolContext;
+  pin: PinnedPcb;
+  cls: string;
+  args: unknown[];
+  /** Modify-option-style keys with native values to compare on read-back. */
+  expected: Record<string, unknown>;
+  beforeIds: Set<string>;
+  stage: WriteStage;
+  extras: OutputExtras;
+}
+
+type CreateResult =
+  | { status: 'not_sent'; error: unknown }
+  | { status: 'created'; id: string; after: Record<string, unknown>; comparison: EditComparison }
+  | { status: 'unverified'; id: string; error: string }
+  | { status: 'not_created' }
+  | { status: 'unidentified'; candidates?: string[]; error?: string; rolledBack: boolean }
+  | {
+      status: 'mismatch';
+      id: string;
+      reason: string;
+      comparison: EditComparison;
+      compensation?: { rollback: RollbackStatus; errors: string[] };
+    };
+
+function createProbe(cc: CreateContext): Probe {
+  return {
+    async read() {
+      const read = await tryReadIdSet(cc.ctx, cc.cls, cc.pin.opts);
+      if (!read.ids) return { readBack: {}, error: read.error };
+      const candidates = [...read.ids].filter((id) => !cc.beforeIds.has(id));
+      return {
+        unchanged: candidates.length === 0,
+        readBack: { candidatePrimitiveIds: candidates },
+      };
+    },
+  };
+}
+
+async function deleteCreated(
+  cc: CreateContext,
+  id: string,
+): Promise<{ rollback: RollbackStatus; errors: string[] }> {
+  try {
+    const reply = await callNative(cc.ctx, `${cc.cls}.delete`, [[id]], cc.pin.opts);
+    if (reply !== true)
+      return {
+        rollback: 'failed',
+        errors: [
+          `COMPENSATION_REJECTED: ${cc.cls}.delete returned ${JSON.stringify(reply) ?? 'undefined'}.`,
+        ],
+      };
+  } catch (err) {
+    return { rollback: 'failed', errors: [describeEditError(err, 'compensating delete')] };
+  }
+  const probed = await createProbe(cc).read();
+  if (probed.unchanged === true) return { rollback: 'compensated', errors: [] };
+  return {
+    rollback: 'failed',
+    errors: [`COMPENSATION_UNVERIFIED: ${probed.error ?? `${id} is still listed.`}`],
+  };
+}
+
+async function identifyWithoutId(
+  cc: CreateContext,
+  handle: PcbCommandGroupHandle,
+): Promise<CreateResult> {
+  const read = await tryReadIdSet(cc.ctx, cc.cls, cc.pin.opts);
+  if (!read.ids) return { status: 'unidentified', error: read.error, rolledBack: false };
+  const candidates = [...read.ids].filter((id) => !cc.beforeIds.has(id));
+  if (candidates.length === 0) return { status: 'not_created' };
+  const rolledBack = handle.requestRollback('NATIVE_UNDEFINED: create returned no primitive id.');
+  return { status: 'unidentified', candidates, rolledBack };
+}
+
+async function createInGroup(
+  cc: CreateContext,
+  handle: PcbCommandGroupHandle,
+): Promise<CreateResult> {
+  let reply: unknown;
+  try {
+    cc.stage.writeSent = true;
+    reply = await callNative(cc.ctx, `${cc.cls}.create`, cc.args, cc.pin.opts);
+  } catch (err) {
+    if (!writeNotSent(err)) throw err;
+    cc.stage.writeSent = false;
+    return { status: 'not_sent', error: err };
+  }
+  const id = nativePrimitiveId(reply);
+  if (!id) return identifyWithoutId(cc, handle);
+  const read = await readState(cc.ctx, cc.cls, id, cc.pin.opts);
+  if (!read.state) return { status: 'unverified', id, error: read.error ?? 'read-back failed' };
+  const comparison = compareEdit(cc.expected, undefined, read.state);
+  if (comparison.mismatches.length === 0)
+    return { status: 'created', id, after: read.state, comparison };
+  const reason = `READ_BACK_MISMATCH: ${comparison.mismatches.join(', ')} differ from the request.`;
+  if (handle.requestRollback(reason)) return { status: 'mismatch', id, reason, comparison };
+  return { status: 'mismatch', id, reason, comparison, compensation: await deleteCreated(cc, id) };
+}
+
+type CreateFinalizer = (
+  cc: CreateContext,
+  run: PcbCommandGroupRun<CreateResult>,
+  extras: OutputExtras,
+) => Promise<PcbEditOutput> | PcbEditOutput;
+
+const CREATE_FINALIZERS: Record<CreateResult['status'], CreateFinalizer> = {
+  not_sent: (_cc, run, extras) =>
+    refuse(
+      'apply',
+      [describeEditError((run.result as { error: unknown }).error, 'create')],
+      extras,
+    ),
+  created: (cc, run, extras) => {
+    const result = run.result as Extract<CreateResult, { status: 'created' }>;
+    return editOutput(
+      {
+        mode: 'apply',
+        writeOutcome: 'applied',
+        verified: result.comparison.unverifiable.length === 0,
+        readBack: pickRequestedState(Object.keys(cc.expected), result.after),
+        errors: [],
+      },
+      {
+        ...extras,
+        primitiveId: result.id,
+        comparison: result.comparison,
+        warnings: unverifiableWarnings(result.comparison),
+      },
+    );
+  },
+  unverified: (_cc, run, extras) => {
+    const result = run.result as Extract<CreateResult, { status: 'unverified' }>;
+    return editOutput(
+      { mode: 'apply', writeOutcome: 'applied', errors: [`READ_BACK_FAILED: ${result.error}`] },
+      { ...extras, primitiveId: result.id },
+    );
+  },
+  not_created: (_cc, _run, extras) =>
+    editOutput(
+      {
+        mode: 'apply',
+        writeOutcome: 'not_applied',
+        readBack: { candidatePrimitiveIds: [] },
+        errors: [
+          'NATIVE_UNDEFINED: create returned no primitive and no new primitive id appeared.',
+        ],
+      },
+      extras,
+    ),
+  unidentified: (cc, run, extras) => finalizeUnidentified(cc, run, extras),
+  mismatch: (cc, run, extras) => finalizeCreateMismatch(cc, run, extras),
+};
+
+async function finalizeUnidentified(
+  cc: CreateContext,
+  run: PcbCommandGroupRun<CreateResult>,
+  extras: OutputExtras,
+): Promise<PcbEditOutput> {
+  const result = run.result as Extract<CreateResult, { status: 'unidentified' }>;
+  const reason =
+    'NATIVE_UNDEFINED: create returned no primitive id; a native undefined is never success.';
+  if (result.rolledBack) return gradeGroupRollback(run, createProbe(cc), reason, extras);
+  return editOutput(
+    {
+      mode: 'apply',
+      writeOutcome: 'unknown',
+      readBack: { candidatePrimitiveIds: result.candidates ?? [] },
+      errors: [reason, ...(result.error ? [result.error] : [])],
+    },
+    extras,
+  );
+}
+
+async function finalizeCreateMismatch(
+  cc: CreateContext,
+  run: PcbCommandGroupRun<CreateResult>,
+  extras: OutputExtras,
+): Promise<PcbEditOutput> {
+  const result = run.result as Extract<CreateResult, { status: 'mismatch' }>;
+  const withComparison = { ...extras, primitiveId: result.id, comparison: result.comparison };
+  if (!result.compensation)
+    return gradeGroupRollback(run, createProbe(cc), result.reason, withComparison);
+  return editOutput(
+    {
+      mode: 'apply',
+      writeOutcome: result.compensation.rollback === 'compensated' ? 'not_applied' : 'unknown',
+      rollback: result.compensation.rollback,
+      errors: [result.reason, ...result.compensation.errors],
+    },
+    withComparison,
+  );
+}
+
+interface CreateSpec {
+  cls: string;
+  label: string;
+  args: unknown[];
+  expected: Record<string, unknown>;
+}
+
+async function runCreate(
+  ctx: ToolContext,
+  mode: NativeWriteMode,
+  pin: PinnedPcb,
+  spec: CreateSpec,
+): Promise<PcbEditOutput> {
+  const extras: OutputExtras = {
+    plan: [{ path: `${spec.cls}.create`, args: spec.args }],
+    pinned: pin.pinned,
+  };
+  if (mode === 'preview')
+    return editOutput({ mode: 'preview', writeOutcome: 'not_attempted' }, extras);
+  const before = await tryReadIdSet(ctx, spec.cls, pin.opts);
+  if (!before.ids)
+    return refuse(
+      'apply',
+      [`PRE_STATE_UNREADABLE: ${before.error ?? ''} No write attempted.`],
+      extras,
+    );
+  const cc: CreateContext = {
+    ctx,
+    pin,
+    cls: spec.cls,
+    args: spec.args,
+    expected: spec.expected,
+    beforeIds: before.ids,
+    stage: { writeSent: false },
+    extras,
+  };
+  let run: PcbCommandGroupRun<CreateResult>;
+  try {
+    run = await runInPcbCommandGroup(
+      ctx,
+      `easyeda-mcp ${spec.label}`,
+      groupOptions(pin),
+      (handle) => createInGroup(cc, handle),
+    );
+  } catch (err) {
+    return handleRunError(err, cc.stage, createProbe(cc), extras);
+  }
+  return CREATE_FINALIZERS[run.result.status](cc, run, { ...extras, commandGroup: groupInfo(run) });
+}
+
+// pad
+
+const PAD_LAYERS = { top: 1, bottom: 2, multi: 12 } as const;
+
+export const pcbAddPadInputSchema = z
+  .object({
+    mode: editModeField,
+    layer: z
+      .enum(['top', 'bottom', 'multi'])
+      .describe('top 1 / bottom 2 SMD pad, multi 12 for a through-hole pad or NPTH hole.'),
+    padNumber: z.string().trim().min(1).max(64).describe('Pad number label.'),
+    x: z.number().finite().describe('Centre X in native PCB mil.'),
+    y: z.number().finite().describe('Centre Y in native PCB mil.'),
+    rotation: z.number().finite().default(0).describe('Rotation in degrees.'),
+    shape: padShapeSchema.describe('Pad copper shape; rect cornerRatio is a ratio, not a radius.'),
+    net: z.string().max(255).default('').describe('Net name; empty for no net.'),
+    hole: padHoleSchema
+      .optional()
+      .describe(
+        'Drill; required for layer multi, not allowed otherwise. Slot is width then overall length.',
+      ),
+    plated: z.boolean().default(true).describe('Plated hole wall; false makes an NPTH hole.'),
+    confirmWrite: editConfirmField,
+  })
+  .refine((pad) => (pad.layer === 'multi') === (pad.hole !== undefined), {
+    message: 'hole is required for layer multi and not allowed for top or bottom.',
+  });
+type AddPadInput = z.infer<typeof pcbAddPadInputSchema>;
+
+export function padCreateSpec(input: AddPadInput): CreateSpec {
+  const layer = PAD_LAYERS[input.layer];
+  const pad = padShapeTuple(input.shape);
+  const hole = input.hole ? padHoleTuple(input.hole) : null;
+  const metallization = hole !== null && input.plated;
+  return {
+    cls: 'PCB_PrimitivePad',
+    label: 'add pad',
+    // create(layer, padNumber, x, y, rotation, pad, net, hole, holeOffsetX, holeOffsetY,
+    //        holeRotation, metallization, padType NORMAL=0) — d.ts 29256.
+    args: [
+      layer,
+      input.padNumber,
+      input.x,
+      input.y,
+      input.rotation,
+      pad,
+      input.net,
+      hole,
+      0,
+      0,
+      0,
+      metallization,
+      0,
+    ],
+    expected: {
+      layer,
+      padNumber: input.padNumber,
+      x: input.x,
+      y: input.y,
+      rotation: input.rotation,
+      pad,
+      net: input.net,
+      hole,
+      ...(hole !== null ? { metallization } : {}),
+    },
+  };
+}
+
+async function handleAddPad(ctx: ToolContext, raw: unknown): Promise<PcbEditOutput> {
+  const prepared = await prepare(
+    ctx,
+    raw,
+    pcbAddPadInputSchema as unknown as z.ZodType<AddPadInput>,
+  );
+  if (!isPrepared(prepared)) return prepared;
+  return runCreate(ctx, prepared.input.mode, prepared.pin, padCreateSpec(prepared.input));
+}
+
+// fill
+
+export const pcbAddFillInputSchema = z.object({
+  mode: editModeField,
+  layer: z
+    .number()
+    .int()
+    .refine(isFillLayer, { message: 'layer must be a TPCB_LayersOfFill id.' })
+    .describe(
+      'Fill layer: copper 1/2/15-44, silk/mask/paste/assembly 3-10, document 13, mechanical 14, custom 71-100, or 12 for a board cut-out.',
+    ),
+  polygon: polygonInputSchema,
+  net: z.string().max(255).default('').describe('Net name; empty for no net.'),
+  fillMode: z
+    .literal('solid')
+    .default('solid')
+    .describe(
+      'EPCB_PrimitiveFillMode SOLID = 0; mesh and inner-plane modes are reserved natively.',
+    ),
+  lineWidth: z.number().finite().positive().optional().describe('Outline width in mil.'),
+  confirmWrite: editConfirmField,
+});
+type AddFillInput = z.infer<typeof pcbAddFillInputSchema>;
+
+export function fillCreateSpec(input: AddFillInput): CreateSpec {
+  const polygon = taggedPolygon(input.polygon);
+  return {
+    cls: 'PCB_PrimitiveFill',
+    label: 'add fill',
+    // create(layer, complexPolygon, net, fillMode, lineWidth, primitiveLock) — d.ts 26861.
+    args: [input.layer, polygon, input.net, 0, input.lineWidth],
+    expected: {
+      layer: input.layer,
+      complexPolygon: polygon,
+      net: input.net,
+      fillMode: 0,
+      ...(input.lineWidth !== undefined ? { lineWidth: input.lineWidth } : {}),
+    },
+  };
+}
+
+async function handleAddFill(ctx: ToolContext, raw: unknown): Promise<PcbEditOutput> {
+  const prepared = await prepare(
+    ctx,
+    raw,
+    pcbAddFillInputSchema as unknown as z.ZodType<AddFillInput>,
+  );
+  if (!isPrepared(prepared)) return prepared;
+  return runCreate(ctx, prepared.input.mode, prepared.pin, fillCreateSpec(prepared.input));
+}
+
+// ── easyeda_pcb_delete_primitives ───────────────────────────────────────────
+
+export const pcbDeletePrimitivesInputSchema = z.object({
+  mode: editModeField,
+  kind: z
+    .enum(DELETABLE_PRIMITIVE_KINDS)
+    .describe('Primitive kind; components cannot be deleted here.'),
+  primitiveIds: z.array(primitiveIdField).min(1).max(200),
+  expectedCount: z
+    .number()
+    .int()
+    .min(1)
+    .max(200)
+    .describe('Must equal the number of primitiveIds.'),
+  confirmWrite: editConfirmField,
+});
+type DeleteInput = z.infer<typeof pcbDeletePrimitivesInputSchema>;
+
+interface DeleteContext {
+  ctx: ToolContext;
+  pin: PinnedPcb;
+  cls: string;
+  ids: string[];
+  beforeIds: Set<string>;
+  extras: OutputExtras;
+}
+
+/** Map of id → shallow state for ids a direct get still returns (undefined when unreadable). */
+async function readReturned(
+  ctx: ToolContext,
+  cls: string,
+  ids: readonly string[],
+  opts: NativeCallOptions,
+): Promise<Map<string, Record<string, unknown>> | undefined> {
+  const found = new Map<string, Record<string, unknown>>();
+  try {
+    for (let offset = 0; offset < ids.length; offset += GET_CHUNK) {
+      const chunk = ids.slice(offset, offset + GET_CHUNK);
+      const items = await callNative(ctx, `${cls}.get`, [chunk], { ...opts, maxDepth: ID_DEPTH });
+      if (!Array.isArray(items)) return undefined;
+      for (const item of items) {
+        const id = nativePrimitiveId(item);
+        if (id) found.set(id, nativeState(item) ?? {});
+      }
+    }
+  } catch {
+    return undefined;
+  }
+  return found;
+}
+
+function summarize(returned: Map<string, Record<string, unknown>> | undefined) {
+  if (!returned) return undefined;
+  return [...returned.entries()].map(([primitiveId, state]) => ({
+    primitiveId,
+    layer: state.Layer ?? null,
+    net: state.Net ?? null,
+  }));
+}
+
+function deleteOutcome(reply: unknown, failure: unknown, statuses: DeletionStatus[]): WriteOutcome {
+  const all = (status: DeletionStatus) => statuses.every((s) => s === status);
+  if (all('deleted')) return reply === true ? 'applied' : 'unknown';
+  const nativeSaidNo = failure === undefined ? reply !== true : !isBridgeTimeout(failure);
+  return all('present') && nativeSaidNo ? 'not_applied' : 'unknown';
+}
+
+function deleteErrors(
+  reply: unknown,
+  failure: unknown,
+  statuses: DeletionStatus[],
+  consistent: boolean,
+): string[] {
+  const errors: string[] = [];
+  if (failure !== undefined) errors.push(describeEditError(failure, 'delete'));
+  else if (reply !== true)
+    errors.push(`NATIVE_REJECTED: delete returned ${JSON.stringify(reply) ?? 'undefined'}.`);
+  if (statuses.includes('present'))
+    errors.push('NOT_DELETED: some primitives are still present; see deletion.');
+  if (statuses.includes('unreadable')) {
+    errors.push(
+      `READ_BACK_UNPROVEN: ${consistent ? '' : 'the id inventory was unreadable or lost unrelated ids; '}absence is not proof of deletion.`,
+    );
+  }
+  return errors;
+}
+
+async function applyDelete(dc: DeleteContext): Promise<PcbEditOutput> {
+  let reply: unknown;
+  let failure: unknown;
+  try {
+    reply = await callNative(dc.ctx, `${dc.cls}.delete`, [dc.ids], {
+      ...dc.pin.opts,
+      timeoutMs: SLOW_TIMEOUT_MS,
+    });
+  } catch (err) {
+    if (writeNotSent(err)) return refuse('apply', [describeEditError(err, 'delete')], dc.extras);
+    failure = err;
+  }
+  // One read-back, never a retry.
+  const after = await tryReadIdSet(dc.ctx, dc.cls, dc.pin.opts);
+  const returned = (await readReturned(dc.ctx, dc.cls, dc.ids, dc.pin.opts)) ?? new Map();
+  const { statuses, inventoryConsistent } = classifyDeletion(
+    dc.ids,
+    dc.beforeIds,
+    after.ids,
+    new Set(returned.keys()),
+  );
+  const values = Object.values(statuses);
+  const outcome = deleteOutcome(reply, failure, values);
+  return editOutput(
+    {
+      mode: 'apply',
+      writeOutcome: outcome,
+      verified: outcome === 'applied',
+      readBack: { nativeResult: reply ?? null, inventoryConsistent },
+      errors: [
+        ...deleteErrors(reply, failure, values, inventoryConsistent),
+        ...(after.error ? [after.error] : []),
+      ],
+    },
+    { ...dc.extras, deletion: statuses },
+  );
+}
+
+async function handleDeletePrimitives(ctx: ToolContext, raw: unknown): Promise<PcbEditOutput> {
+  const prepared = await prepare(
+    ctx,
+    raw,
+    pcbDeletePrimitivesInputSchema as z.ZodType<DeleteInput>,
+    (input) => validateDeleteRequest(input.primitiveIds, input.expectedCount),
+  );
+  if (!isPrepared(prepared)) return prepared;
+  const { input, pin } = prepared;
+  const cls = PRIMITIVE_CLASS[input.kind];
+  const extras: OutputExtras = {
+    plan: [{ path: `${cls}.delete`, args: [input.primitiveIds] }],
+    pinned: pin.pinned,
+  };
+  const before = await tryReadIdSet(ctx, cls, pin.opts);
+  if (!before.ids)
+    return refuse(
+      input.mode,
+      [`PRE_STATE_UNREADABLE: ${before.error ?? ''} No write attempted.`],
+      extras,
+    );
+  const beforeIds = before.ids;
+  const missing = input.primitiveIds.filter((id) => !beforeIds.has(id));
+  const summary = summarize(await readReturned(ctx, cls, input.primitiveIds, pin.opts));
+  if (missing.length > 0) {
+    return refuse(
+      input.mode,
+      [
+        `PRIMITIVE_NOT_FOUND: ${missing.join(', ')} not listed by ${cls}.getAllPrimitiveId (footprint-internal primitives are never listed). No write attempted.`,
+      ],
+      extras,
+    );
+  }
+  if (input.mode === 'preview') {
+    return editOutput(
+      { mode: 'preview', writeOutcome: 'not_attempted', readBack: { resolved: summary ?? null } },
+      extras,
+    );
+  }
+  return applyDelete({ ctx, pin, cls, ids: input.primitiveIds, beforeIds, extras });
+}
+
+// ── easyeda_pcb_manage_pad_pair_group ───────────────────────────────────────
+
+const padRef = z.string().trim().min(1).max(128);
+export const pcbPadPairGroupInputSchema = z.object({
+  mode: editModeField,
+  action: z.enum(['create', 'delete', 'rename', 'add_pairs', 'remove_pairs']),
+  name: z.string().trim().min(1).max(128).describe('Existing group name (new name for create).'),
+  newName: z.string().trim().min(1).max(128).optional().describe('Required for rename.'),
+  pairs: z
+    .array(z.tuple([padRef, padRef]))
+    .max(500)
+    .optional()
+    .describe('Pad pairs: free pad primitive ids or designator:padNumber, e.g. R1:1.'),
+  confirmWrite: editConfirmField,
+});
+type PadPairInput = z.infer<typeof pcbPadPairGroupInputSchema>;
+
+const PAD_PAIR_GETTER = 'PCB_Drc.getAllPadPairGroups';
+
+/** Groups, or 'no-getter' when the runtime lacks the getter. Throws on other failures. */
+async function readPadPairGroups(
+  ctx: ToolContext,
+  opts: NativeCallOptions,
+): Promise<PadPairGroup[] | 'no-getter'> {
+  let raw: unknown;
+  try {
+    raw = await callNative(ctx, PAD_PAIR_GETTER, [], opts);
+  } catch (err) {
+    if (isNativeUnavailable(err)) return 'no-getter';
+    throw err;
+  }
+  const groups = normalizePadPairGroups(raw);
+  if (!groups) throw invalidResult(PAD_PAIR_GETTER);
+  return groups;
+}
+
+async function tryReadPadPairGroups(ctx: ToolContext, opts: NativeCallOptions) {
+  try {
+    return { groups: await readPadPairGroups(ctx, opts) };
+  } catch (err) {
+    return { error: describeEditError(err, PAD_PAIR_GETTER) };
+  }
+}
+
+interface PadPairContext {
+  ctx: ToolContext;
+  pin: PinnedPcb;
+  req: PadPairRequest;
+  step: NativeStep;
+  before: PadPairGroup[] | 'no-getter';
+  extras: OutputExtras;
+}
+
+function padPairSuccess(
+  pc: PadPairContext,
+  after: { groups?: PadPairGroup[] | 'no-getter'; error?: string },
+): PcbEditOutput {
+  if (pc.before === 'no-getter' || after.groups === undefined || after.groups === 'no-getter') {
+    const reason =
+      after.error ??
+      'NO_GETTER: PCB_Drc.getAllPadPairGroups is unavailable; the write is unverified.';
+    return editOutput(
+      { mode: 'apply', writeOutcome: 'applied', verified: false, errors: [reason] },
+      pc.extras,
+    );
+  }
+  const problems = checkPadPairReadBack(pc.req, pc.before, after.groups);
+  return editOutput(
+    {
+      mode: 'apply',
+      writeOutcome: problems.length === 0 ? 'applied' : 'unknown',
+      verified: problems.length === 0,
+      readBack: { before: pc.before, after: after.groups },
+      errors: problems.map((p) => `READ_BACK_MISMATCH: ${p}`),
+    },
+    pc.extras,
+  );
+}
+
+function padPairFailure(
+  pc: PadPairContext,
+  message: string,
+  mayClaimNotApplied: boolean,
+  after: { groups?: PadPairGroup[] | 'no-getter'; error?: string },
+): PcbEditOutput {
+  const readable = Array.isArray(after.groups) && Array.isArray(pc.before);
+  const unchanged =
+    readable && padPairGroupsEqual(pc.before as PadPairGroup[], after.groups as PadPairGroup[]);
+  return editOutput(
+    {
+      mode: 'apply',
+      writeOutcome: mayClaimNotApplied && unchanged ? 'not_applied' : 'unknown',
+      ...(readable ? { readBack: { before: pc.before, after: after.groups } } : {}),
+      errors: [message, ...(after.error ? [after.error] : [])],
+    },
+    pc.extras,
+  );
+}
+
+async function applyPadPair(pc: PadPairContext): Promise<PcbEditOutput> {
+  let reply: unknown;
+  try {
+    reply = await callNative(pc.ctx, pc.step.path, pc.step.args, pc.pin.opts);
+  } catch (err) {
+    if (writeNotSent(err))
+      return refuse('apply', [describeEditError(err, pc.step.path)], pc.extras);
+    const after = await tryReadPadPairGroups(pc.ctx, pc.pin.opts);
+    return padPairFailure(pc, describeEditError(err, pc.step.path), !isBridgeTimeout(err), after);
+  }
+  const after = await tryReadPadPairGroups(pc.ctx, pc.pin.opts);
+  if (reply === true) return padPairSuccess(pc, after);
+  return padPairFailure(
+    pc,
+    `NATIVE_REJECTED: ${pc.step.path} returned ${JSON.stringify(reply) ?? 'undefined'}.`,
+    true,
+    after,
+  );
+}
+
+async function handlePadPairGroup(ctx: ToolContext, raw: unknown): Promise<PcbEditOutput> {
+  const prepared = await prepare(
+    ctx,
+    raw,
+    pcbPadPairGroupInputSchema as z.ZodType<PadPairInput>,
+    (input) => validatePadPairRequest(input),
+  );
+  if (!isPrepared(prepared)) return prepared;
+  const { input, pin } = prepared;
+  const req: PadPairRequest = input;
+  const step = planPadPairStep(req);
+  const extras: OutputExtras = { plan: [step], pinned: pin.pinned };
+  const before = await tryReadPadPairGroups(ctx, pin.opts);
+  if (before.groups === undefined) {
+    return refuse(
+      input.mode,
+      [`PRE_STATE_UNREADABLE: ${before.error ?? ''} No write attempted.`],
+      extras,
+    );
+  }
+  const warnings =
+    before.groups === 'no-getter'
+      ? ['NO_GETTER: pad-pair groups cannot be read; preflight and read-back are skipped.']
+      : [];
+  const problems = before.groups === 'no-getter' ? [] : preflightPadPair(req, before.groups);
+  if (problems.length > 0) return refuse(input.mode, problems, { ...extras, warnings });
+  if (input.mode === 'preview') {
+    return editOutput(
+      { mode: 'preview', writeOutcome: 'not_attempted', readBack: { before: before.groups } },
+      { ...extras, warnings },
+    );
+  }
+  return applyPadPair({
+    ctx,
+    pin,
+    req,
+    step,
+    before: before.groups,
+    extras: { ...extras, warnings },
+  });
+}
+
+// ── easyeda_pcb_import_netlist ──────────────────────────────────────────────
+
+const MAX_NETLIST_CHARS = 2 * 1024 * 1024;
+const FRAME_RESERVE_BYTES = 8 * 1024;
+const DEFAULT_MAX_PAYLOAD = 1024 * 1024;
+
+export const pcbImportNetlistInputSchema = z.object({
+  mode: editModeField,
+  netlist: z
+    .string()
+    .min(1)
+    .max(MAX_NETLIST_CHARS)
+    .describe('Netlist text, at most 2 MiB and within the bridge frame limit.'),
+  type: z
+    .enum(NETLIST_TYPES)
+    .default('EasyEDA')
+    .describe('ESYS_NetlistType of the text; the backup uses the same type.'),
+  expectedNetNames: z
+    .array(z.string().min(1).max(256))
+    .max(20_000)
+    .optional()
+    .describe('Optional net names the board must have afterwards; enables exact verification.'),
+  confirmWrite: editConfirmField,
+});
+type NetlistInput = z.infer<typeof pcbImportNetlistInputSchema>;
+
+interface NetState {
+  netlist: string;
+  nets: string[];
+}
+
+async function readNetState(
+  ctx: ToolContext,
+  type: NetlistType,
+  opts: NativeCallOptions,
+): Promise<NetState> {
+  const netlist = await callNative(ctx, 'PCB_Net.getNetlist', [type], {
+    ...opts,
+    timeoutMs: SLOW_TIMEOUT_MS,
+  });
+  if (typeof netlist !== 'string') throw invalidResult('PCB_Net.getNetlist');
+  const nets = await callNative(ctx, 'PCB_Net.getAllNetsName', [], opts);
+  if (!Array.isArray(nets) || !nets.every((n) => typeof n === 'string'))
+    throw invalidResult('PCB_Net.getAllNetsName');
+  return { netlist, nets: nets as string[] };
+}
+
+async function tryReadNetState(ctx: ToolContext, type: NetlistType, opts: NativeCallOptions) {
+  try {
+    return { state: await readNetState(ctx, type, opts) };
+  } catch (err) {
+    return { error: describeEditError(err, 'netlist read-back') };
+  }
+}
+
+function payloadLimit(ctx: ToolContext): number {
+  const configured = ctx.config.BRIDGE_MAX_PAYLOAD_SIZE;
+  return typeof configured === 'number' && configured > 0 ? configured : DEFAULT_MAX_PAYLOAD;
+}
+
+function netlistSizeProblems(ctx: ToolContext, input: NetlistInput): string[] {
+  const bytes = Buffer.byteLength(JSON.stringify(input.netlist), 'utf8');
+  const limit = payloadLimit(ctx) - FRAME_RESERVE_BYTES;
+  return bytes > limit
+    ? [
+        `NETLIST_TOO_LARGE: ${bytes} serialised bytes exceed the ${limit}-byte bridge frame budget; raise BRIDGE_MAX_PAYLOAD_SIZE.`,
+      ]
+    : [];
+}
+
+function safeName(value: string): string {
+  return value.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 12) || 'pcb';
+}
+
+/** Write the pre-import netlist into ARTIFACT_DIR (never overwrites). */
+export function writeNetlistBackup(
+  ctx: ToolContext,
+  pcbUuid: string,
+  type: NetlistType,
+  text: string,
+  now: Date = new Date(),
+): NonNullable<PcbEditOutput['backup']> {
+  const dir = path.resolve(ctx.config.artifactDir, 'netlist-backups');
+  const stamp = now.toISOString().replace(/[:.]/g, '-');
+  const filePath = path.join(
+    dir,
+    `pcb-netlist-${safeName(pcbUuid)}-${safeName(type)}-${stamp}.txt`,
+  );
+  const buffer = Buffer.from(text, 'utf8');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(filePath, buffer, { flag: 'wx' });
+  return {
+    filePath,
+    sha256: createHash('sha256').update(buffer).digest('hex'),
+    byteLength: buffer.byteLength,
+  };
+}
+
+interface NetlistContext {
+  ctx: ToolContext;
+  pin: PinnedPcb;
+  input: NetlistInput;
+  before: NetState;
+  extras: OutputExtras;
+}
+
+function netReadBack(before: NetState, after: NetState | undefined) {
+  return {
+    beforeNetCount: before.nets.length,
+    ...(after
+      ? { afterNetCount: after.nets.length, netDiff: diffNameSets(before.nets, after.nets) }
+      : {}),
+  };
+}
+
+function netlistVerification(input: NetlistInput, after: NetState): string[] {
+  if (input.expectedNetNames) {
+    if (nameSetsEqual(after.nets, input.expectedNetNames)) return [];
+    const diff = diffNameSets(input.expectedNetNames, after.nets);
+    return [
+      `READ_BACK_MISMATCH: nets missing ${diff.removed.length}, unexpected ${diff.added.length} versus expectedNetNames.`,
+    ];
+  }
+  return normalizeNetlistText(after.netlist) === normalizeNetlistText(input.netlist)
+    ? []
+    : [
+        'UNVERIFIED: the re-read netlist text differs from the input; pass expectedNetNames for an exact net check.',
+      ];
+}
+
+function netlistUnchanged(before: NetState, after: NetState | undefined): boolean {
+  return (
+    after !== undefined &&
+    normalizeNetlistText(after.netlist) === normalizeNetlistText(before.netlist) &&
+    nameSetsEqual(before.nets, after.nets)
+  );
+}
+
+async function applyNetlist(nc: NetlistContext): Promise<PcbEditOutput> {
+  let reply: unknown;
+  let failure: unknown;
+  try {
+    reply = await callNative(nc.ctx, 'PCB_Net.setNetlist', [nc.input.type, nc.input.netlist], {
+      ...nc.pin.opts,
+      timeoutMs: NETLIST_TIMEOUT_MS,
+    });
+  } catch (err) {
+    if (writeNotSent(err))
+      return refuse('apply', [describeEditError(err, 'PCB_Net.setNetlist')], nc.extras);
+    failure = err;
+  }
+  const after = await tryReadNetState(nc.ctx, nc.input.type, nc.pin.opts);
+  const readBack = netReadBack(nc.before, after.state);
+  const readErrors = after.error ? [after.error] : [];
+  if (failure === undefined && reply === true) {
+    const problems = after.state
+      ? netlistVerification(nc.input, after.state)
+      : [`READ_BACK_FAILED: ${after.error ?? ''}`];
+    return editOutput(
+      {
+        mode: 'apply',
+        writeOutcome: 'applied',
+        verified: problems.length === 0,
+        readBack,
+        errors: problems,
+      },
+      nc.extras,
+    );
+  }
+  const message =
+    failure !== undefined
+      ? describeEditError(failure, 'PCB_Net.setNetlist')
+      : `NATIVE_REJECTED: setNetlist returned ${JSON.stringify(reply) ?? 'undefined'}.`;
+  const mayClaim = failure === undefined || !isBridgeTimeout(failure);
+  return editOutput(
+    {
+      mode: 'apply',
+      writeOutcome:
+        mayClaim && netlistUnchanged(nc.before, after.state) ? 'not_applied' : 'unknown',
+      readBack,
+      errors: [message, ...readErrors],
+    },
+    nc.extras,
+  );
+}
+
+async function handleImportNetlist(ctx: ToolContext, raw: unknown): Promise<PcbEditOutput> {
+  const prepared = await prepare(
+    ctx,
+    raw,
+    pcbImportNetlistInputSchema as z.ZodType<NetlistInput>,
+    (input) => netlistSizeProblems(ctx, input),
+  );
+  if (!isPrepared(prepared)) return prepared;
+  const { input, pin } = prepared;
+  const extras: OutputExtras = {
+    plan: [
+      { path: 'PCB_Net.setNetlist', args: [input.type, `[${input.netlist.length} characters]`] },
+    ],
+    pinned: pin.pinned,
+  };
+  const before = await tryReadNetState(ctx, input.type, pin.opts);
+  if (!before.state)
+    return refuse(
+      input.mode,
+      [`PRE_STATE_UNREADABLE: ${before.error ?? ''} No backup, no write attempted.`],
+      extras,
+    );
+  if (input.mode === 'preview') {
+    return editOutput(
+      {
+        mode: 'preview',
+        writeOutcome: 'not_attempted',
+        readBack: netReadBack(before.state, undefined),
+      },
+      extras,
+    );
+  }
+  let backup: NonNullable<PcbEditOutput['backup']>;
+  try {
+    backup = writeNetlistBackup(ctx, pin.pinned.uuid, input.type, before.state.netlist);
+  } catch (err) {
+    return refuse('apply', [`BACKUP_FAILED: ${errorText(err)} No write attempted.`], extras);
+  }
+  return applyNetlist({ ctx, pin, input, before: before.state, extras: { ...extras, backup } });
+}
+
+// ── registration ────────────────────────────────────────────────────────────
+
+interface EditToolMeta {
+  name: string;
+  title: string;
+  description: string;
+  risk: 'medium' | 'high';
+  destructive: boolean;
+}
+
+export function registerEditTool<I extends z.ZodType>(
+  registry: Pick<ToolRegistry, 'register'>,
+  meta: EditToolMeta,
+  inputSchema: I,
+  outputSchema: z.ZodType,
+  handler: (ctx: ToolContext, raw: unknown) => Promise<unknown>,
+): void {
+  const definition: ToolDefinition<I, z.ZodType> = {
+    name: meta.name,
+    title: meta.title,
+    description: meta.description,
+    profile: 'full',
+    evidence: ['pro-api-types', 'inferred'],
+    risk: meta.risk,
+    sideEffect: 'design-mutation',
+    confirmWrite: true,
+    confirmationPolicy: 'apply-mode',
+    group: 'pcb-write',
+    version: '1.0.0',
+    annotations: { readOnlyHint: false, destructiveHint: meta.destructive, idempotentHint: false },
+    inputSchema,
+    outputSchema,
+    handler: (ctx, input) => handler(ctx, input),
+  };
+  registry.register(definition);
+}
+
 /** PCB primitive modify/delete, pad/fill creation, pad-pair groups and netlist import tools. */
 export function registerPcbEditTools(
-  _registry: Pick<ToolRegistry, 'register'>,
+  registry: Pick<ToolRegistry, 'register'>,
   _config?: EnvConfig,
 ): void {
-  // Tools are added by the owning implementation stream.
+  const tools: Array<
+    [EditToolMeta, z.ZodType, (ctx: ToolContext, raw: unknown) => Promise<unknown>]
+  > = [
+    [
+      {
+        name: 'easyeda_pcb_modify_primitive',
+        title: 'Modify a PCB primitive',
+        description:
+          `Preview or modify typed properties of one PCB line, arc, via, string, region, pour, fill, dimension, pad, polyline or component (${NATIVE_API_CONTRACT}). ` +
+          'Apply needs confirmWrite, runs in a command group, compares read-back and rolls back a mismatch.',
+        risk: 'medium',
+        destructive: false,
+      },
+      pcbModifyPrimitiveInputSchema,
+      handleModifyPrimitive,
+    ],
+    [
+      {
+        name: 'easyeda_pcb_delete_primitives',
+        title: 'Delete PCB primitives',
+        description:
+          'Preview or delete up to 200 listed PCB primitives of one kind (not components). Apply needs confirmWrite and expectedCount, then re-reads every id; an unreadable inventory is never reported as deleted.',
+        risk: 'high',
+        destructive: true,
+      },
+      pcbDeletePrimitivesInputSchema,
+      handleDeletePrimitives,
+    ],
+    [
+      {
+        name: 'easyeda_pcb_add_pad',
+        title: 'Add a free PCB pad or NPTH hole',
+        description:
+          'Preview or add one free PCB pad: top or bottom SMD, multi-layer plated, or a non-plated hole. Units are mil. Apply needs confirmWrite and verifies the pad by read-back, undoing it on mismatch.',
+        risk: 'medium',
+        destructive: false,
+      },
+      pcbAddPadInputSchema,
+      handleAddPad,
+    ],
+    [
+      {
+        name: 'easyeda_pcb_add_fill',
+        title: 'Add a PCB fill',
+        description:
+          'Preview or add one solid PCB fill from a polygon in mil on a copper, mask, silk, document, mechanical or custom layer, or a board cut-out on layer 12. Apply needs confirmWrite and verifies by read-back.',
+        risk: 'medium',
+        destructive: false,
+      },
+      pcbAddFillInputSchema,
+      handleAddFill,
+    ],
+    [
+      {
+        name: 'easyeda_pcb_manage_pad_pair_group',
+        title: 'Manage PCB pad-pair groups',
+        description:
+          'Preview or apply create, delete, rename, add_pairs or remove_pairs on a PCB pad-pair group. Apply needs confirmWrite and compares the group list afterwards; without a native getter the result stays unverified.',
+        risk: 'medium',
+        destructive: true,
+      },
+      pcbPadPairGroupInputSchema,
+      handlePadPairGroup,
+    ],
+    [
+      {
+        name: 'easyeda_pcb_import_netlist',
+        title: 'Import a netlist into the PCB',
+        description:
+          'Preview or replace the PCB netlist from text. Apply needs confirmWrite, first saves the current netlist to the artifact directory, then compares net names before and after. This can change or drop nets.',
+        risk: 'high',
+        destructive: true,
+      },
+      pcbImportNetlistInputSchema,
+      handleImportNetlist,
+    ],
+  ];
+  for (const [meta, schema, handler] of tools) {
+    registerEditTool(registry, meta, schema, pcbEditOutputSchema, handler);
+  }
 }
