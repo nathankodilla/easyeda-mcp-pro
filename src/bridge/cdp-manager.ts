@@ -9,6 +9,7 @@ import { isAllowedApiPath, withClassNameVariants } from './api-path-policy.js';
 import {
   CDP_API_PAGE_HELPERS,
   assertCdpApiArguments,
+  assertCdpApiPathSupported,
   cdpBinaryResultBudget,
   cdpRequestInvalid,
   clampCdpApiResultDepth,
@@ -687,6 +688,7 @@ export class CdpBridgeManager extends EventEmitter {
     if (typeof target !== 'string' || !target) {
       throw cdpRequestInvalid('api.call requires path (or legacy method/name).');
     }
+    assertCdpApiPathSupported(target);
     if (!API_PATH_RE.test(target)) {
       throw cdpRequestInvalid(`api.call path is not a dotted API identifier: ${target}`);
     }

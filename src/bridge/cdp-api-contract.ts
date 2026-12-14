@@ -21,6 +21,26 @@ export function cdpRequestInvalid(message: string): Error {
   return Object.assign(new Error(message), { code: 'BRIDGE_REQUEST_INVALID' });
 }
 
+/**
+ * Native schematic text deletion stays disabled, as in the extension's apiCall
+ * (system-api-operations.ts): neither API is enabled until a disposable-project cold-reopen
+ * test proves persistence. Same case-insensitive exact match and code; refused before
+ * sending, and UNSUPPORTED_RUNTIME classifies as not attempted.
+ */
+const BLOCKED_API_PATHS = new Set(['sch_primitivetext.delete', 'sch_sourceprimitivetext.remove']);
+
+export function assertCdpApiPathSupported(path: string): void {
+  if (!BLOCKED_API_PATHS.has(path.toLowerCase())) return;
+  throw Object.assign(
+    new Error('Native schematic text deletion is not durably verified on this runtime'),
+    {
+      code: 'UNSUPPORTED_RUNTIME',
+      suggestion:
+        'Use EasyEDA GUI Delete and Ctrl+S, then close and reopen to verify. Keep native API deletion disabled until disposable-project persistence acceptance passes.',
+    },
+  );
+}
+
 /** Same bound as the extension's clampApiResultDepth. */
 export function clampCdpApiResultDepth(depth: unknown): number {
   return Number.isInteger(depth) ? Math.max(1, Math.min(16, depth as number)) : 5;

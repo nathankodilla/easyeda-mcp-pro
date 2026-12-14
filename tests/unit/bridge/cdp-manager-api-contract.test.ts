@@ -181,3 +181,25 @@ describe('CdpBridgeManager api.call argument/result contract (codex-r2 finding 6
     expect(writeOutcomeForError(err)).toBe('not_attempted');
   });
 });
+
+describe('CdpBridgeManager api.call schematic text deletion block', () => {
+  it.each([
+    { path: 'SCH_PrimitiveText.delete' },
+    { path: 'sch_primitivetext.DELETE' },
+    { path: 'SCH_SourcePrimitiveText.remove' },
+    { method: 'sch_SourcePrimitiveText.remove' },
+  ])('refuses %o before sending as not attempted', (params) => {
+    const err = caught(() => apiCallExpression({ ...params, args: ['t1'] }));
+    expect(err).toMatchObject({
+      code: 'UNSUPPORTED_RUNTIME',
+      message: 'Native schematic text deletion is not durably verified on this runtime',
+    });
+    expect(writeOutcomeForError(err)).toBe('not_attempted');
+  });
+
+  it('still allows other schematic text methods', () => {
+    expect(() =>
+      apiCallExpression({ path: 'SCH_PrimitiveText.modify', args: ['t1', {}] }),
+    ).not.toThrow();
+  });
+});
