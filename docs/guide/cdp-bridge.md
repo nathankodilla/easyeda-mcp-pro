@@ -76,6 +76,7 @@ Raw `api.execute` access is also subject to the repository's raw-execution quara
 
 - The extension bridge is the supported default and has stronger live compatibility evidence.
 - CDP support is method-by-method; extension parity must not be assumed.
+- `api.call` follows the extension's argument and result contract: `{$polygon}` / `{$complexPolygon}` arguments are built with `PCB_MathPolygon`, primitives return their `getState_*` values under `state`, result depth is bounded, and Blob/File results return as a size-budgeted base64 `{$file}`. `{$file}` arguments are refused before anything is sent; use the extension bridge for file inputs.
 - Renderer internals can change between EasyEDA Pro releases.
 - The endpoint is local-only and is not part of the hosted or self-hosted Remote MCP transport model.
 - Live support claims belong in the [EasyEDA compatibility matrix](../reference/easyeda-compatibility.md), not in ad hoc debug notes.
