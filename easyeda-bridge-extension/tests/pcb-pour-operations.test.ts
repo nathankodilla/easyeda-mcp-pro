@@ -1,0 +1,435 @@
+import { describe, expect, it, vi } from 'vitest';
+import { createPcbPourOperations } from '../src/pcb-pour-operations.js';
+
+function bridgeError(code: string, message: string, suggestion: string, data?: unknown): Error {
+  return Object.assign(new Error(message), { code, suggestion, data });
+}
+
+const readState = (obj: unknown, key: string): unknown => {
+  const getter = (obj as Record<string, unknown> | null)?.[`getState_${key}`];
+  return typeof getter === 'function' ? (getter as () => unknown).call(obj) : undefined;
+};
+
+interface PourState {
+  id: string;
+  net: string;
+  layer: number;
+  fillMethod: string;
+  preserveSilos: boolean;
+  name: string;
+  priority: number;
+  lineWidth: number;
+  lock: boolean;
+}
+
+function pouredFake(id: string, pourId: string | undefined, layer: number, fillCount = 1) {
+  const fills = Array.from({ length: fillCount }, (_, i) => ({
+    id: `${id}-f${i}`,
+    lineWidth: 0,
+    fill: true,
+    path: { getSource: () => ['R', i, 0, 10, 10, 0, 0] },
+  }));
+  return {
+    getState_PrimitiveId: () => id,
+    getState_PourPrimitiveId: () => pourId,
+    getState_Layer: () => layer,
+    getState_PourFills: () => fills,
+  };
+}
+
+type FillMode = 'ids' | 'layer' | 'never' | 'other';
+
+interface WorldOptions {
+  rebuildByIds?: boolean;
+  rebuildByLayer?: boolean;
+  commandGroup?: boolean;
+  fill?: FillMode;
+  rollbackResult?: boolean;
+  netOverride?: string;
+  effectivePriority?: number;
+}
+
+function makeWorld(options: WorldOptions = {}) {
+  const pours = new Map<string, PourState>([
+    [
+      'p-old',
+      {
+        id: 'p-old',
+        net: 'GND',
+        layer: 1,
+        fillMethod: 'solid',
+        preserveSilos: false,
+        name: 'old',
+        priority: 0,
+        lineWidth: 10,
+        lock: false,
+      },
+    ],
+  ]);
+  let poured: Array<ReturnType<typeof pouredFake>> = [pouredFake('f-old', 'p-old', 1)];
+  let snapshot: { pours: Map<string, PourState>; poured: typeof poured } | undefined;
+  let seq = 0;
+  const instanceRebuild = vi.fn();
+  const fillMode = options.fill ?? 'ids';
+
+  const pourObject = (state: PourState) => ({
+    getState_PrimitiveId: () => state.id,
+    getState_Net: () => options.netOverride ?? state.net,
+    getState_Layer: () => state.layer,
+    getState_PourFillMethod: () => state.fillMethod,
+    getState_PreserveSilos: () => state.preserveSilos,
+    getState_PourName: () => state.name,
+    getState_PourPriority: () => state.priority,
+    getState_LineWidth: () => state.lineWidth,
+    getState_PrimitiveLock: () => state.lock,
+    rebuildCopperRegion: instanceRebuild,
+  });
+
+  const addFill = (pourId: string, layer: number) => {
+    poured = [...poured, pouredFake(`f-${pourId}`, pourId, layer)];
+  };
+
+  const pour: Record<string, unknown> = {
+    create: vi.fn(
+      async (net, layer, _polygon, fillMethod, preserveSilos, name, priority, width, lock) => {
+        seq += 1;
+        const state: PourState = {
+          id: `p-new${seq}`,
+          net: net as string,
+          layer: layer as number,
+          fillMethod: fillMethod as string,
+          preserveSilos: preserveSilos as boolean,
+          name: name as string,
+          priority: options.effectivePriority ?? (priority as number | undefined) ?? 3,
+          lineWidth: (width as number | undefined) ?? 10,
+          lock: (lock as boolean | undefined) ?? false,
+        };
+        pours.set(state.id, state);
+        return pourObject(state);
+      },
+    ),
+    get: vi.fn(async (id: string) => {
+      const state = pours.get(id);
+      return state ? pourObject(state) : undefined;
+    }),
+    getAllPrimitiveId: vi.fn(async (_net?: unknown, layer?: unknown) =>
+      [...pours.values()].filter((p) => layer === undefined || p.layer === layer).map((p) => p.id),
+    ),
+    delete: vi.fn(async (ids: string[]) => {
+      ids.forEach((id) => {
+        pours.delete(id);
+        poured = poured.filter((item) => item.getState_PourPrimitiveId() !== id);
+      });
+      return true;
+    }),
+  };
+  if (options.rebuildByIds !== false) {
+    pour.rebuildCopperRegions = vi.fn(async (ids: string[]) => {
+      if (fillMode === 'ids') ids.forEach((id) => addFill(id, pours.get(id)!.layer));
+      if (fillMode === 'other') {
+        poured = [
+          ...poured.filter((p) => p.getState_PrimitiveId() !== 'f-old'),
+          pouredFake('f-old', 'p-old', 1, 2),
+        ];
+      }
+      return [];
+    });
+  }
+  if (options.rebuildByLayer) {
+    pour.rebuildCopperRegionsByLayer = vi.fn(async (layer: number) => {
+      if (fillMode === 'layer') {
+        [...pours.values()]
+          .filter(
+            (p) => p.layer === layer && !poured.some((f) => f.getState_PourPrimitiveId() === p.id),
+          )
+          .forEach((p) => addFill(p.id, layer));
+      }
+      return [];
+    });
+  }
+  const document: Record<string, unknown> = {};
+  if (options.commandGroup !== false) {
+    document.beginCommandGroup = vi.fn(async () => {
+      snapshot = { pours: new Map(pours), poured: [...poured] };
+      return { groupId: 'g1' };
+    });
+    document.commitCommandGroup = vi.fn(async () => true);
+    document.rollbackCommandGroup = vi.fn(async () => {
+      if (options.rollbackResult === false) return false;
+      pours.clear();
+      snapshot!.pours.forEach((value, key) => pours.set(key, value));
+      poured = snapshot!.poured;
+      return true;
+    });
+  }
+  const classes: Record<string, unknown> = {
+    PCB_PrimitivePour: pour,
+    PCB_PrimitivePoured: { getAll: vi.fn(async () => poured) },
+    PCB_MathPolygon: { createPolygon: vi.fn((source: unknown) => ({ source })) },
+    PCB_Net: { getAllNetsName: vi.fn(async () => ['GND', 'VCC']) },
+    PCB_Layer: {
+      getAllLayers: vi.fn(async () => [
+        { id: 1, type: 'SIGNAL', layerStatus: 1 },
+        { id: 2, type: 'SIGNAL', layerStatus: 1 },
+      ]),
+    },
+    PCB_Document: document,
+  };
+  const operations = createPcbPourOperations({
+    callFirst: vi.fn(),
+    readFirstPath: (<T>(paths: readonly string[]) => classes[paths[0]!] as T) as never,
+    createBridgeError: bridgeError,
+    readState,
+    extractPrimitiveId: (value) => (readState(value, 'PrimitiveId') as string | undefined) ?? '',
+    requireActivePcbContext: vi.fn(async () => undefined),
+    isRecord: (v): v is Record<string, unknown> =>
+      typeof v === 'object' && v !== null && !Array.isArray(v),
+  });
+  return { operations, pour, document, pours, instanceRebuild, getPoured: () => poured };
+}
+
+const PARAMS = {
+  netName: 'GND',
+  layer: 1,
+  rectangle: { x: 0, y: 1000, width: 500, height: 300 },
+  fillMethod: 'solid',
+  preserveSilos: false,
+  pourName: 'GND top mcp-0123abcd',
+};
+
+type PourResult = Record<string, any>;
+
+describe('pcb.addPour capability matrix', () => {
+  it('rebuilds by id inside a command group and commits on attributed copper', async () => {
+    const world = makeWorld();
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.outcome).toBe('created_filled');
+    expect(result.pourId).toBe('p-new1');
+    expect(result.persisted).toBe(false);
+    expect(result.capabilities).toEqual({
+      rebuildByIds: true,
+      rebuildByLayer: false,
+      commandGroup: true,
+    });
+    expect(result.commandGroup).toEqual({
+      mechanism: 'command-group',
+      groupId: 'g1',
+      state: 'committed',
+    });
+    expect(world.pour.rebuildCopperRegions).toHaveBeenCalledWith(['p-new1']);
+    expect(world.instanceRebuild).not.toHaveBeenCalled();
+    expect(result.fill).toEqual({ pouredIds: ['f-p-new1'], fillCount: 1 });
+  });
+
+  it('falls back to by-layer rebuild without a command group', async () => {
+    const world = makeWorld({
+      rebuildByIds: false,
+      rebuildByLayer: true,
+      commandGroup: false,
+      fill: 'layer',
+    });
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.outcome).toBe('created_filled');
+    expect(result.commandGroup.mechanism).toBe('none');
+    expect(result.rebuild).toEqual([{ strategy: 'layer', returnedCount: 0, fillCount: 1 }]);
+  });
+
+  it('tries by-id then by-layer when by-id produced no copper', async () => {
+    const world = makeWorld({ rebuildByLayer: true, fill: 'layer' });
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.outcome).toBe('created_filled');
+    expect(result.rebuild.map((a: { strategy: string }) => a.strategy)).toEqual(['ids', 'layer']);
+  });
+
+  it('refuses before any write when no rebuild API exists', async () => {
+    const world = makeWorld({ rebuildByIds: false });
+    await expect(world.operations.addPour(PARAMS)).rejects.toMatchObject({
+      code: 'NATIVE_API_UNAVAILABLE',
+    });
+    expect(world.pour.create).not.toHaveBeenCalled();
+  });
+
+  it('commits an unfilled pour only with allowUnfilled', async () => {
+    const world = makeWorld({ rebuildByIds: false });
+    const result = (await world.operations.addPour({
+      ...PARAMS,
+      allowUnfilled: true,
+    })) as PourResult;
+    expect(result.outcome).toBe('created_unfilled');
+    expect(result.commandGroup.state).toBe('committed');
+    expect(world.pours.has('p-new1')).toBe(true);
+  });
+});
+
+describe('pcb.addPour verification and rollback', () => {
+  it('does not accept copper attributed to a different pour', async () => {
+    const world = makeWorld({ fill: 'other' });
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.outcome).toBe('rolled_back');
+    expect(result.rollback).toBe('compensated');
+    expect(result.collateralPourIds).toEqual(['p-old']);
+    expect(world.document.rollbackCommandGroup).toHaveBeenCalledWith('g1');
+    expect(world.pours.has('p-new1')).toBe(false);
+  });
+
+  it('compensates a no-copper pour by exact-id delete without a command group', async () => {
+    const world = makeWorld({ commandGroup: false, fill: 'never' });
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(world.pour.delete).toHaveBeenCalledWith(['p-new1']);
+    expect(result.outcome).toBe('rolled_back');
+    expect(result.rollbackReadBack).toEqual({ pourAbsent: true, layerCopperMatchesBaseline: true });
+  });
+
+  it('reports a partial rollback and latches when rollbackCommandGroup returns false', async () => {
+    const world = makeWorld({ fill: 'never', rollbackResult: false });
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(world.pour.delete).toHaveBeenCalledWith(['p-new1']);
+    expect(result.commandGroup.state).toBe('dangling');
+    expect(result.rollback).toBe('partial');
+    expect(result.outcome).toBe('unknown');
+    await expect(world.operations.addPour(PARAMS)).rejects.toMatchObject({
+      code: 'RECONCILIATION_REQUIRED',
+    });
+  });
+
+  it('uses delete compensation inside an external group and never begins or commits', async () => {
+    const world = makeWorld({ fill: 'never' });
+    const result = (await world.operations.addPour({
+      ...PARAMS,
+      commandGroup: 'external',
+    })) as PourResult;
+    expect(world.document.beginCommandGroup).not.toHaveBeenCalled();
+    expect(world.document.commitCommandGroup).not.toHaveBeenCalled();
+    expect(world.document.rollbackCommandGroup).not.toHaveBeenCalled();
+    expect(world.pour.delete).toHaveBeenCalledWith(['p-new1']);
+    expect(result.commandGroup).toEqual({ mechanism: 'external-group', state: 'external' });
+    expect(result.outcome).toBe('rolled_back');
+  });
+
+  it('rolls back when the read-back net differs', async () => {
+    const world = makeWorld({ netOverride: 'VCC' });
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.outcome).toBe('rolled_back');
+    expect(result.errors.join(' ')).toContain('net read back');
+    expect(world.pour.rebuildCopperRegions).not.toHaveBeenCalled();
+  });
+
+  it('warns on requested-vs-effective priority', async () => {
+    const exact = (await makeWorld().operations.addPour({ ...PARAMS, priority: 1 })) as PourResult;
+    expect(exact.warnings).toEqual([]);
+    const world = makeWorld({ effectivePriority: 7 });
+    const result = (await world.operations.addPour({ ...PARAMS, priority: 1 })) as PourResult;
+    expect(result.outcome).toBe('created_filled');
+    expect(result.warnings).toEqual(['priority: requested 1, effective 7.']);
+  });
+
+  it('refuses unknown nets and invalid polygons before writing', async () => {
+    const world = makeWorld();
+    await expect(world.operations.addPour({ ...PARAMS, netName: 'NOPE' })).rejects.toMatchObject({
+      code: 'NET_NOT_FOUND',
+    });
+    const bowtie = [
+      { x: 0, y: 0 },
+      { x: 100, y: 100 },
+      { x: 100, y: 0 },
+      { x: 0, y: 100 },
+    ];
+    const { rectangle: _r, ...rest } = PARAMS;
+    await expect(world.operations.addPour({ ...rest, points: bowtie })).rejects.toMatchObject({
+      code: 'GEOMETRY_INVALID',
+    });
+    expect(world.pour.create).not.toHaveBeenCalled();
+  });
+
+  it('builds a closed L polyline for polygon input', async () => {
+    const world = makeWorld();
+    const { rectangle: _r, ...rest } = PARAMS;
+    const points = [
+      { x: 0, y: 0 },
+      { x: 100, y: 0 },
+      { x: 50, y: 80 },
+    ];
+    const result = (await world.operations.addPour({ ...rest, points })) as PourResult;
+    expect(result.outcome).toBe('created_filled');
+    expect((world.pour.create as ReturnType<typeof vi.fn>).mock.calls[0]![2]).toEqual({
+      source: [0, 0, 'L', 100, 0, 50, 80, 0, 0],
+    });
+  });
+});
+
+describe('pcb.addPour latches', () => {
+  it('refuses a concurrent write while one is in progress, then latches an unverified end', async () => {
+    const world = makeWorld();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    (world.pour.getAllPrimitiveId as ReturnType<typeof vi.fn>)
+      .mockImplementationOnce(async () => ['p-old'])
+      .mockImplementationOnce(async () => {
+        await gate;
+        throw new Error('canvas busy');
+      })
+      .mockImplementation(async () => {
+        throw new Error('canvas busy');
+      });
+    const first = world.operations.addPour(PARAMS);
+    await vi.waitFor(() => expect(world.pour.create).toHaveBeenCalled());
+    await expect(world.operations.addPour(PARAMS)).rejects.toMatchObject({ code: 'POUR_BUSY' });
+    await expect(
+      world.operations.rebuildPours({ strategy: 'ids', pourIds: ['p-old'] }),
+    ).rejects.toMatchObject({
+      code: 'POUR_BUSY',
+    });
+    release();
+    const result = (await first) as PourResult;
+    expect(result.outcome).toBe('unknown');
+    await expect(world.operations.addPour(PARAMS)).rejects.toMatchObject({
+      code: 'RECONCILIATION_REQUIRED',
+    });
+  });
+});
+
+describe('pcb.rebuildPours', () => {
+  it('attributes fills per pour by PourPrimitiveId', async () => {
+    const world = makeWorld();
+    world.pours.set('p-2', {
+      id: 'p-2',
+      net: 'VCC',
+      layer: 1,
+      fillMethod: 'solid',
+      preserveSilos: false,
+      name: 'two',
+      priority: 1,
+      lineWidth: 10,
+      lock: false,
+    });
+    const result = (await world.operations.rebuildPours({
+      strategy: 'ids',
+      pourIds: ['p-old', 'p-2'],
+    })) as PourResult;
+    expect(result.complete).toBe(true);
+    expect(result.results).toEqual([
+      {
+        pourId: 'p-old',
+        status: 'rebuilt',
+        pouredIds: ['f-old', 'f-p-old'],
+        fillCount: 2,
+        changed: true,
+      },
+      { pourId: 'p-2', status: 'rebuilt', pouredIds: ['f-p-2'], fillCount: 1, changed: true },
+    ]);
+  });
+
+  it('refuses unknown pour ids and a missing layer API', async () => {
+    const world = makeWorld();
+    await expect(
+      world.operations.rebuildPours({ strategy: 'ids', pourIds: ['missing'] }),
+    ).rejects.toMatchObject({ code: 'POUR_NOT_FOUND' });
+    await expect(
+      world.operations.rebuildPours({ strategy: 'layer', layer: 1 }),
+    ).rejects.toMatchObject({
+      code: 'NATIVE_API_UNAVAILABLE',
+    });
+  });
+});

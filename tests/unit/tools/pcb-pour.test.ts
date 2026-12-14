@@ -1,0 +1,601 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ToolRegistry, handleRegisteredToolCall } from '../../../src/tools/registry.js';
+import { type ToolContext } from '../../../src/tools/types.js';
+import {
+  IMAGE_TIMEOUT_MS,
+  POUR_TIMEOUT_MS,
+  REBUILD_POURS_TIMEOUT_MS,
+  handlePcbRebuildPours,
+  registerPcbPourTools,
+} from '../../../src/tools/L1_pcb_pour.js';
+import {
+  getOpenGroup,
+  recordBegin,
+  resetPcbCommandGroupsForTests,
+} from '../../../src/tools/pcb-command-group.js';
+import {
+  MAX_IMAGE_BYTES,
+  parseImageHeader,
+  pourGeometryIssues,
+  pourPolygonSource,
+  sourceBounds,
+} from '../../../src/pcb-layout/pour-plan.js';
+
+type Call = { method: string; params: Record<string, unknown>; opts?: { timeoutMs?: number } };
+
+function timeoutError(): Error {
+  return Object.assign(new Error('Bridge request timed out'), { code: 'BRIDGE_TIMEOUT' });
+}
+
+function bridgeError(code: string, message = code): Error {
+  return Object.assign(new Error(message), { code });
+}
+
+/** Minimal PNG header (signature + IHDR) for width x height. */
+function pngBytes(width: number, height: number): Buffer {
+  const bytes = Buffer.alloc(33);
+  Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bytes, 0);
+  bytes.writeUInt32BE(13, 8);
+  bytes.write('IHDR', 12, 'latin1');
+  bytes.writeUInt32BE(width, 16);
+  bytes.writeUInt32BE(height, 20);
+  return bytes;
+}
+
+const POUR_INPUT = {
+  netName: 'GND',
+  layer: 1,
+  rectangle: { x: 0, y: 1000, width: 500, height: 300 },
+};
+
+describe('pour-plan', () => {
+  it('validates polygons and builds native sources', () => {
+    const triangle = [
+      { x: 0, y: 0 },
+      { x: 100, y: 0 },
+      { x: 50, y: 80 },
+    ];
+    expect(pourGeometryIssues({ kind: 'polygon', points: triangle })).toEqual([]);
+    expect(pourPolygonSource({ kind: 'polygon', points: triangle })).toEqual([
+      0,
+      0,
+      'L',
+      100,
+      0,
+      50,
+      80,
+      0,
+      0,
+    ]);
+    const bowtie = [
+      { x: 0, y: 0 },
+      { x: 200, y: 100 },
+      { x: 200, y: 0 },
+      { x: 0, y: 50 },
+    ];
+    expect(pourGeometryIssues({ kind: 'polygon', points: bowtie })).toEqual([
+      'polygon edges cross or touch.',
+    ]);
+    expect(sourceBounds(['R', 1, 2, 3, 4, 0, 0])).toEqual({ x: 1, y: 2, width: 3, height: 4 });
+    expect(sourceBounds([0, 0, 'L', 10, 0, 10, -5, 0, 0])).toEqual({
+      x: 0,
+      y: 0,
+      width: 10,
+      height: 5,
+    });
+  });
+
+  it('parses PNG and JPEG headers and rejects other bytes', () => {
+    expect(parseImageHeader(pngBytes(20, 10))).toEqual({
+      mimeType: 'image/png',
+      width: 20,
+      height: 10,
+    });
+    const jpeg = Buffer.from([
+      0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x30,
+      0x00, 0x40, 0x03,
+    ]);
+    expect(parseImageHeader(jpeg)).toEqual({ mimeType: 'image/jpeg', width: 64, height: 48 });
+    expect(parseImageHeader(Buffer.from('GIF89a........'))).toBeUndefined();
+    expect(parseImageHeader(pngBytes(9000, 10))).toBeUndefined();
+  });
+});
+
+describe('PCB pour and image tools', () => {
+  let registry: ToolRegistry;
+  let context: ToolContext;
+  let calls: Call[];
+  let respond: (call: Call) => unknown;
+  let artifactDir: string;
+
+  beforeEach(() => {
+    resetPcbCommandGroupsForTests();
+    registry = new ToolRegistry();
+    registerPcbPourTools(registry);
+    calls = [];
+    respond = () => {
+      throw new Error('unexpected bridge call');
+    };
+    artifactDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pour-art-'));
+    context = {
+      profile: 'full',
+      bridge: {
+        connected: true,
+        call: vi.fn(async (method: string, params: unknown, opts?: { timeoutMs?: number }) => {
+          const call = { method, params: (params ?? {}) as Record<string, unknown>, opts };
+          calls.push(call);
+          return respond(call);
+        }) as ToolContext['bridge']['call'],
+      },
+      config: { bridgeTimeoutMs: 1000, artifactDir, BRIDGE_MAX_PAYLOAD_SIZE: 1_048_576 },
+      vendors: { lcsc: null, jlcpcb: null, mouser: null, digikey: null },
+    } as unknown as ToolContext;
+  });
+
+  afterEach(() => {
+    fs.rmSync(artifactDir, { recursive: true, force: true });
+  });
+
+  /** api.call by native path (focused PCB pcb-1 in project-1), other methods via `other`. */
+  function bridge(
+    other: (call: Call) => unknown,
+    nativeHandlers: Record<string, () => unknown> = {},
+  ) {
+    respond = (call) => {
+      if (call.method !== 'api.call') return other(call);
+      const p = String(call.params.path);
+      if (nativeHandlers[p]) return { result: nativeHandlers[p]!() };
+      if (p === 'DMT_SelectControl.getCurrentDocumentInfo') {
+        return { result: { uuid: 'pcb-1', documentType: 3, parentProjectUuid: 'project-1' } };
+      }
+      if (p === 'DMT_Project.getCurrentProjectInfo') return { result: { uuid: 'project-1' } };
+      throw new Error(`unexpected ${p}`);
+    };
+  }
+
+  const pourTool = () => registry.get('easyeda_pcb_add_pour')!;
+  const imageTool = () => registry.get('easyeda_pcb_add_image')!;
+  const methods = () =>
+    calls.map((c) => (c.method === 'api.call' ? String(c.params.path) : c.method));
+
+  it('registers the pour as high risk and the image as medium risk', () => {
+    expect(pourTool()).toMatchObject({
+      profile: 'full',
+      risk: 'high',
+      confirmWrite: true,
+      confirmationPolicy: 'apply-mode',
+      sideEffect: 'design-mutation',
+      group: 'pcb-write',
+      version: '1.0.0',
+      annotations: { destructiveHint: true },
+    });
+    expect(imageTool()).toMatchObject({ risk: 'medium', group: 'pcb-write', profile: 'full' });
+  });
+
+  describe('easyeda_pcb_add_pour', () => {
+    it('previews with pcb.zonePreflight (projectId + pinned PCB) and never writes', async () => {
+      bridge((call) => {
+        expect(call.method).toBe('pcb.zonePreflight');
+        return { activePcb: true, netVerified: true, layerVerified: true, boardGeometry: null };
+      });
+      const result = await pourTool().handler(context, POUR_INPUT);
+      expect(methods()).toEqual([
+        'DMT_SelectControl.getCurrentDocumentInfo',
+        'DMT_Project.getCurrentProjectInfo',
+        'pcb.zonePreflight',
+      ]);
+      expect(calls[2]!.params).toEqual({
+        netName: 'GND',
+        layer: 1,
+        rectangle: POUR_INPUT.rectangle,
+        projectId: 'project-1',
+        expectedPcbUuid: 'pcb-1',
+      });
+      expect(result).toMatchObject({
+        success: true,
+        mode: 'preview',
+        writeOutcome: 'not_attempted',
+        persisted: false,
+        plan: { path: 'PCB_PrimitivePour.create', polygonSource: ['R', 0, 1000, 500, 300, 0, 0] },
+        liveReadiness: { available: true, blockers: [] },
+      });
+    });
+
+    it('refuses invalid geometry and unconfirmed apply before any bridge call', async () => {
+      const { rectangle: _r, ...rest } = POUR_INPUT;
+      const bowtie = await pourTool().handler(context, {
+        ...rest,
+        polygon: [
+          { x: 0, y: 0 },
+          { x: 100, y: 100 },
+          { x: 100, y: 0 },
+          { x: 0, y: 100 },
+        ],
+      });
+      const unconfirmed = await pourTool().handler(context, { ...POUR_INPUT, mode: 'apply' });
+      expect(calls).toHaveLength(0);
+      expect(bowtie).toMatchObject({ writeOutcome: 'not_attempted', success: false });
+      expect(unconfirmed.errors[0]).toContain('CONFIRM_WRITE_REQUIRED');
+    });
+
+    it('applies through one pcb.addPour RPC with a nonce name and maps created_filled', async () => {
+      bridge(() => ({
+        outcome: 'created_filled',
+        pourId: 'p1',
+        persisted: false,
+        capabilities: { rebuildByIds: true, rebuildByLayer: true, commandGroup: true },
+        commandGroup: { mechanism: 'command-group', groupId: 'g1', state: 'committed' },
+        rebuild: [{ strategy: 'ids', fillCount: 1 }],
+        fill: { pouredIds: ['f1'], fillCount: 1 },
+        rollback: 'not_needed',
+        collateralPourIds: [],
+        warnings: ['priority: requested 1, effective 3.'],
+        errors: [],
+      }));
+      const result = await pourTool().handler(context, {
+        ...POUR_INPUT,
+        pourName: 'GND top',
+        priority: 1,
+        mode: 'apply',
+        confirmWrite: true,
+      });
+      expect(methods()).toEqual(['DMT_SelectControl.getCurrentDocumentInfo', 'pcb.addPour']);
+      const sent = calls[1]!;
+      expect(sent.opts).toEqual({ timeoutMs: POUR_TIMEOUT_MS });
+      expect(sent.params.expectedPcbUuid).toBe('pcb-1');
+      expect(sent.params.pourName).toMatch(/^GND top mcp-[0-9a-f]{8}$/);
+      expect(sent.params.commandGroup).toBeUndefined();
+      expect(result).toMatchObject({
+        success: true,
+        writeOutcome: 'applied',
+        verified: true,
+        outcome: 'created_filled',
+        pourId: 'p1',
+        persisted: false,
+        capabilities: { rebuildByIds: true },
+        warnings: ['priority: requested 1, effective 3.'],
+      });
+      expect(result.nonce).toBe(String(sent.params.pourName).slice(-12));
+    });
+
+    it('maps a verified rollback to not_applied and a dangling group to a tracked dangling state', async () => {
+      bridge(() => ({
+        outcome: 'rolled_back',
+        commandGroup: { mechanism: 'command-group', groupId: 'g1', state: 'rolled_back' },
+        rollback: 'compensated',
+        rollbackReadBack: { pourAbsent: true, layerCopperMatchesBaseline: true },
+        errors: ['No copper fill is attributed to the new pour.'],
+      }));
+      const rolled = await pourTool().handler(context, {
+        ...POUR_INPUT,
+        mode: 'apply',
+        confirmWrite: true,
+      });
+      expect(rolled).toMatchObject({
+        success: false,
+        writeOutcome: 'not_applied',
+        rollback: 'compensated',
+        outcome: 'rolled_back',
+      });
+
+      bridge(() => ({
+        outcome: 'unknown',
+        commandGroup: { mechanism: 'command-group', groupId: 'g1', state: 'dangling' },
+        rollback: 'partial',
+        errors: ['rollbackCommandGroup did not return true'],
+      }));
+      const dangling = await pourTool().handler(context, {
+        ...POUR_INPUT,
+        mode: 'apply',
+        confirmWrite: true,
+      });
+      expect(dangling).toMatchObject({ writeOutcome: 'unknown', rollback: 'partial' });
+      expect(getOpenGroup('pcb-1')?.state).toBe('dangling');
+      calls = [];
+      const refused = await pourTool().handler(context, {
+        ...POUR_INPUT,
+        mode: 'apply',
+        confirmWrite: true,
+      });
+      expect(methods()).toEqual(['DMT_SelectControl.getCurrentDocumentInfo']);
+      expect(refused.errors[0]).toContain('COMMAND_GROUP_DANGLING');
+    });
+
+    it('passes commandGroup external when a user group is open on the pinned PCB', async () => {
+      recordBegin('pcb-1', 'g-user', 'user batch', 'external');
+      bridge(() => ({
+        outcome: 'created_filled',
+        pourId: 'p1',
+        commandGroup: { mechanism: 'external-group', state: 'external' },
+        errors: [],
+      }));
+      await pourTool().handler(context, { ...POUR_INPUT, mode: 'apply', confirmWrite: true });
+      expect(calls[1]!.params.commandGroup).toBe('external');
+    });
+
+    it('on timeout reports unknown, reads back once by nonce and never retries', async () => {
+      let sentName = '';
+      bridge(
+        (call) => {
+          sentName = String(call.params.pourName);
+          throw timeoutError();
+        },
+        {
+          'PCB_PrimitivePour.getAll': () => [
+            {
+              state: {
+                PrimitiveId: 'p9',
+                PourName: sentName,
+                ComplexPolygon: { source: ['R', 0, 1000, 500, 300, 0, 0] },
+              },
+            },
+            { state: { PrimitiveId: 'p-other', PourName: 'other' } },
+          ],
+        },
+      );
+      const result = await pourTool().handler(context, {
+        ...POUR_INPUT,
+        mode: 'apply',
+        confirmWrite: true,
+      });
+      expect(methods()).toEqual([
+        'DMT_SelectControl.getCurrentDocumentInfo',
+        'pcb.addPour',
+        'PCB_PrimitivePour.getAll',
+      ]);
+      expect(calls[2]!.params.args).toEqual(['GND', 1]);
+      expect(result).toMatchObject({
+        success: false,
+        writeOutcome: 'unknown',
+        readBack: {
+          readable: true,
+          matches: [{ primitiveId: 'p9', pourName: sentName, geometryMatches: true }],
+        },
+      });
+      expect(result.errors.join(' ')).toContain('no automatic rollback or retry');
+    });
+
+    it('maps extension pre-write refusals to not_attempted without a read-back', async () => {
+      bridge(() => {
+        throw bridgeError('NET_NOT_FOUND', 'Net GND is not on this PCB.');
+      });
+      const result = await pourTool().handler(context, {
+        ...POUR_INPUT,
+        mode: 'apply',
+        confirmWrite: true,
+      });
+      expect(methods()).toEqual(['DMT_SelectControl.getCurrentDocumentInfo', 'pcb.addPour']);
+      expect(result).toMatchObject({ writeOutcome: 'not_attempted' });
+      expect(result.errors[0]).toContain('NET_NOT_FOUND');
+
+      bridge(() => {
+        throw bridgeError('COMMAND_GROUP_STATE_UNKNOWN');
+      });
+      await pourTool().handler(context, { ...POUR_INPUT, mode: 'apply', confirmWrite: true });
+      expect(getOpenGroup('pcb-1')?.state).toBe('dangling');
+    });
+
+    it('refuses apply when the focused document is not a PCB', async () => {
+      bridge(() => ({}), {
+        'DMT_SelectControl.getCurrentDocumentInfo': () => ({ uuid: 'sch-1', documentType: 1 }),
+      });
+      const result = await pourTool().handler(context, {
+        ...POUR_INPUT,
+        mode: 'apply',
+        confirmWrite: true,
+      });
+      expect(result).toMatchObject({ writeOutcome: 'not_attempted' });
+      expect(result.errors[0]).toContain('TARGET_DOCUMENT_MISMATCH');
+      expect(methods()).not.toContain('pcb.addPour');
+    });
+
+    it('returns schema-valid results through the registry wrapper', async () => {
+      bridge((call) =>
+        call.method === 'pcb.zonePreflight'
+          ? { activePcb: true, netVerified: false, layerVerified: true, boardGeometry: null }
+          : {
+              outcome: 'created_unfilled',
+              pourId: 'p1',
+              capabilities: { rebuildByIds: false, rebuildByLayer: false, commandGroup: false },
+              commandGroup: { mechanism: 'none', state: 'none' },
+              rollback: 'not_needed',
+              warnings: ['No copper fill is attributed to the new pour (allowUnfilled).'],
+              errors: [],
+            },
+      );
+      const preview = (await handleRegisteredToolCall(pourTool(), context, POUR_INPUT, {})) as {
+        isError?: boolean;
+        structuredContent?: Record<string, unknown>;
+      };
+      expect(preview.isError).toBeFalsy();
+      expect(preview.structuredContent).toMatchObject({
+        liveReadiness: { blockers: ['net-not-in-active-pcb'] },
+      });
+      const applied = (await handleRegisteredToolCall(
+        pourTool(),
+        context,
+        { ...POUR_INPUT, allowUnfilled: true, mode: 'apply', confirmWrite: true },
+        {},
+      )) as { isError?: boolean; structuredContent?: Record<string, unknown> };
+      expect(applied.isError).toBeFalsy();
+      expect(applied.structuredContent).toMatchObject({
+        writeOutcome: 'applied',
+        outcome: 'created_unfilled',
+        success: true,
+      });
+    });
+
+    it('requires confirmWrite through the registry wrapper', async () => {
+      const response = await handleRegisteredToolCall(
+        pourTool(),
+        context,
+        { ...POUR_INPUT, mode: 'apply' },
+        {},
+      );
+      expect(JSON.stringify(response)).toContain('CONFIRM_WRITE_REQUIRED');
+      expect(calls).toHaveLength(0);
+    });
+  });
+
+  describe('handlePcbRebuildPours', () => {
+    it('calls pcb.rebuildPours on the pinned PCB and maps per-pour results', async () => {
+      bridge(() => ({
+        strategy: 'ids',
+        complete: true,
+        capabilities: { rebuildByIds: true, rebuildByLayer: false, commandGroup: true },
+        results: [
+          { pourId: 'p1', status: 'rebuilt', fillCount: 2 },
+          { pourId: 'p2', status: 'no-copper', fillCount: 0 },
+        ],
+        collateralPourIds: [],
+      }));
+      const result = await handlePcbRebuildPours(context, {
+        strategy: 'ids',
+        pourIds: ['p1', 'p2'],
+      });
+      expect(calls[1]).toMatchObject({
+        method: 'pcb.rebuildPours',
+        params: { strategy: 'ids', pourIds: ['p1', 'p2'], expectedPcbUuid: 'pcb-1' },
+        opts: { timeoutMs: REBUILD_POURS_TIMEOUT_MS },
+      });
+      expect(result).toMatchObject({
+        success: false,
+        writeOutcome: 'applied',
+        verified: true,
+        complete: true,
+        persisted: false,
+      });
+      expect(result.results).toHaveLength(2);
+    });
+
+    it('rejects mixed strategy inputs and reports timeouts as unknown', async () => {
+      const bad = await handlePcbRebuildPours(context, { strategy: 'layer', pourIds: ['p1'] });
+      expect(bad.writeOutcome).toBe('not_attempted');
+      expect(calls).toHaveLength(0);
+      bridge(() => {
+        throw timeoutError();
+      });
+      const timedOut = await handlePcbRebuildPours(context, { strategy: 'layer', layer: 2 });
+      expect(timedOut).toMatchObject({ writeOutcome: 'unknown', success: false });
+    });
+  });
+
+  describe('easyeda_pcb_add_image', () => {
+    const png = pngBytes(20, 10);
+    const imageInput = {
+      contentBase64: png.toString('base64'),
+      fileName: 'logo.png',
+      x: 100,
+      y: 200,
+      layer: 3,
+    };
+
+    it('previews from base64 with header-derived pixel size and no bridge call', async () => {
+      const result = await imageTool().handler(context, imageInput);
+      expect(calls).toHaveLength(0);
+      expect(result).toMatchObject({
+        success: true,
+        mode: 'preview',
+        source: { mimeType: 'image/png', imageWidth: 20, imageHeight: 10, byteLength: png.length },
+      });
+    });
+
+    it('reads an ARTIFACT_DIR file and refuses traversal, wrong type and oversize', async () => {
+      fs.writeFileSync(path.join(artifactDir, 'logo.png'), png);
+      const ok = await imageTool().handler(context, { filePath: 'logo.png', x: 0, y: 0, layer: 3 });
+      expect(ok).toMatchObject({ success: true, source: { fileName: 'logo.png' } });
+      const escape = await imageTool().handler(context, {
+        filePath: '../x.png',
+        x: 0,
+        y: 0,
+        layer: 3,
+      });
+      expect(escape.errorCode).toBe('PATH_NOT_ALLOWED');
+      const gif = await imageTool().handler(context, {
+        ...imageInput,
+        contentBase64: Buffer.from('GIF89a-not-an-image').toString('base64'),
+      });
+      expect(gif.errorCode).toBe('UNSUPPORTED_IMAGE');
+      fs.writeFileSync(path.join(artifactDir, 'big.png'), Buffer.alloc(MAX_IMAGE_BYTES + 1));
+      const big = await imageTool().handler(context, { filePath: 'big.png', x: 0, y: 0, layer: 3 });
+      expect(big.errorCode).toBe('IMAGE_TOO_LARGE');
+      expect(calls).toHaveLength(0);
+    });
+
+    it('applies with an inline file ref on the pinned PCB and maps created', async () => {
+      bridge(
+        () => ({
+          outcome: 'created',
+          primitiveId: 'img-1',
+          readBack: { x: 100, y: 200, layer: 3 },
+          warnings: [],
+          persisted: false,
+          errors: [],
+        }),
+        { 'PCB_PrimitiveImage.getAllPrimitiveId': () => ['img-old'] },
+      );
+      const result = await imageTool().handler(context, {
+        ...imageInput,
+        width: 400,
+        mode: 'apply',
+        confirmWrite: true,
+      });
+      expect(methods()).toEqual([
+        'DMT_SelectControl.getCurrentDocumentInfo',
+        'PCB_PrimitiveImage.getAllPrimitiveId',
+        'pcb.addImage',
+      ]);
+      const sent = calls[2]!;
+      expect(sent.opts).toEqual({ timeoutMs: IMAGE_TIMEOUT_MS });
+      expect(sent.params).toMatchObject({
+        file: {
+          inline: {
+            base64: png.toString('base64'),
+            byteLength: png.length,
+            fileName: 'logo.png',
+            mimeType: 'image/png',
+          },
+        },
+        imageWidth: 20,
+        imageHeight: 10,
+        x: 100,
+        y: 200,
+        layer: 3,
+        width: 400,
+        expectedPcbUuid: 'pcb-1',
+      });
+      expect(result).toMatchObject({
+        success: true,
+        writeOutcome: 'applied',
+        outcome: 'created',
+        primitiveId: 'img-1',
+        persisted: false,
+      });
+    });
+
+    it('reports an unknown outcome with new candidate ids after a timeout', async () => {
+      let reads = 0;
+      bridge(
+        () => {
+          throw timeoutError();
+        },
+        {
+          'PCB_PrimitiveImage.getAllPrimitiveId': () => {
+            reads += 1;
+            return reads === 1 ? ['img-old'] : ['img-old', 'img-new'];
+          },
+        },
+      );
+      const result = await imageTool().handler(context, {
+        ...imageInput,
+        mode: 'apply',
+        confirmWrite: true,
+      });
+      expect(result).toMatchObject({ writeOutcome: 'unknown', candidateIds: ['img-new'] });
+      expect(methods().filter((m) => m === 'pcb.addImage')).toHaveLength(1);
+    });
+  });
+});
