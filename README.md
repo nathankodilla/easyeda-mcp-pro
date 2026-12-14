@@ -94,6 +94,12 @@ The `full` profile includes library, editor and PCB authoring tools. They are im
 - **Footprint and symbol editor:** open an item in the editor, add primitives or run the native wizards, then save. A save acknowledgement is not proof of persistence.
 - **3D models, documents and buses:** upload STEP, STL or OBJ models within the bridge payload limit, create schematic, PCB and board documents, and add schematic buses.
 - **PCB authoring:** place library devices or footprints, add arcs and dimensions, set the copper layer count, add custom layers, manage net classes, differential pairs and equal-length groups, fan out, and clear routing.
+- **Pours and images:** create filled copper pours (create, rebuild and verify in one call, rolled back when no copper results), rebuild existing pours by pour id or layer, and place traced PNG/JPEG images.
+- **Import, export and compare:** import project and library files (with optional Altium/DISA library conversion), export source files and extra design formats (DXF, PNG, Altium, IDX, flying probe, 3D shell, autorouter JSON and more), and compare two netlists, schematics or PCBs.
+- **PCB editing:** modify or delete primitives, add pads and fills, group writes into native command groups, manage pad-pair groups, and import a netlist after backing up the current one.
+- **Selection, view, DRC and rules:** read and change the selection, cross-probe, change PCB view state and the 3D camera, page DRC violations, and edit design rules against a baseline hash with a backup.
+- **Documents and library items:** rename, copy, delete or reorder project documents, search the library, delete, copy or rename library items, and edit footprint or symbol source against a base hash.
+- **Automation, layers and stackup:** run and poll the native autorouter and autolayout, auto-arrange schematic pages, add schematic connectors, manage layers and net colours, and edit the physical stackup.
 
 A timeout during any of these writes leaves the outcome unknown: read the design back before retrying. See the [MCP tool reference](https://oaslananka.github.io/easyeda-mcp-pro/reference/tools.html) for each tool's risk level and inputs.
 
@@ -122,9 +128,9 @@ Counts below are generated from the active registry, not copied from a release c
 | -------------- | ---------------: |
 | `core`         |               84 |
 | `pro`          |              119 |
-| `full`         |              161 |
-| `dev`          |              166 |
-| `experimental` |              169 |
+| `full`         |              190 |
+| `dev`          |              195 |
+| `experimental` |              197 |
 
 <!-- capability-counts:end -->
 
