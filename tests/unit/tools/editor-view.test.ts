@@ -441,6 +441,41 @@ describe('editor selection and view tools', () => {
       const empty = await run('easyeda_pcb_view', { action: 'set_3d_camera', camera: {} });
       expect(String((empty.errors as string[])[0])).toContain('at least one field');
     });
+    it('reads and sets the camera on a focused PCB 3D preview tab without a document guard', async () => {
+      editor.focused = { documentType: 15, uuid: 'preview-uuid', tabId: 'tab-3d' };
+      const read = await run('easyeda_pcb_view', { action: 'get_3d_camera' });
+      expect(read.result).toEqual({ camera: editor.camera });
+      expect(read.pcbUuid).toBeUndefined();
+      expect(String((read.warnings as string[])[0])).toContain('3D preview');
+      const set = await run('easyeda_pcb_view', {
+        action: 'set_3d_camera',
+        camera: { scale: 4 },
+      });
+      expect(set).toMatchObject({ writeOutcome: 'applied', verified: true });
+      expect(String((set.warnings as string[]).at(-1))).toContain('3D preview');
+      const cameraCalls = editor.calls.filter((c) => c.path.startsWith('PCB_3DPreview.'));
+      expect(cameraCalls.length).toBeGreaterThan(0);
+      for (const call of cameraCalls) expect(call.guard).toEqual({});
+    });
+
+    it('still refuses non-camera actions and explicit PCB guards on a 3D preview tab', async () => {
+      editor.focused = { documentType: 15, uuid: 'preview-uuid', tabId: 'tab-3d' };
+      const layer = await run('easyeda_pcb_view', { action: 'active_layer', layer: 2 });
+      expect(layer.writeOutcome).toBe('not_attempted');
+      expect(String((layer.errors as string[])[0])).toContain('TARGET_DOCUMENT_MISMATCH');
+      const guarded = await run('easyeda_pcb_view', {
+        action: 'get_3d_camera',
+        expectedPcbUuid: PCB,
+      });
+      expect(guarded.result).toBeUndefined();
+      expect((guarded.errors as string[]).length).toBe(1);
+      editor.focused = { documentType: 1, uuid: PAGE };
+      const page = await run('easyeda_pcb_view', { action: 'get_3d_camera' });
+      expect(String((page.errors as string[])[0])).toContain('TARGET_DOCUMENT_MISMATCH');
+      // Only the explicitly guarded call reached the camera API (and the guard refused it).
+      const cameraCalls = editor.calls.filter((c) => c.path.startsWith('PCB_3DPreview.'));
+      expect(cameraCalls.map((c) => c.guard)).toEqual([{ expectedPcbUuid: PCB }]);
+    });
   });
 
   describe('pure helpers', () => {

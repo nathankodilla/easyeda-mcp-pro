@@ -208,8 +208,7 @@ async function beginGroup(
     reply = await callNative(ctx, PCB_COMMAND_GROUP_PATHS.begin, [name], nativeOptions(opts));
   } catch (err) {
     if (isNativeUnavailable(err)) return { mechanism: 'none' };
-    const code = bridgeErrorCode(err);
-    if (isBridgeNotSent(err) || (code !== undefined && PRE_NATIVE_REFUSALS.has(code))) throw err;
+    if (isPreNativeRefusal(err)) throw err;
     throw beginStateUnknown(name, opts, `beginCommandGroup failed: ${errorText(err)}`, err);
   }
   const groupId = readGroupId(reply);
@@ -312,12 +311,43 @@ async function runUngrouped<T>(
   return { result: await fn(handle), mechanism: 'none', rollback: 'not_needed' };
 }
 
+function isPreNativeRefusal(err: unknown): boolean {
+  const code = bridgeErrorCode(err);
+  return isBridgeNotSent(err) || (code !== undefined && PRE_NATIVE_REFUSALS.has(code));
+}
+
+/**
+ * A guard refusal / not-sent error inside the group means focus moved or the bridge is gone:
+ * a rollback request would be refused the same way, so leave the group open and dangling.
+ */
+function danglingAfterRefusal(
+  groupId: string,
+  opts: PcbCommandGroupOptions,
+  err: unknown,
+): PcbCommandGroupError {
+  const reason = 'focus changed or request not sent; group still open';
+  markDangling(opts.pcbUuid, reason);
+  return new PcbCommandGroupError(
+    'COMMAND_GROUP_DANGLING',
+    `${errorText(err)} (${reason}; rollback not attempted for command group ${groupId}). ${DANGLING_GROUP_HINT}`,
+    {
+      mechanism: 'command-group',
+      groupId,
+      writeOutcome: 'unknown',
+      rollback: 'not_needed',
+      dangling: true,
+      cause: err,
+    },
+  );
+}
+
 async function failInsideGroup(
   ctx: ToolContext,
   groupId: string,
   opts: PcbCommandGroupOptions,
   err: unknown,
 ): Promise<never> {
+  if (isPreNativeRefusal(err)) throw danglingAfterRefusal(groupId, opts, err);
   if (isBridgeTimeout(err)) {
     markDangling(opts.pcbUuid, `timeout inside command group: ${errorText(err)}`);
     throw new PcbCommandGroupError(

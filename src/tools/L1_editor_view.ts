@@ -9,6 +9,7 @@ import {
   nativeEvidenceSchema,
   nativeWriteEnvelope,
   nativeWriteEnvelopeShape,
+  type NativeCallOptions,
   type WriteOutcome,
 } from './native-call.js';
 import {
@@ -109,17 +110,22 @@ export interface LocalOutcome {
   problems: string[];
 }
 
+/** Guarded native options; undefined pinned = focused PCB 3D preview (no guard exists). */
+function targetOptions(
+  pinned: PinnedTargetDocument | undefined,
+  opts: NativeCallOptions = {},
+): NativeCallOptions {
+  return pinned ? pinnedNativeOptions(pinned, opts) : opts;
+}
+
 async function executeSteps(
   ctx: ToolContext,
-  pinned: PinnedTargetDocument,
+  pinned: PinnedTargetDocument | undefined,
   steps: readonly LocalStep[],
 ): Promise<StepRun> {
   const results: unknown[] = [];
   for (const [index, step] of steps.entries()) {
-    const options = pinnedNativeOptions(
-      pinned,
-      step.timeoutMs ? { timeoutMs: step.timeoutMs } : {},
-    );
+    const options = targetOptions(pinned, step.timeoutMs ? { timeoutMs: step.timeoutMs } : {});
     try {
       const result = await callNative(ctx, step.path, step.args, options);
       results.push(result);
@@ -251,7 +257,7 @@ function refused(problems: string[]): LocalOutcome {
 
 export async function runLocalOp<S>(
   ctx: ToolContext,
-  pinned: PinnedTargetDocument,
+  pinned: PinnedTargetDocument | undefined,
   op: LocalOp<S>,
 ): Promise<LocalOutcome> {
   let before: S | undefined;
@@ -902,8 +908,11 @@ function open3dOp(): LocalOp<unknown> {
   };
 }
 
-async function readCamera(ctx: ToolContext, pinned: PinnedTargetDocument): Promise<CameraPose> {
-  const raw = await callNative(ctx, 'PCB_3DPreview.getCamera', [], pinnedNativeOptions(pinned));
+async function readCamera(
+  ctx: ToolContext,
+  pinned: PinnedTargetDocument | undefined,
+): Promise<CameraPose> {
+  const raw = await callNative(ctx, 'PCB_3DPreview.getCamera', [], targetOptions(pinned));
   if (!isRecord(raw)) {
     throw Object.assign(
       new Error('PCB_3DPreview.getCamera returned no camera; open the PCB 3D preview first.'),
@@ -941,7 +950,10 @@ export function cameraMismatches(after: CameraPose, wanted: CameraPose): string[
 }
 
 /** setCamera returns void, so only the getCamera read-back can confirm it. */
-function setCameraOp(input: ViewInput, pinned: PinnedTargetDocument): LocalOp<CameraPose> {
+function setCameraOp(
+  input: ViewInput,
+  pinned: PinnedTargetDocument | undefined,
+): LocalOp<CameraPose> {
   const camera = input.camera as CameraPose;
   return {
     steps: [{ path: 'PCB_3DPreview.setCamera', args: [camera], accept: (r) => r !== false }],
@@ -1004,14 +1016,20 @@ function viewStaticProblems(input: ViewInput): string[] {
   return problems;
 }
 
+const PREVIEW_TARGET_WARNING =
+  'Acting on the focused PCB 3D preview tab: the focused-document guard only covers PCB and ' +
+  'schematic tabs, so this call was not pinned to a document UUID.';
+
 function viewResult(
   input: ViewInput,
   outcome: LocalOutcome,
   pinned?: PinnedTargetDocument,
+  previewTarget = false,
 ): ViewOutput {
   const result = input.action === 'open_3d_preview' ? outcome.results[0] : undefined;
+  const warnings = previewTarget ? [...outcome.warnings, PREVIEW_TARGET_WARNING] : outcome.warnings;
   return {
-    ...envelopeFields(outcome),
+    ...envelopeFields({ ...outcome, warnings }),
     action: input.action,
     ...(pinned ? { pcbUuid: pinned.uuid } : {}),
     ...(typeof result === 'string' ? { result: { previewTabId: result } } : {}),
@@ -1021,30 +1039,66 @@ function viewResult(
 async function getCamera(
   ctx: ToolContext,
   input: ViewInput,
-  pinned: PinnedTargetDocument,
+  pinned: PinnedTargetDocument | undefined,
 ): Promise<ViewOutput> {
+  const preview = pinned === undefined;
   try {
     const camera = await readCamera(ctx, pinned);
-    return { ...viewResult(input, refused([]), pinned), result: { camera }, readBack: { camera } };
+    const base = viewResult(input, refused([]), pinned, preview);
+    return { ...base, result: { camera }, readBack: { camera } };
   } catch (err) {
     const message = describeError(err, 'PCB_3DPreview.getCamera');
-    return viewResult(input, { ...refused([]), errors: [message] }, pinned);
+    return viewResult(input, { ...refused([]), errors: [message] }, pinned, preview);
+  }
+}
+
+/** EDMT_EditorDocumentType.PCB_3D_PREVIEW in pro-api-types 0.4.33. */
+export const PCB_3D_PREVIEW_DOCUMENT_TYPE = 15;
+
+function isFocusedPcb3dPreview(err: unknown, input: ViewInput): boolean {
+  return (
+    input.expectedPcbUuid === undefined &&
+    isTargetDocumentError(err) &&
+    err.code === 'TARGET_DOCUMENT_MISMATCH' &&
+    err.details.focusedDocumentType === PCB_3D_PREVIEW_DOCUMENT_TYPE
+  );
+}
+
+/**
+ * Camera actions work on the focused PCB (pinned) or a focused PCB 3D preview tab
+ * (undefined: the extension guard refuses preview tabs, so those calls go unguarded).
+ * An explicit expectedPcbUuid always pins the PCB.
+ */
+async function resolveViewTarget(
+  ctx: ToolContext,
+  input: ViewInput,
+): Promise<PinnedTargetDocument | undefined> {
+  try {
+    return await pinTargetDocument(ctx, input, 'pcb');
+  } catch (err) {
+    const camera = input.action === 'get_3d_camera' || input.action === 'set_3d_camera';
+    if (camera && isFocusedPcb3dPreview(err, input)) return undefined;
+    throw err;
   }
 }
 
 export async function handlePcbView(ctx: ToolContext, input: ViewInput): Promise<ViewOutput> {
   const problems = viewStaticProblems(input);
   if (problems.length > 0) return viewResult(input, refused(problems));
-  let pinned: PinnedTargetDocument;
+  let pinned: PinnedTargetDocument | undefined;
   try {
-    pinned = await pinTargetDocument(ctx, input, 'pcb');
+    pinned = await resolveViewTarget(ctx, input);
   } catch (err) {
     if (isTargetDocumentError(err)) return viewResult(input, refused([err.message]));
     throw err;
   }
   if (input.action === 'get_3d_camera') return getCamera(ctx, input, pinned);
-  const outcome = await runLocalOp(ctx, pinned, VIEW_OPS[input.action](input, pinned));
-  return viewResult(input, outcome, pinned);
+  // pinned is only undefined for a camera action on a focused 3D preview tab.
+  const op: LocalOp<unknown> = pinned
+    ? VIEW_OPS[input.action](input, pinned)
+    : (setCameraOp(input, undefined) as LocalOp<unknown>);
+  const outcome = await runLocalOp(ctx, pinned, op);
+  return viewResult(input, outcome, pinned, pinned === undefined);
 }
 
 // ── registration ────────────────────────────────────────────────────────────
@@ -1094,7 +1148,8 @@ const pcbViewTool: ToolDefinition<typeof viewInput, typeof viewOutput> = {
   title: 'Change PCB view state',
   description:
     'Change PCB editor view state on the focused PCB: layer visibility, active layer, colour ' +
-    'scheme, inactive-layer look, net highlight or selection, 3D preview and its camera. ' +
+    'scheme, inactive-layer look, net highlight or selection, 3D preview and its camera ' +
+    '(camera actions also accept a focused PCB 3D preview tab). ' +
     'View state only; reads back where a getter exists, otherwise reports verified=false.',
   profile: 'full',
   evidence: ['pro-api-types', 'inferred'],

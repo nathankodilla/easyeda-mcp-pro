@@ -228,6 +228,34 @@ describe('runInPcbCommandGroup', () => {
     expect(getOpenGroup(PCB)).toMatchObject({ groupId: 'g1', state: 'dangling' });
   });
 
+  it.each(['TARGET_DOCUMENT_MISMATCH', 'BRIDGE_NOT_CONNECTED'])(
+    'leaves the group dangling without a doomed rollback after a %s refusal inside it',
+    async (code) => {
+      const rollback = vi.fn(() => true);
+      const { ctx, paths } = fakeContext({
+        [PCB_COMMAND_GROUP_PATHS.begin]: () => ({ groupId: 'g1' }),
+        [PCB_COMMAND_GROUP_PATHS.rollback]: rollback,
+      });
+      const err = await caught(
+        runInPcbCommandGroup(ctx, 'x', OPTS, async () => {
+          throw coded('refused', code);
+        }),
+      );
+      expect(err.code).toBe('COMMAND_GROUP_DANGLING');
+      expect(err.writeOutcome).toBe('unknown');
+      expect(err.rollback).toBe('not_needed');
+      expect(err.dangling).toBe(true);
+      expect((err.cause as Error).message).toBe('refused');
+      expect(rollback).not.toHaveBeenCalled();
+      expect(paths()).toEqual([PCB_COMMAND_GROUP_PATHS.begin]);
+      expect(getOpenGroup(PCB)).toMatchObject({
+        groupId: 'g1',
+        state: 'dangling',
+        danglingReason: 'focus changed or request not sent; group still open',
+      });
+    },
+  );
+
   it.each([
     ['false', () => false],
     [
