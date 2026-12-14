@@ -1,8 +1,9 @@
 /** Native primitive tables for the footprint editor (PCB_* primitives, mil). Builders
  * throw a TypeError naming the bad field; the caller converts it to INVALID_PARAMS. */
 export type Descriptor = Record<string, unknown>;
-/** [native state key, descriptor field, numeric (0.01 tolerance)] */
-export type ReadBackCheck = [string, string, boolean?];
+/** [native state key, label, create-arg index, skip when this arg is null]. Numbers
+ * (also inside tuples) compare with a 0.01 tolerance, everything else as strings. */
+export type ReadBackCheck = [string, string, number, number?];
 
 export interface PrimitiveSpec {
   cls: string;
@@ -76,14 +77,17 @@ export const FOOTPRINT_PRIMITIVES: Record<string, PrimitiveSpec> = {
       p.hole === null ? null : tuple(p, 'hole'),
       0,
       0,
-      0,
+      optNum(p, 'holeRotation') ?? 0,
       p.plated === true,
       0,
     ],
     check: [
-      ['PadNumber', 'number'],
-      ['X', 'x', true],
-      ['Y', 'y', true],
+      ['PadNumber', 'number', 1],
+      ['X', 'x', 2],
+      ['Y', 'y', 3],
+      ['Pad', 'pad', 5],
+      ['Hole', 'hole', 7],
+      ['HoleRotation', 'holeRotation', 10, 7],
     ],
   },
   // create(net, layer, startX, startY, endX, endY, lineWidth, primitiveLock)

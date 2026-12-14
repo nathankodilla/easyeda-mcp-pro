@@ -19,7 +19,8 @@ import { SYMBOL_INVENTORY, SYMBOL_PRIMITIVES } from './symbol-editor-primitives.
 
 /** Footprint/symbol editor reads and writes. Library editor tabs are neither PCB
  * nor schematic documents, so these routes never take the PCB/schematic guards.
- * Every write checks the focused tab before the first and after the last native call. */
+ * The focused tab is re-checked before every native write and delete; an unreadable
+ * inventory is never taken as proof that primitives are absent. */
 export interface LibraryEditorOperationDependencies {
   callFirst: ApiRuntime['callFirst'];
   readFirstPath: ApiRuntime['readFirstPath'];
@@ -61,6 +62,9 @@ const EDITORS: Record<EditorKind, EditorSpec> = {
 
 const ID = /^[\w-]{1,128}$/;
 const message = (e: unknown) => String((e as Error)?.message ?? e);
+const FOCUS_LOST = 'LIBRARY_EDITOR_FOCUS_CHANGED: stopped; read back';
+// api.call refuses SCH_PrimitiveText.delete: its persistence is not durably verified.
+const UNVERIFIED_DELETE = 'SCH_PrimitiveText';
 
 type Result = Record<string, unknown>;
 type Settled = { r?: unknown; error?: string };
@@ -95,6 +99,9 @@ function base(op: string, outcome: string, focus: FocusCheck, errors: string[], 
   } as Result;
 }
 
+const rollbackOf = (clean: boolean, created: number, gone: number) =>
+  clean ? (created ? 'compensated' : 'not_needed') : gone ? 'partial' : 'failed';
+
 function refusal(op: string, focus: FocusCheck, missing: string[]) {
   if (missing.length)
     return base(op, 'not_attempted', focus, ['NATIVE_API_UNAVAILABLE: ' + missing]);
@@ -112,12 +119,18 @@ function changed(op: string, focus: FocusCheck, after: FocusCheck, extra = {}) {
   });
 }
 
-/** Wizard/save outcome. Wizard success also needs pads/pins read back; save cannot be verified. */
+/** Wizard/save outcome. Wizard success also needs pads/pins read back; save cannot be verified.
+ * Counts of -1 are unreadable. A false footprint wizard may be deferred behind a dialog. */
 function judge(op: string, focus: FocusCheck, native: Settled, extra: Result, counts?: number[]) {
   if (native.r === true && (!counts || counts[1] > 0)) {
     return { ...base(op, 'applied', focus, [], extra), verified: counts !== undefined };
   }
-  if (native.r === false && (!counts || counts[0] === counts[1])) {
+  if (native.r === false && extra.deferrable) {
+    const why =
+      'WIZARD_PENDING: false may mean a pending confirmation dialog; check EasyEDA and read back before any retry';
+    return base(op, 'unknown', focus, [why], extra);
+  }
+  if (native.r === false && (!counts || (counts[0] >= 0 && counts[0] === counts[1]))) {
     return base(op, 'not_applied', focus, ['NOT_APPLIED: native returned false; read back'], extra);
   }
   const why = native.error ? 'NATIVE_FAILED: ' + native.error : 'OUTCOME_UNKNOWN';
@@ -164,10 +177,12 @@ export function createLibraryEditorOperations(
     });
   }
 
+  /** Throws when the inventory is unreadable (not an array). */
   async function objects(cls: string): Promise<Objects> {
     const list = await callFirst([cls + '.getAll']);
+    if (!Array.isArray(list)) throw new Error(cls + '.getAll unreadable');
     const map: Objects = new Map();
-    for (const o of Array.isArray(list) ? list : []) {
+    for (const o of list) {
       const id = extractPrimitiveId(o);
       if (id) map.set(id, o);
     }
@@ -180,24 +195,41 @@ export function createLibraryEditorOperations(
     return out;
   }
 
-  async function createAll(plan: Step[], created: Created[]): Promise<string | undefined> {
+  /** Stops at the first failure, at a returned id that already existed (never trusted,
+   * never compensated) or with the FocusCheck that failed before a create. */
+  async function createAll(
+    t: EditorTarget,
+    plan: Step[],
+    before: Record<string, Objects>,
+    created: Created[],
+  ): Promise<string | FocusCheck | undefined> {
     for (const { index, spec, p, args } of plan) {
+      const focus = await checkFocus(callFirst, t);
+      if (!focus.ok) return focus;
       const done = await settle(callFirst([spec.cls + '.create'], ...args));
       const id = extractPrimitiveId(done.r);
       if (!id) return `NATIVE_CREATE_FAILED: primitives[${index}] ${done.error ?? 'returned none'}`;
+      if (before[spec.cls].has(id) || created.some((c) => c.id === id))
+        return `NATIVE_CREATE_UNTRUSTED: primitives[${index}] returned existing id ${id}`;
       created.push({ index, kind: p.kind, cls: spec.cls, id });
     }
     return undefined;
   }
 
+  const same = (actual: unknown, expected: unknown): boolean =>
+    Array.isArray(expected)
+      ? Array.isArray(actual) &&
+        actual.length === expected.length &&
+        expected.every((e, i) => same(actual[i], e))
+      : typeof expected === 'number'
+        ? Math.abs(Number(actual) - expected) <= 0.01
+        : String(actual) === String(expected);
+
   function mismatches(step: Step, obj: unknown): string[] {
     return (step.spec.check ?? [])
-      .filter(([key, field, numeric]) => {
-        const actual = readState(obj, key);
-        const expected = step.p[field];
-        return numeric
-          ? !(Math.abs(Number(actual) - Number(expected)) <= 0.01)
-          : String(actual) !== String(expected);
+      .filter(([key, , i, skip]) => {
+        if (skip !== undefined && step.args[skip] === null) return false;
+        return !same(readState(obj, key), step.args[i]);
       })
       .map(([, field]) => `READ_BACK_MISMATCH: primitives[${step.index}].${field}`);
   }
@@ -209,25 +241,47 @@ export function createLibraryEditorOperations(
     });
   }
 
-  /** Deletes the ids this call created, then re-reads to classify the rollback. */
-  async function compensate(created: Created[], classes: string[], untracked: number) {
-    const remainingIds: string[] = [];
+  /** Deletes one class's ids after a focus check, then re-reads it.
+   * false = focus lost (nothing deleted); undefined = unreadable inventory. */
+  async function undo(t: EditorTarget, cls: string, ids: string[]) {
+    if (!(await checkFocus(callFirst, t)).ok) return false;
+    if (ids.length) await settle(callFirst([cls + '.delete'], ids));
+    return objects(cls).catch(() => undefined);
+  }
+
+  /** Deletes the ids this call created. Only a readable post-state on the target tab
+   * proves absence; focus loss, unreadable or unverified deletes leave it unsure. */
+  async function compensate(
+    t: EditorTarget,
+    created: Created[],
+    classes: string[],
+    before: Record<string, Objects>,
+  ) {
+    const gone = new Set<string>();
+    const notes: string[] = [];
+    let left = 0;
     for (const cls of classes) {
       const ids = created.filter((c) => c.cls === cls).map((c) => c.id);
-      if (ids.length) await settle(callFirst([cls + '.delete'], ids));
-      const live = await objects(cls).catch(() => new Map(ids.map((id) => [id, id])));
-      remainingIds.push(...ids.filter((id) => live.has(id)));
+      const live = await undo(t, cls, ids);
+      if (live === false) {
+        notes.push(FOCUS_LOST);
+        break;
+      }
+      if (!live) {
+        notes.push('ROLLBACK_UNREAD: ' + cls);
+        continue;
+      }
+      if (cls === UNVERIFIED_DELETE && ids.length)
+        notes.push('ROLLBACK_UNVERIFIED: SCH_PrimitiveText.delete is not durably verified');
+      for (const id of ids) if (!live.has(id)) gone.add(id);
+      left += [...live.keys()].filter((id) => !before[cls].has(id)).length;
     }
-    const left = remainingIds.length;
-    const rollback =
-      left + untracked === 0
-        ? created.length
-          ? 'compensated'
-          : 'not_needed'
-        : left === created.length
-          ? 'failed'
-          : 'partial';
-    return { rollback, remainingIds };
+    if (!notes.length && !(await checkFocus(callFirst, t)).ok) notes.push(FOCUS_LOST);
+    return {
+      rollback: rollbackOf(!notes.length && !left, created.length, gone.size),
+      remainingIds: created.filter((c) => !gone.has(c.id)).map((c) => c.id),
+      notes,
+    };
   }
 
   async function addPrimitives(t: EditorTarget, params: Result): Promise<Result> {
@@ -245,7 +299,12 @@ export function createLibraryEditorOperations(
     if (typeof before === 'string')
       return base(op, 'not_attempted', focus, ['READ_FAILED: ' + before]);
     const created: Created[] = [];
-    const failure = await createAll(plan, created);
+    const failure = await createAll(t, plan, before, created);
+    if (typeof failure === 'object') {
+      return created.length
+        ? changed(op, focus, failure, { created })
+        : (refusal(op, failure, []) as Result);
+    }
     const focusAfter = await checkFocus(callFirst, t);
     if (!focusAfter.ok) return changed(op, focus, focusAfter, { created });
     const after = await snapshot(classes).catch(message);
@@ -261,8 +320,11 @@ export function createLibraryEditorOperations(
           );
     const extra = { focusAfter: focusAfter.document, created, untrackedIds };
     if (!errors.length) return { ...base(op, 'applied', focus, [], extra), verified: true };
-    const comp = await compensate(created, classes, untrackedIds.length);
-    const restored = comp.rollback === 'compensated' || comp.rollback === 'not_needed';
+    const { notes, ...comp } = await compensate(t, created, classes, before);
+    const restored =
+      !failure?.startsWith('NATIVE_CREATE_UNTRUSTED') &&
+      (comp.rollback === 'compensated' || comp.rollback === 'not_needed');
+    errors.push(...notes);
     return { ...base(op, restored ? 'not_applied' : 'unknown', focus, errors, extra), ...comp };
   }
 
@@ -277,6 +339,8 @@ export function createLibraryEditorOperations(
     const refused = refusal(op, focus, missingOf(cls ? [path, cls + '.getAll'] : [path]));
     if (refused) return refused;
     const before = cls ? await count(cls) : 0;
+    const ready = cls ? await checkFocus(callFirst, t) : focus;
+    if (!ready.ok) return refusal(op, ready, []);
     const native = await settle(callFirst([path], ...args));
     const focusAfter = await checkFocus(callFirst, t);
     if (!focusAfter.ok) return changed(op, focus, focusAfter);
@@ -285,6 +349,7 @@ export function createLibraryEditorOperations(
       focusAfter: focusAfter.document,
       nativeResult: typeof native.r === 'boolean' ? native.r : null,
       ...(counts ? { counts: { before, after: counts[1] } } : { persistenceVerified: false }),
+      ...(op === 'wizard' && t.kind === 'footprint' ? { deferrable: true } : {}),
     };
     return judge(op, focus, native, extra, counts);
   }
@@ -304,10 +369,9 @@ export function createLibraryEditorOperations(
     const errors: string[] = [];
     for (const [name, [cls, keys]] of Object.entries(spec)) {
       const done = await settle(callFirst([cls + '.getAll']));
-      if (done.error !== undefined) errors.push(`${name}: ${done.error}`);
-      const list = Array.isArray(done.r) ? done.r : [];
-      items[name] =
-        done.error === undefined ? list.slice(0, 2000).map((o) => summarize(o, keys)) : null;
+      const list = Array.isArray(done.r) ? done.r : undefined;
+      if (!list) errors.push(`${name}: ${done.error ?? 'unreadable'}`);
+      items[name] = list ? list.slice(0, 2000).map((o) => summarize(o, keys)) : null;
     }
     return { inventory: items, errors };
   }

@@ -175,6 +175,7 @@ describe('library editor tools', () => {
               pad: ['ELLIPSE', 80, 80],
               hole: ['ROUND', 35],
               plated: true,
+              holeRotation: 0,
             },
           ],
         },
@@ -281,13 +282,13 @@ describe('library editor tools', () => {
     expect(result.structuredContent!.errors[0]).toMatch(/NATIVE_RESULT_INVALID/);
   });
 
-  it('passes a wizard false result through as not_applied', async () => {
+  it('passes a pending footprint wizard (native false) through as unknown', async () => {
     bridgeCall.mockResolvedValueOnce({
       operation: 'wizard',
-      writeOutcome: 'not_applied',
+      writeOutcome: 'unknown',
       verified: false,
       nativeResult: false,
-      errors: ['NOT_APPLIED: native returned false; read back'],
+      errors: ['WIZARD_PENDING: check EasyEDA for a pending dialog'],
     });
     const result = await call('easyeda_library_footprint_wizard', {
       ...FP,
@@ -301,8 +302,9 @@ describe('library editor tools', () => {
       params: { type: 'QFN', rowsPins: 4, columnsPins: 4, thermalPad: false },
     });
     expect(result.structuredContent).toMatchObject({
-      writeOutcome: 'not_applied',
+      writeOutcome: 'unknown',
       verified: false,
+      errors: [expect.stringMatching(/^WIZARD_PENDING/)],
       warnings: [expect.stringMatching(/clears the editor canvas/)],
     });
   });
@@ -409,8 +411,31 @@ describe('library editor units and schemas', () => {
       layer: 12,
       pad: ['OVAL', 78.7402, 118.1102],
       hole: ['SLOT', 39.3701, 78.7402],
+      holeRotation: 0,
       plated: false,
     });
+    // A slot wider than tall keeps native [SLOT, diameter, length >= diameter] and rotates 90.
+    const wide = footprintPrimitiveSchema.parse({
+      kind: 'pad_tht',
+      number: '1',
+      x: 0,
+      y: 0,
+      shape: 'oval',
+      w: 3,
+      h: 2,
+      hole: { type: 'slot', w: 2, h: 1 },
+    });
+    expect(toNativeFootprintPrimitive(wide, 'mm')).toMatchObject({
+      hole: ['SLOT', 39.3701, 78.7402],
+      holeRotation: 90,
+    });
+    const round = footprintPrimitiveSchema.parse({ ...wide, hole: { type: 'round', d: 1 } });
+    expect(toNativeFootprintPrimitive(round, 'mil')).toMatchObject({
+      hole: ['ROUND', 1],
+      holeRotation: 0,
+    });
+    const smd = toNativeFootprintPrimitive(footprintPrimitiveSchema.parse(smdPad), 'mil');
+    expect(smd).not.toHaveProperty('holeRotation');
     const arc = footprintPrimitiveSchema.parse({
       kind: 'arc',
       layer: 'top_assembly',
@@ -507,6 +532,40 @@ describe('library editor units and schemas', () => {
     expect(footprintWizardParamsSchema.safeParse({ type: 'SOD', nested: { a: 1 } }).success).toBe(
       false,
     );
+    // Former catchall types are field-specific and strict.
+    const rejected = [
+      { type: 'Axial', pinPitch: 'wide' },
+      { type: 'Header-H', rowsPins: 1_000_000 },
+      { type: 'Header-H', rowsPins: 200, columnsPins: 51 },
+      { type: 'ChipArray', pins: 2001 },
+      { type: 'TO-DPAK', pinLength1: 10_001 },
+      { type: 'Radial', bodyDiameter: -1 },
+      { type: 'E-Cap', unknownField: 1 },
+      { type: 'SOT223', pins: 1.5 },
+      { type: 'DFN-4', customPasteMask: { expansionSize: 0.1, corner: 3 } },
+      { type: 'Axial', padShape: 'OVAL' },
+      { type: 'SOD', padShape: 'ELLIPSE' },
+    ];
+    for (const value of rejected) {
+      expect(footprintWizardParamsSchema.safeParse(value).success, JSON.stringify(value)).toBe(
+        false,
+      );
+    }
+    const accepted = [
+      { type: 'Axial', pinPitch: 10.16, pinDiameter: [0.5, 0.6], padShape: 'RECT' },
+      { type: 'ChipArray', pins: 8, componentType: 'Resistance', firstPinAt: 1 },
+      { type: 'Radial', bodyDiameter: 5, padExpansion: 0.2, padShape: 'ELLIPSE' },
+      { type: 'DFN-4', pinSpacing: 0.65, customPasteMask: false },
+      { type: 'E-Cap', leadSpan: [4, 5], pinLength: 1 },
+      { type: 'Header-H', rowsPins: 2, columnsPins: 20, pinWidth1: 2.54, pinLength: 6 },
+      { type: 'SOT223', pins: 4, pinWidth1: 3 },
+      { type: 'TO-DPAK', pins: 3, pinLength1: [1, 2], pinWidth1: 0.8 },
+    ];
+    for (const value of accepted) {
+      expect(footprintWizardParamsSchema.safeParse(value).success, JSON.stringify(value)).toBe(
+        true,
+      );
+    }
     expect(
       symbolWizardParamsSchema.safeParse({
         type: 'QFP',

@@ -36,7 +36,7 @@ export const SYMBOL_PRIMITIVES: Record<string, PrimitiveSpec> = {
       optStr(p, 'shape'),
       optStr(p, 'type'),
     ],
-    check: [['PinNumber', 'number']],
+    check: [['PinNumber', 'number', 2]],
   },
   // create(topLeftX, topLeftY, width, height, cornerRadius, rotation)
   rectangle: {
