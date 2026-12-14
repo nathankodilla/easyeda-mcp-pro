@@ -604,10 +604,15 @@ export class BridgeManager extends EventEmitter {
     const routeParsed = (data: { type?: string } & Record<string, unknown>): void => {
       if (data.type === 'handshake') {
         this.handleHandshake(ws, data);
-      } else if (data.type === 'response') {
-        this.handleResponse(data as unknown as BridgeResponse);
       } else if (data.type === 'request') {
         void this.handleIncomingRequest(ws, data);
+      } else if (ws !== this.ws) {
+        // Requests are only ever sent on the current session socket, and its
+        // replacement rejects every pending call; a response or heartbeat from
+        // any other local client must not resolve req_N or mask a zombie.
+        logger.debug({ type: data.type }, 'ignoring message from non-session bridge client');
+      } else if (data.type === 'response') {
+        this.handleResponse(data as unknown as BridgeResponse);
       } else if (data.type === 'heartbeat') {
         this._lastHeartbeatMs = Date.now();
         this.emit('heartbeat', data.timestamp);
@@ -1116,16 +1121,7 @@ export class BridgeManager extends EventEmitter {
       );
     }
 
-    const ws = this.ws;
-    if (this.state !== 'connected' || !ws) {
-      throw Object.assign(
-        new Error(
-          this._ownershipConflict?.message ??
-            `Bridge not connected. Cannot call method "${method}".`,
-        ),
-        { code: 'BRIDGE_NOT_CONNECTED' },
-      );
-    }
+    const ws = this.openSessionSocket(method);
 
     const id = `req_${++this.requestIdCounter}`;
     const message = JSON.stringify({
@@ -1164,6 +1160,25 @@ export class BridgeManager extends EventEmitter {
 
       ws.send(message);
     }) as Promise<TResult>;
+  }
+
+  /**
+   * The current session socket, only while it can carry a request. A
+   * CLOSING/CLOSED socket silently drops sends, so the call would only time
+   * out; fail before sending instead (nothing was dispatched).
+   */
+  private openSessionSocket(method: string): WebSocket {
+    const ws = this.ws;
+    if (this.state !== 'connected' || !ws || ws.readyState !== WebSocket.OPEN) {
+      throw Object.assign(
+        new Error(
+          this._ownershipConflict?.message ??
+            `Bridge not connected. Cannot call method "${method}".`,
+        ),
+        { code: 'BRIDGE_NOT_CONNECTED' },
+      );
+    }
+    return ws;
   }
 
   disconnect(reason?: string): void {
@@ -1271,9 +1286,11 @@ export class BridgeManager extends EventEmitter {
       if (silenceMs > timeoutMs) {
         getLogger().warn(
           { silenceMs, timeoutMs },
-          'bridge heartbeat timeout — zombie connection detected, closing',
+          'bridge heartbeat timeout — zombie connection detected, terminating',
         );
-        this.ws.close(4002, 'heartbeat_timeout');
+        // A zombie peer never completes the close handshake; terminate() tears
+        // the socket down now so 'close' runs and pending calls are rejected.
+        this.ws.terminate();
         return;
       }
 
