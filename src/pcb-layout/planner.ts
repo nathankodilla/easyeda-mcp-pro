@@ -136,6 +136,9 @@ export function planComponentGroupPlacement(
   const minSpacing = input.minSpacingMm ?? 0.25;
   const issues: LayoutIssue[] = [];
   const placements: PlannedComponentPlacement[] = [];
+  // An omitted rotation keeps the part's current native rotation; the plan only
+  // assumes 0 deg for its footprint bounds and must not write it.
+  const requestedRotation = new Map<PlannedComponentPlacement, number | undefined>();
 
   if (invalidBoard(input.board)) {
     issues.push(
@@ -244,23 +247,28 @@ export function planComponentGroupPlacement(
       );
     }
 
+    requestedRotation.set(placement, component.rotation);
     placements.push(placement);
   });
 
+  // Planning is in millimetres; PCB_PrimitiveComponent.modify takes native mil.
   const operations = placements
     .filter((placement) => Boolean(placement.primitiveId))
-    .map((placement) => ({
-      method: 'pcb.modifyComponent',
-      params: {
-        primitiveId: placement.primitiveId as string,
-        property: {
-          x: placement.x,
-          y: placement.y,
-          rotation: placement.rotation,
-          layer: placement.layer,
+    .map((placement) => {
+      const rotation = requestedRotation.get(placement);
+      return {
+        method: 'pcb.modifyComponent',
+        params: {
+          primitiveId: placement.primitiveId as string,
+          property: {
+            x: mmToPcbMil(placement.x),
+            y: mmToPcbMil(placement.y),
+            ...(rotation === undefined ? {} : { rotation }),
+            layer: placement.layer,
+          },
         },
-      },
-    }));
+      };
+    });
   const blocked = issues.some((i) => i.severity === 'error');
 
   return {
