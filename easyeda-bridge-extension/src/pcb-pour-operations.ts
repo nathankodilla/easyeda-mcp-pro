@@ -1,4 +1,18 @@
 import type { ApiRuntime, BridgeErrorFactory } from './api-runtime.js';
+import {
+  attributeFill,
+  changedSources,
+  layerSignature,
+  readPouredRecords,
+  type PourAttribution,
+  type PouredRecord,
+} from './pcb-pour-evidence.js';
+import {
+  evaluateZoneOutlineEvidence,
+  type ZoneOutlineEvidence,
+  type ZoneRectangle,
+} from './zone-outline-evidence.js';
+import { nativeClosedPolyline } from './zone-polygon-intersection.js';
 
 /** Copper pour create (pcb.addPour) and fill rebuild (pcb.rebuildPours). Stream A. */
 export interface PcbPourOperationDependencies {
@@ -17,21 +31,789 @@ export interface PcbPourOperations {
   rebuildPours(params: Record<string, unknown>): Promise<unknown>;
 }
 
+type NativeFn = (...args: unknown[]) => unknown;
+type FillMethod = 'solid' | '45grid' | '90grid';
+type Outcome = 'created_filled' | 'created_unfilled' | 'rolled_back' | 'not_created' | 'unknown';
+type GroupState = 'none' | 'external' | 'open' | 'committed' | 'rolled_back' | 'dangling';
+type RollbackStatus = 'not_needed' | 'compensated' | 'partial' | 'failed';
+
+interface PourRequest {
+  netName: string;
+  layer: number;
+  rectangle?: ZoneRectangle;
+  points?: Array<[number, number]>;
+  fillMethod: FillMethod;
+  preserveSilos: boolean;
+  pourName: string;
+  priority?: number;
+  lineWidth?: number;
+  lock?: boolean;
+  allowUnfilled: boolean;
+  externalGroup: boolean;
+}
+
+interface PourClasses {
+  pour: unknown;
+  poured: unknown;
+  polygon: unknown;
+  net: unknown;
+  layers: unknown;
+  document: unknown;
+}
+
+export interface PourCapabilities {
+  rebuildByIds: boolean;
+  rebuildByLayer: boolean;
+  commandGroup: boolean;
+}
+
+interface GroupRun {
+  mechanism: 'command-group' | 'external-group' | 'none';
+  groupId?: string;
+  state: GroupState;
+}
+
+interface RebuildAttempt {
+  strategy: 'ids' | 'layer';
+  returnedCount?: number | null;
+  fillCount?: number;
+  error?: string;
+  readBack?: 'unreadable';
+}
+
+interface PourRun {
+  classes: PourClasses;
+  capabilities: PourCapabilities;
+  request: PourRequest;
+  baselineIds: Set<string>;
+  baselinePoured: PouredRecord[];
+  group: GroupRun;
+  attempts: RebuildAttempt[];
+  warnings: string[];
+  errors: string[];
+  collateral: string[];
+  rollback: RollbackStatus;
+  pourId?: string;
+  effective?: Record<string, unknown>;
+  fill?: PourAttribution;
+  rollbackReadBack?: { pourAbsent: boolean | null; layerCopperMatchesBaseline: boolean | null };
+}
+
+const FILL_METHODS = new Set<FillMethod>(['solid', '45grid', '90grid']);
+const MAX_POINTS = 512;
+const SUGGESTION = 'Inspect the PCB before retrying.';
+
+function nativeMethod(target: unknown, name: string): NativeFn | undefined {
+  if (target === null || (typeof target !== 'object' && typeof target !== 'function')) {
+    return undefined;
+  }
+  const candidate = (target as Record<string, unknown>)[name];
+  return typeof candidate === 'function' ? (candidate as NativeFn) : undefined;
+}
+
+async function invoke(target: unknown, name: string, ...args: unknown[]): Promise<unknown> {
+  const fn = nativeMethod(target, name);
+  if (!fn) throw new Error(`${name}() unavailable`);
+  return await fn.apply(target, args);
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function isCopperLayer(layer: unknown): layer is number {
+  return (
+    typeof layer === 'number' &&
+    Number.isInteger(layer) &&
+    (layer === 1 || layer === 2 || (layer >= 15 && layer <= 44))
+  );
+}
+
+function finite(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function optionalNumber(value: unknown, min: number): number | undefined | null {
+  if (value === undefined) return undefined;
+  return finite(value) && value >= min ? value : null;
+}
+
+function readRectangle(value: unknown): ZoneRectangle | undefined {
+  if (!value || typeof value !== 'object') return undefined;
+  const { x, y, width, height } = value as Record<string, unknown>;
+  if (!finite(x) || !finite(y) || !finite(width) || !finite(height)) return undefined;
+  return width > 0 && height > 0 ? { x, y, width, height } : undefined;
+}
+
+function readPoints(value: unknown): Array<[number, number]> | undefined {
+  if (!Array.isArray(value) || value.length < 3 || value.length > MAX_POINTS) return undefined;
+  const points = value.map((p) => [(p as { x?: unknown })?.x, (p as { y?: unknown })?.y]);
+  return points.every(([x, y]) => finite(x) && finite(y))
+    ? (points as Array<[number, number]>)
+    : undefined;
+}
+
+/** Explicitly closed EasyEDA L polyline source for the requested points. */
+export function closedPolylineSource(points: ReadonlyArray<[number, number]>): unknown[] {
+  const first = points[0];
+  if (!first) return [];
+  const source: unknown[] = [first[0], first[1], 'L'];
+  for (const [x, y] of points.slice(1)) source.push(x, y);
+  source.push(first[0], first[1]);
+  return source;
+}
+
+function doubleArea(points: ReadonlyArray<[number, number]>): number {
+  let area = 0;
+  points.forEach(([x, y], i) => {
+    const next = points[(i + 1) % points.length];
+    if (next) area += x * next[1] - next[0] * y;
+  });
+  return area;
+}
+
+/** Triangles cannot self-cross; larger polygons reuse the zone polyline validator. */
+function validPolygon(points: ReadonlyArray<[number, number]>): boolean {
+  if (points.length === 3) return Math.abs(doubleArea(points)) > 1e-8;
+  return nativeClosedPolyline(closedPolylineSource(points)) !== undefined;
+}
+
+export function boundingRectangle(points: ReadonlyArray<[number, number]>): ZoneRectangle {
+  const xs = points.map(([x]) => x);
+  const ys = points.map(([, y]) => y);
+  const top = Math.max(...ys);
+  const left = Math.min(...xs);
+  // Native R rectangles extend right and down from (x, y).
+  return { x: left, y: top, width: Math.max(...xs) - left, height: top - Math.min(...ys) };
+}
+
 export function createPcbPourOperations(
   dependencies: PcbPourOperationDependencies,
 ): PcbPourOperations {
-  const unsupported = (method: string): Error =>
-    dependencies.createBridgeError(
-      'UNSUPPORTED_RUNTIME',
-      `${method} is not implemented in this extension build`,
-      'Update the EasyEDA bridge extension.',
-    );
+  const { readFirstPath, readState, extractPrimitiveId } = dependencies;
+  // One dispatcher instance owns these latches. A server timeout does not stop a running
+  // native write; never start another, and never retry after an unverified end state.
+  let inProgress = false;
+  let requiresReconciliation = false;
+
+  const fail = (code: string, text: string, data?: unknown): Error =>
+    dependencies.createBridgeError(code, text, SUGGESTION, data);
+
+  function parseGeometry(params: Record<string, unknown>): Partial<PourRequest> {
+    const hasRect = params.rectangle !== undefined;
+    if (hasRect === (params.points !== undefined)) {
+      throw fail('INVALID_PARAMS', 'Provide exactly one of rectangle or points.');
+    }
+    if (hasRect) {
+      const rectangle = readRectangle(params.rectangle);
+      if (!rectangle)
+        throw fail('INVALID_PARAMS', 'rectangle needs finite x, y, width>0, height>0.');
+      return { rectangle };
+    }
+    const points = readPoints(params.points);
+    if (!points || !validPolygon(points)) {
+      throw fail('GEOMETRY_INVALID', 'points must form a simple polygon of 3-512 vertices.');
+    }
+    return { points };
+  }
+
+  function parseOptions(params: Record<string, unknown>): Omit<PourRequest, 'netName' | 'layer'> {
+    const priority = optionalNumber(params.priority, 0);
+    const lineWidth = optionalNumber(params.lineWidth, 0);
+    const fillMethod = (params.fillMethod ?? 'solid') as FillMethod;
+    const bad =
+      !FILL_METHODS.has(fillMethod) ||
+      priority === null ||
+      (priority !== undefined && !Number.isInteger(priority)) ||
+      lineWidth === null ||
+      lineWidth === 0 ||
+      typeof params.pourName !== 'string' ||
+      !params.pourName.trim() ||
+      (params.lock !== undefined && typeof params.lock !== 'boolean');
+    if (bad) throw fail('INVALID_PARAMS', 'Invalid pour options.');
+    return {
+      fillMethod,
+      preserveSilos: params.preserveSilos === true,
+      pourName: params.pourName as string,
+      ...(priority !== undefined ? { priority } : {}),
+      ...(lineWidth !== undefined ? { lineWidth } : {}),
+      ...(params.lock !== undefined ? { lock: params.lock as boolean } : {}),
+      allowUnfilled: params.allowUnfilled === true,
+      externalGroup: params.commandGroup === 'external',
+    };
+  }
+
+  function parsePourRequest(params: Record<string, unknown>): PourRequest {
+    const netName = params.netName;
+    if (typeof netName !== 'string' || !netName.trim() || netName.length > 255) {
+      throw fail('INVALID_PARAMS', 'netName must be a non-empty net name.');
+    }
+    if (!isCopperLayer(params.layer)) throw fail('INVALID_PARAMS', 'layer must be a copper layer.');
+    return {
+      netName,
+      layer: params.layer,
+      ...parseGeometry(params),
+      ...parseOptions(params),
+    } as PourRequest;
+  }
+
+  function readClasses(): PourClasses {
+    const read = (name: string) => readFirstPath<unknown>([name, name.replace(/^PCB_/, 'pcb_')]);
+    return {
+      pour: read('PCB_PrimitivePour'),
+      poured: read('PCB_PrimitivePoured'),
+      polygon: read('PCB_MathPolygon'),
+      net: read('PCB_Net'),
+      layers: read('PCB_Layer'),
+      document: read('PCB_Document'),
+    };
+  }
+
+  function capabilitiesOf(classes: PourClasses): PourCapabilities {
+    return {
+      rebuildByIds: typeof nativeMethod(classes.pour, 'rebuildCopperRegions') === 'function',
+      rebuildByLayer:
+        typeof nativeMethod(classes.pour, 'rebuildCopperRegionsByLayer') === 'function',
+      commandGroup: ['beginCommandGroup', 'commitCommandGroup', 'rollbackCommandGroup'].every(
+        (name) => typeof nativeMethod(classes.document, name) === 'function',
+      ),
+    };
+  }
+
+  function requireMembers(
+    classes: PourClasses,
+    members: ReadonlyArray<[keyof PourClasses, string]>,
+  ) {
+    const missing = members
+      .filter(([key, name]) => !nativeMethod(classes[key], name))
+      .map(([key, name]) => `${key}.${name}`);
+    if (missing.length > 0) {
+      throw fail('NATIVE_API_UNAVAILABLE', `Missing native API: ${missing.join(', ')}.`, {
+        capabilities: capabilitiesOf(classes),
+      });
+    }
+  }
+
+  function resolveAddRuntime(request: PourRequest): {
+    classes: PourClasses;
+    capabilities: PourCapabilities;
+  } {
+    const classes = readClasses();
+    requireMembers(classes, [
+      ['pour', 'create'],
+      ['pour', 'get'],
+      ['pour', 'getAllPrimitiveId'],
+      ['pour', 'delete'],
+      ['poured', 'getAll'],
+      ['polygon', 'createPolygon'],
+    ]);
+    const capabilities = capabilitiesOf(classes);
+    if (!capabilities.rebuildByIds && !capabilities.rebuildByLayer && !request.allowUnfilled) {
+      throw fail(
+        'NATIVE_API_UNAVAILABLE',
+        'No copper rebuild API (rebuildCopperRegions / rebuildCopperRegionsByLayer); set allowUnfilled to create an unfilled pour.',
+        { capabilities },
+      );
+    }
+    return { classes, capabilities };
+  }
+
+  async function readIds(pour: unknown): Promise<Set<string> | undefined> {
+    try {
+      const ids = await invoke(pour, 'getAllPrimitiveId');
+      return Array.isArray(ids) && ids.every((id) => typeof id === 'string')
+        ? new Set(ids as string[])
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function assertNet(classes: PourClasses, netName: string): Promise<void> {
+    const getter = nativeMethod(classes.net, 'getAllNetsName') ? 'getAllNetsName' : 'getAllNetName';
+    let names: unknown;
+    try {
+      names = await invoke(classes.net, getter);
+    } catch (error) {
+      throw fail('PREFLIGHT_UNAVAILABLE', `Net list unreadable: ${message(error)}`);
+    }
+    if (!Array.isArray(names)) throw fail('PREFLIGHT_UNAVAILABLE', 'Net list unreadable.');
+    if (!names.includes(netName)) throw fail('NET_NOT_FOUND', `Net ${netName} is not on this PCB.`);
+  }
+
+  async function copperLayerEnabled(layers: unknown, layer: number): Promise<boolean | undefined> {
+    if (nativeMethod(layers, 'getAllLayers')) {
+      const all = await invoke(layers, 'getAllLayers');
+      if (Array.isArray(all)) {
+        const item = all.find((entry) => dependencies.isRecord(entry) && entry.id === layer) as
+          Record<string, unknown> | undefined;
+        return item !== undefined && item.type === 'SIGNAL' && item.layerStatus !== 0;
+      }
+    }
+    if (!nativeMethod(layers, 'getTheNumberOfCopperLayers')) return undefined;
+    const count = await invoke(layers, 'getTheNumberOfCopperLayers');
+    if (!finite(count)) return undefined;
+    return layer <= 2 ? count >= 2 : layer - 15 < count - 2;
+  }
+
+  async function assertLayer(classes: PourClasses, layer: number): Promise<void> {
+    let enabled: boolean | undefined;
+    try {
+      enabled = await copperLayerEnabled(classes.layers, layer);
+    } catch {
+      enabled = undefined;
+    }
+    if (enabled === undefined) throw fail('PREFLIGHT_UNAVAILABLE', 'Copper layers unreadable.');
+    if (!enabled)
+      throw fail('LAYER_NOT_AVAILABLE', `Layer ${layer} is not an enabled signal layer.`);
+  }
+
+  async function checkBoardGeometry(request: PourRequest): Promise<ZoneOutlineEvidence> {
+    const bounds = request.rectangle ?? boundingRectangle(request.points ?? []);
+    const evidence = await evaluateZoneOutlineEvidence(bounds, readFirstPath, readState);
+    if (evidence.status === 'outside-board' || evidence.intersection === 'outside') {
+      throw fail('GEOMETRY_OUTSIDE_BOARD', 'The pour outline lies outside the board outline.', {
+        boardGeometry: evidence,
+      });
+    }
+    return evidence;
+  }
+
+  function buildPolygon(classes: PourClasses, request: PourRequest): unknown {
+    const r = request.rectangle;
+    const source = r
+      ? ['R', r.x, r.y, r.width, r.height, 0, 0]
+      : closedPolylineSource(request.points ?? []);
+    let polygon: unknown;
+    try {
+      polygon = nativeMethod(classes.polygon, 'createPolygon')?.call(classes.polygon, source);
+    } catch (error) {
+      throw fail('GEOMETRY_INVALID', `createPolygon failed: ${message(error)}`);
+    }
+    if (polygon === undefined || polygon === null) {
+      throw fail('GEOMETRY_INVALID', 'createPolygon rejected the outline.');
+    }
+    return polygon;
+  }
+
+  async function openGroup(
+    classes: PourClasses,
+    capabilities: PourCapabilities,
+    request: PourRequest,
+  ): Promise<GroupRun> {
+    if (request.externalGroup) return { mechanism: 'external-group', state: 'external' };
+    if (!capabilities.commandGroup) return { mechanism: 'none', state: 'none' };
+    let reply: unknown;
+    try {
+      reply = await invoke(classes.document, 'beginCommandGroup', `MCP pour ${request.pourName}`);
+    } catch (error) {
+      throw fail('COMMAND_GROUP_STATE_UNKNOWN', `beginCommandGroup failed: ${message(error)}`);
+    }
+    const groupId = dependencies.isRecord(reply) ? reply.groupId : undefined;
+    if (typeof groupId !== 'string' || !groupId.trim()) {
+      throw fail('COMMAND_GROUP_STATE_UNKNOWN', 'beginCommandGroup returned no group id.');
+    }
+    return { mechanism: 'command-group', groupId, state: 'open' };
+  }
+
+  async function closeGroup(run: PourRun, action: 'commit' | 'rollback'): Promise<boolean> {
+    const name = action === 'commit' ? 'commitCommandGroup' : 'rollbackCommandGroup';
+    let ok = false;
+    try {
+      ok = (await invoke(run.classes.document, name, run.group.groupId)) === true;
+    } catch (error) {
+      run.errors.push(`${name} threw: ${message(error)}`);
+    }
+    run.group.state = ok ? (action === 'commit' ? 'committed' : 'rolled_back') : 'dangling';
+    if (!ok) run.warnings.push(`${name} did not return true; command group may still be open.`);
+    return ok;
+  }
+
+  async function commit(run: PourRun, outcome: Outcome): Promise<Outcome> {
+    if (run.group.mechanism === 'command-group') await closeGroup(run, 'commit');
+    return outcome;
+  }
+
+  async function rollbackProof(run: PourRun, checkIds: readonly string[]) {
+    const ids = await readIds(run.classes.pour);
+    const records = await readPouredRecords(run.classes.poured, readState);
+    const layer = run.request.layer;
+    return {
+      pourAbsent: ids
+        ? [...ids].every((id) => run.baselineIds.has(id)) && checkIds.every((id) => !ids.has(id))
+        : null,
+      layerCopperMatchesBaseline: records
+        ? layerSignature(records, layer) === layerSignature(run.baselinePoured, layer)
+        : null,
+    };
+  }
+
+  async function deleteExact(run: PourRun, ids: readonly string[]): Promise<void> {
+    try {
+      const deleted = await invoke(run.classes.pour, 'delete', [...ids]);
+      if (deleted !== true) run.errors.push('Pour.delete did not return true.');
+    } catch (error) {
+      run.errors.push(`Pour.delete threw: ${message(error)}`);
+    }
+  }
+
+  /** Undo our writes: own group → rollbackCommandGroup, else exact-id delete; then read back. */
+  async function undo(
+    run: PourRun,
+    deleteIds: readonly string[],
+    checkIds: readonly string[],
+    reason: string,
+  ): Promise<Outcome> {
+    run.errors.push(reason);
+    const groupRolledBack =
+      run.group.mechanism === 'command-group' && (await closeGroup(run, 'rollback'));
+    if (!groupRolledBack && deleteIds.length > 0) await deleteExact(run, deleteIds);
+    const proof = await rollbackProof(run, checkIds);
+    run.rollbackReadBack = proof;
+    if (proof.pourAbsent !== true) run.rollback = 'failed';
+    else if (proof.layerCopperMatchesBaseline === true && run.group.state !== 'dangling') {
+      run.rollback = 'compensated';
+    } else run.rollback = 'partial';
+    return run.rollback === 'compensated' ? 'rolled_back' : 'unknown';
+  }
+
+  async function createPour(
+    run: PourRun,
+    polygon: unknown,
+  ): Promise<{ newId: string } | { outcome: Outcome }> {
+    const r = run.request;
+    let created: unknown;
+    let createError: string | undefined;
+    try {
+      created = await invoke(
+        run.classes.pour,
+        'create',
+        r.netName,
+        r.layer,
+        polygon,
+        r.fillMethod,
+        r.preserveSilos,
+        r.pourName,
+        r.priority,
+        r.lineWidth,
+        r.lock,
+      );
+    } catch (error) {
+      createError = `Pour.create threw: ${message(error)}`;
+    }
+    const returnedId = extractPrimitiveId(created) || undefined;
+    const ids = await readIds(run.classes.pour);
+    const own = returnedId ? [returnedId] : [];
+    if (!ids) return { outcome: await undo(run, own, own, 'Pour ids unreadable after create.') };
+    const newIds = [...ids].filter((id) => !run.baselineIds.has(id));
+    if (newIds.length === 0) return { outcome: await noPourCreated(run, createError) };
+    const [only] = newIds;
+    if (newIds.length === 1 && only && !createError && (!returnedId || returnedId === only)) {
+      return { newId: only };
+    }
+    const ours = returnedId && newIds.includes(returnedId) ? own : [];
+    const why = createError ?? `Cannot attribute new pour ids (${newIds.length}).`;
+    return { outcome: await undo(run, ours, newIds, why) };
+  }
+
+  async function noPourCreated(run: PourRun, createError: string | undefined): Promise<Outcome> {
+    run.errors.push(createError ?? 'Pour.create produced no new pour.');
+    if (run.group.mechanism === 'command-group') await closeGroup(run, 'rollback');
+    return run.group.state === 'dangling' ? 'unknown' : 'not_created';
+  }
+
+  function compareOptional(
+    run: PourRun,
+    label: string,
+    requested: unknown,
+    effective: unknown,
+  ): void {
+    if (requested === undefined) return;
+    const same =
+      finite(requested) && finite(effective)
+        ? Math.abs(requested - effective) <= 0.01
+        : requested === effective;
+    if (!same) {
+      run.warnings.push(
+        `${label}: requested ${JSON.stringify(requested)}, effective ${JSON.stringify(effective ?? null)}.`,
+      );
+    }
+  }
+
+  async function verifyPour(run: PourRun, id: string): Promise<string[]> {
+    let pour: unknown;
+    try {
+      pour = await invoke(run.classes.pour, 'get', id);
+    } catch (error) {
+      return [`Pour.get threw: ${message(error)}`];
+    }
+    if (!pour) return ['Pour.get returned nothing for the new pour.'];
+    const s = (key: string) => readState(pour, key);
+    const r = run.request;
+    run.effective = {
+      net: s('Net'),
+      layer: s('Layer'),
+      fillMethod: s('PourFillMethod'),
+      preserveSilos: s('PreserveSilos'),
+      pourName: s('PourName'),
+      priority: s('PourPriority'),
+      lineWidth: s('LineWidth'),
+      lock: s('PrimitiveLock'),
+    };
+    const e = run.effective;
+    compareOptional(run, 'pourName', r.pourName, e.pourName);
+    compareOptional(run, 'priority', r.priority, e.priority);
+    compareOptional(run, 'lineWidth', r.lineWidth, e.lineWidth);
+    compareOptional(run, 'lock', r.lock, e.lock);
+    const hard: Array<[string, unknown, unknown]> = [
+      ['net', r.netName, e.net],
+      ['layer', r.layer, e.layer],
+      ['fillMethod', r.fillMethod, e.fillMethod],
+      ['preserveSilos', r.preserveSilos, e.preserveSilos],
+    ];
+    return hard
+      .filter(([, want, got]) => want !== got)
+      .map(
+        ([key, want, got]) =>
+          `${key} read back ${JSON.stringify(got ?? null)}, expected ${JSON.stringify(want)}.`,
+      );
+  }
+
+  async function rebuildOnce(run: PourRun, attempt: RebuildAttempt, id: string): Promise<boolean> {
+    try {
+      const returned =
+        attempt.strategy === 'ids'
+          ? await invoke(run.classes.pour, 'rebuildCopperRegions', [id])
+          : await invoke(run.classes.pour, 'rebuildCopperRegionsByLayer', run.request.layer);
+      attempt.returnedCount = Array.isArray(returned) ? returned.length : null;
+    } catch (error) {
+      attempt.error = message(error);
+    }
+    const records = await readPouredRecords(run.classes.poured, readState);
+    if (!records) {
+      attempt.readBack = 'unreadable';
+      return false;
+    }
+    run.fill = attributeFill(records, id);
+    attempt.fillCount = run.fill.fillCount;
+    run.collateral = changedSources(run.baselinePoured, records).filter((key) => key !== id);
+    return run.fill.fillCount > 0;
+  }
+
+  /** Rebuild by id first, then by layer; success only by Poured attribution to the new id. */
+  async function rebuildAndAttribute(run: PourRun, id: string): Promise<boolean> {
+    const strategies: Array<RebuildAttempt['strategy']> = [];
+    if (run.capabilities.rebuildByIds) strategies.push('ids');
+    if (run.capabilities.rebuildByLayer) strategies.push('layer');
+    for (const strategy of strategies) {
+      const attempt: RebuildAttempt = { strategy };
+      run.attempts.push(attempt);
+      if (await rebuildOnce(run, attempt, id)) return true;
+    }
+    return false;
+  }
+
+  async function executePour(run: PourRun, polygon: unknown): Promise<Outcome> {
+    const created = await createPour(run, polygon);
+    if ('outcome' in created) return created.outcome;
+    const id = created.newId;
+    run.pourId = id;
+    const mismatches = await verifyPour(run, id);
+    if (mismatches.length > 0) return undo(run, [id], [id], mismatches.join(' '));
+    if (await rebuildAndAttribute(run, id)) return commit(run, 'created_filled');
+    if (run.request.allowUnfilled) {
+      run.warnings.push('No copper fill is attributed to the new pour (allowUnfilled).');
+      return commit(run, 'created_unfilled');
+    }
+    return undo(run, [id], [id], 'No copper fill is attributed to the new pour.');
+  }
+
+  async function guardedExecute(run: PourRun, polygon: unknown): Promise<Outcome> {
+    try {
+      return await executePour(run, polygon);
+    } catch (error) {
+      run.errors.push(`Unexpected failure: ${message(error)}`);
+      if (run.group.state === 'open') await closeGroup(run, 'rollback');
+      return 'unknown';
+    }
+  }
+
+  function pourResult(run: PourRun, outcome: Outcome, boardGeometry: ZoneOutlineEvidence) {
+    return {
+      outcome,
+      ...(run.pourId !== undefined ? { pourId: run.pourId } : {}),
+      persisted: false,
+      capabilities: run.capabilities,
+      commandGroup: run.group,
+      rebuild: run.attempts,
+      fill: run.fill ?? null,
+      effective: run.effective ?? null,
+      rollback: run.rollback,
+      ...(run.rollbackReadBack ? { rollbackReadBack: run.rollbackReadBack } : {}),
+      collateralPourIds: run.collateral,
+      boardGeometry,
+      warnings: run.warnings,
+      errors: run.errors,
+    };
+  }
+
+  async function runAddPour(request: PourRequest): Promise<unknown> {
+    await dependencies.requireActivePcbContext();
+    const { classes, capabilities } = resolveAddRuntime(request);
+    await assertNet(classes, request.netName);
+    await assertLayer(classes, request.layer);
+    const boardGeometry = await checkBoardGeometry(request);
+    const polygon = buildPolygon(classes, request);
+    const baselineIds = await readIds(classes.pour);
+    const baselinePoured = await readPouredRecords(classes.poured, readState);
+    if (!baselineIds || !baselinePoured) {
+      throw fail('INVENTORY_UNREADABLE', 'Pour/Poured inventory unreadable; nothing written.');
+    }
+    const group = await openGroup(classes, capabilities, request);
+    const run: PourRun = {
+      classes,
+      capabilities,
+      request,
+      baselineIds,
+      baselinePoured,
+      group,
+      attempts: [],
+      warnings: [],
+      errors: [],
+      collateral: [],
+      rollback: 'not_needed',
+    };
+    requiresReconciliation = true;
+    const outcome = await guardedExecute(run, polygon);
+    const settled = outcome !== 'unknown' && run.group.state !== 'dangling';
+    if (settled) requiresReconciliation = false;
+    return pourResult(run, outcome, boardGeometry);
+  }
+
+  function assertIdle(checkReconciliation: boolean): void {
+    if (inProgress) throw fail('POUR_BUSY', 'A pour operation is already running.');
+    if (checkReconciliation && requiresReconciliation) {
+      throw fail(
+        'RECONCILIATION_REQUIRED',
+        'A previous pour write ended unverified. Inspect the PCB and reload the extension; nothing written.',
+      );
+    }
+  }
+
+  async function exclusive<T>(run: () => Promise<T>): Promise<T> {
+    inProgress = true;
+    try {
+      return await run();
+    } finally {
+      inProgress = false;
+    }
+  }
+
+  // ── pcb.rebuildPours ────────────────────────────────────────────────────
+
+  function parseRebuild(params: Record<string, unknown>) {
+    if (params.strategy === 'layer') {
+      if (!isCopperLayer(params.layer))
+        throw fail('INVALID_PARAMS', 'layer must be a copper layer.');
+      return { strategy: 'layer' as const, layer: params.layer };
+    }
+    const ids = params.pourIds;
+    const ok =
+      params.strategy === 'ids' &&
+      Array.isArray(ids) &&
+      ids.length > 0 &&
+      ids.length <= 200 &&
+      ids.every((id) => typeof id === 'string' && id.trim() !== '');
+    if (!ok) throw fail('INVALID_PARAMS', 'strategy ids needs 1-200 pourIds.');
+    return { strategy: 'ids' as const, pourIds: [...new Set(ids as string[])] };
+  }
+
+  async function rebuildTargets(
+    pour: unknown,
+    request: ReturnType<typeof parseRebuild>,
+  ): Promise<string[]> {
+    if (request.strategy === 'layer') {
+      const ids = await invoke(pour, 'getAllPrimitiveId', undefined, request.layer);
+      if (!Array.isArray(ids)) throw fail('INVENTORY_UNREADABLE', 'Pour ids unreadable.');
+      return ids as string[];
+    }
+    const all = await readIds(pour);
+    if (!all) throw fail('INVENTORY_UNREADABLE', 'Pour ids unreadable.');
+    const missing = request.pourIds.filter((id) => !all.has(id));
+    if (missing.length > 0)
+      throw fail('POUR_NOT_FOUND', `Unknown pour ids: ${missing.join(', ')}.`);
+    return request.pourIds;
+  }
+
+  async function runRebuild(request: ReturnType<typeof parseRebuild>): Promise<unknown> {
+    await dependencies.requireActivePcbContext();
+    const classes = readClasses();
+    requireMembers(classes, [
+      ['pour', 'getAllPrimitiveId'],
+      ['poured', 'getAll'],
+      ['pour', request.strategy === 'ids' ? 'rebuildCopperRegions' : 'rebuildCopperRegionsByLayer'],
+    ]);
+    const targets = await rebuildTargets(classes.pour, request);
+    const before = await readPouredRecords(classes.poured, readState);
+    if (!before)
+      throw fail('INVENTORY_UNREADABLE', 'Poured inventory unreadable; nothing rebuilt.');
+    let returnedCount: number | null = null;
+    let error: string | undefined;
+    try {
+      const returned =
+        request.strategy === 'ids'
+          ? await invoke(classes.pour, 'rebuildCopperRegions', targets)
+          : await invoke(classes.pour, 'rebuildCopperRegionsByLayer', request.layer);
+      returnedCount = Array.isArray(returned) ? returned.length : null;
+    } catch (caught) {
+      error = message(caught);
+    }
+    const after = await readPouredRecords(classes.poured, readState);
+    return rebuildResult(request.strategy, capabilitiesOf(classes), targets, before, after, {
+      returnedCount,
+      error,
+    });
+  }
+
+  function rebuildResult(
+    strategy: 'ids' | 'layer',
+    capabilities: PourCapabilities,
+    targets: string[],
+    before: PouredRecord[],
+    after: PouredRecord[] | undefined,
+    native: { returnedCount: number | null; error?: string },
+  ) {
+    const base = {
+      strategy,
+      capabilities,
+      persisted: false,
+      nativeReturnedCount: native.returnedCount,
+    };
+    const extra = native.error !== undefined ? { error: native.error } : {};
+    if (!after) {
+      const results = targets.map((pourId) => ({ pourId, status: 'unverified' as const }));
+      return { ...base, ...extra, complete: false, results, collateralPourIds: [] };
+    }
+    const changed = new Set(changedSources(before, after));
+    const results = targets.map((pourId) => {
+      const fill = attributeFill(after, pourId);
+      const status = fill.fillCount > 0 ? ('rebuilt' as const) : ('no-copper' as const);
+      return { pourId, status, ...fill, changed: changed.has(pourId) };
+    });
+    const collateralPourIds = [...changed].filter((key) => !targets.includes(key));
+    return { ...base, ...extra, complete: true, results, collateralPourIds };
+  }
+
   return {
-    async addPour() {
-      throw unsupported('pcb.addPour');
+    async addPour(params) {
+      assertIdle(true);
+      const request = parsePourRequest(params);
+      return exclusive(() => runAddPour(request));
     },
-    async rebuildPours() {
-      throw unsupported('pcb.rebuildPours');
+    async rebuildPours(params) {
+      assertIdle(false);
+      const request = parseRebuild(params);
+      return exclusive(() => runRebuild(request));
     },
   };
 }

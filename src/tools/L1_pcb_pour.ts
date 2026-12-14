@@ -1,11 +1,1185 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { z } from 'zod';
 import { type EnvConfig } from '../config/env.js';
+import {
+  MAX_IMAGE_BYTES,
+  POUR_FILL_METHODS,
+  boundsMatch,
+  findPolygonSource,
+  isCopperLayer,
+  isImageLayer,
+  parseImageHeader,
+  pourBounds,
+  pourGeometryIssues,
+  pourNameWithNonce,
+  pourPolygonSource,
+  sourceBounds,
+  type ImageHeader,
+  type PourGeometry,
+  type PourRectangle,
+} from '../pcb-layout/pour-plan.js';
+import { currentPcbProjectId } from './L1_pcb_primitives.js';
+import {
+  bridgeErrorCode,
+  callNative,
+  isBridgeNotSent,
+  isBridgeTimeout,
+  isNativeUnavailable,
+  nativeState,
+  nativeWriteEnvelope,
+  nativeWriteEnvelopeShape,
+  nativeWriteModeSchema,
+  rollbackStatusSchema,
+  type NativeWriteMode,
+  type RollbackStatus,
+  type WriteOutcome,
+} from './native-call.js';
+import {
+  isTargetDocumentError,
+  pinTargetDocument,
+  pinnedNativeOptions,
+  withPinnedTarget,
+  type PinnedTargetDocument,
+} from './native-call-target.js';
+import { DANGLING_GROUP_HINT, getOpenGroup, markDangling } from './pcb-command-group.js';
 import { type ToolRegistry } from './registry.js';
+import { writeModeSchema } from './transaction.js';
+import { type ToolContext, type ToolDefinition } from './types.js';
 
-// Stream A: pour
+// ── Shared ─────────────────────────────────────────────────────────────────
+
+/** pcb.addPour runs begin → create → verify → rebuild → commit/rollback in one RPC. */
+export const POUR_TIMEOUT_MS = 120_000;
+export const REBUILD_POURS_TIMEOUT_MS = 120_000;
+export const IMAGE_TIMEOUT_MS = 60_000;
+const FRAME_RESERVE_BYTES = 8192;
+const DEFAULT_MAX_PAYLOAD = 1_048_576;
+const CONFIRM_REQUIRED = 'CONFIRM_WRITE_REQUIRED: mode=apply requires confirmWrite=true.';
+const CONTROL_KEYS = new Set([
+  'expectedPcbUuid',
+  'expectedSchematicPageUuid',
+  'expectedProjectUuid',
+  'writeMode',
+]);
+/** Extension refusals raised before any native write. */
+const PRE_WRITE_CODES = new Set([
+  'INVALID_PARAMS',
+  'NATIVE_API_UNAVAILABLE',
+  'NET_NOT_FOUND',
+  'LAYER_NOT_AVAILABLE',
+  'GEOMETRY_INVALID',
+  'GEOMETRY_OUTSIDE_BOARD',
+  'PREFLIGHT_UNAVAILABLE',
+  'INVENTORY_UNREADABLE',
+  'POUR_BUSY',
+  'POUR_NOT_FOUND',
+  'RECONCILIATION_REQUIRED',
+  'COMMAND_GROUP_STATE_UNKNOWN',
+  'IMAGE_TRACE_FAILED',
+  'PAYLOAD_TOO_LARGE',
+  'STAGED_FILE_NOT_FOUND',
+  'TARGET_DOCUMENT_MISMATCH',
+  'TARGET_PROJECT_MISMATCH',
+  'CONTEXT_UNAVAILABLE',
+  'PROJECT_INACTIVE',
+]);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function issuesText(error: z.ZodError): string {
+  return `Invalid input: ${error.issues.map((issue) => issue.message).join('; ')}`;
+}
+
+function stripControls(input: unknown): Record<string, unknown> {
+  const record = isRecord(input) ? input : {};
+  return Object.fromEntries(Object.entries(record).filter(([key]) => !CONTROL_KEYS.has(key)));
+}
+
+function requestedMode(body: Record<string, unknown>): NativeWriteMode {
+  return body.mode === 'apply' ? 'apply' : 'preview';
+}
+
+/** True when the failure provably happened before any native write. */
+function failedBeforeWrite(err: unknown): boolean {
+  if (isTargetDocumentError(err) || isBridgeNotSent(err) || isNativeUnavailable(err)) return true;
+  const code = bridgeErrorCode(err);
+  return code !== undefined && PRE_WRITE_CODES.has(code);
+}
+
+function prefixedError(err: unknown): string {
+  const code = bridgeErrorCode(err) ?? (isTargetDocumentError(err) ? err.code : undefined);
+  const text = errorText(err);
+  return code && !text.startsWith(code) ? `${code}: ${text}` : text;
+}
+
+function stringList(value: unknown): string[] {
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === 'string')
+    : [];
+}
+
+const milCoordinate = (label: string) =>
+  z.number().finite().describe(`${label} in native PCB mil (1 mil = 0.0254 mm).`);
+const modeField = nativeWriteModeSchema
+  .default('preview')
+  .describe('preview performs no design write; apply writes and reads back.');
+const confirmWriteField = z
+  .literal(true)
+  .optional()
+  .describe('Must be the literal boolean true when mode is apply.');
+const copperLayerField = z
+  .number()
+  .int()
+  .refine(isCopperLayer, { message: 'layer must be a copper layer: 1, 2 or inner 15-44.' })
+  .describe('Copper layer id: TOP=1, BOTTOM=2, inner layers 15-44.');
+
+// ── easyeda_pcb_add_pour ───────────────────────────────────────────────────
+
+const pointSchema = z.object({ x: milCoordinate('X'), y: milCoordinate('Y') }).strict();
+const rectangleSchema = z
+  .object({
+    x: milCoordinate('Top-left X'),
+    y: milCoordinate('Top-left Y'),
+    width: z.number().finite().positive().describe('Width in mil, extending to +X.'),
+    height: z.number().finite().positive().describe('Height in mil, extending to -Y.'),
+  })
+  .strict();
+
+export const pcbAddPourInputSchema = z
+  .object({
+    mode: modeField,
+    netName: z.string().trim().min(1).max(255).describe('Exact net name present on the PCB.'),
+    layer: copperLayerField,
+    rectangle: rectangleSchema
+      .optional()
+      .describe('Rectangular outline; (x, y) is the top-left corner.'),
+    polygon: z
+      .array(pointSchema)
+      .min(3)
+      .max(512)
+      .optional()
+      .describe('Simple polygon of 3-512 vertices in mil; closure is implicit.'),
+    fillMethod: z.enum(POUR_FILL_METHODS).default('solid').describe('Pour fill method.'),
+    preserveSilos: z.boolean().default(false).describe('Keep isolated copper islands.'),
+    pourName: z
+      .string()
+      .trim()
+      .min(1)
+      .max(64)
+      .refine(
+        (name) => ![...name].some((c) => c.charCodeAt(0) < 0x20 || c.charCodeAt(0) === 0x7f),
+        {
+          message: 'pourName must not contain control characters',
+        },
+      )
+      .optional()
+      .describe('Pour name; a reconciliation suffix mcp-<8 hex> is always appended.'),
+    priority: z
+      .number()
+      .int()
+      .min(0)
+      .max(10_000)
+      .optional()
+      .describe('Requested pour priority; the canvas may reorder it (reported as a warning).'),
+    lineWidth: z
+      .number()
+      .finite()
+      .positive()
+      .max(1000)
+      .optional()
+      .describe('Outline width in mil.'),
+    lock: z.boolean().optional().describe('Lock the pour primitive.'),
+    allowUnfilled: z
+      .boolean()
+      .default(false)
+      .describe('Keep the pour when no copper fill could be generated (outcome created_unfilled).'),
+    confirmWrite: confirmWriteField,
+    writeMode: writeModeSchema.optional(),
+  })
+  .strict()
+  .refine((v) => (v.rectangle === undefined) !== (v.polygon === undefined), {
+    path: ['rectangle'],
+    message: 'Provide exactly one of rectangle or polygon.',
+  });
+
+type PourInput = z.infer<typeof pcbAddPourInputSchema>;
+
+const pourOutcomeSchema = z.enum([
+  'created_filled',
+  'created_unfilled',
+  'rolled_back',
+  'not_created',
+  'unknown',
+]);
+type PourOutcome = z.infer<typeof pourOutcomeSchema>;
+
+const pourPlanSchema = z.object({
+  path: z.literal('PCB_PrimitivePour.create'),
+  geometry: z.enum(['rectangle', 'polygon']),
+  polygonSource: z.array(z.union([z.string(), z.number()])),
+  bounds: z.object({ x: z.number(), y: z.number(), width: z.number(), height: z.number() }),
+  fillMethod: z.enum(POUR_FILL_METHODS),
+  preserveSilos: z.boolean(),
+  rebuild: z.string(),
+});
+type PourPlan = z.infer<typeof pourPlanSchema>;
+
+export const pcbAddPourOutputSchema = z.object({
+  success: z.boolean(),
+  ...nativeWriteEnvelopeShape,
+  outcome: pourOutcomeSchema.optional(),
+  pourId: z.string().optional(),
+  pourName: z.string().optional(),
+  nonce: z.string().optional(),
+  persisted: z.literal(false),
+  plan: pourPlanSchema.optional(),
+  liveReadiness: z.record(z.string(), z.unknown()).optional(),
+  capabilities: z.record(z.string(), z.boolean()).optional(),
+  commandGroup: z.record(z.string(), z.unknown()).optional(),
+  rebuild: z.array(z.unknown()).optional(),
+  fill: z.unknown().optional(),
+  effective: z.unknown().optional(),
+  collateralPourIds: z.array(z.string()).optional(),
+  boardGeometry: z.unknown().optional(),
+  warnings: z.array(z.string()),
+});
+type PourOutput = z.infer<typeof pcbAddPourOutputSchema>;
+
+type PourExtra = Partial<Omit<PourOutput, keyof typeof nativeWriteEnvelopeShape | 'persisted'>> & {
+  verified?: boolean;
+  readBack?: unknown;
+  rollback?: RollbackStatus;
+  errors?: string[];
+};
+
+function pourResult(
+  mode: NativeWriteMode,
+  outcome: WriteOutcome,
+  extra: PourExtra = {},
+): PourOutput {
+  const { verified, readBack, rollback, errors, success, warnings, ...rest } = extra;
+  const envelope = nativeWriteEnvelope({
+    mode,
+    writeOutcome: outcome,
+    verified,
+    readBack,
+    rollback,
+    errors,
+  });
+  return {
+    success: success ?? envelope.verified,
+    ...envelope,
+    persisted: false,
+    warnings: warnings ?? [],
+    ...rest,
+  };
+}
+
+function pourGeometry(input: PourInput): PourGeometry {
+  return input.rectangle
+    ? { kind: 'rectangle', rectangle: input.rectangle }
+    : { kind: 'polygon', points: input.polygon ?? [] };
+}
+
+export function buildPourPlan(input: PourInput): PourPlan | string[] {
+  const geometry = pourGeometry(input);
+  const issues = pourGeometryIssues(geometry);
+  if (issues.length > 0) return issues;
+  return {
+    path: 'PCB_PrimitivePour.create',
+    geometry: geometry.kind,
+    polygonSource: pourPolygonSource(geometry),
+    bounds: pourBounds(geometry),
+    fillMethod: input.fillMethod,
+    preserveSilos: input.preserveSilos,
+    rebuild:
+      'In one bridge RPC: command group (if available), create, read back, rebuildCopperRegions by id then by layer, ' +
+      'success only when Poured copper is attributed to the new pour, else rollback.',
+  };
+}
+
+function summarizeProbe(probe: unknown, layer: number): Record<string, unknown> {
+  const p = isRecord(probe) ? probe : {};
+  const geometry = isRecord(p.boardGeometry) ? p.boardGeometry : undefined;
+  const outside = geometry?.status === 'outside-board' || geometry?.intersection === 'outside';
+  // The zone probe verifies only TOP/BOTTOM; apply re-checks every layer in the extension.
+  const layerVerified = layer <= 2 ? p.layerVerified === true : null;
+  const blockers = [
+    ...(p.activePcb === true ? [] : ['active-pcb-unverified']),
+    ...(p.netVerified === true ? [] : ['net-not-in-active-pcb']),
+    ...(layerVerified === false ? ['copper-layer-unverified'] : []),
+    ...(outside ? ['outline-outside-board'] : []),
+  ];
+  return {
+    available: true,
+    activePcb: p.activePcb === true,
+    netVerified: p.netVerified === true,
+    layerVerified,
+    boardGeometry: geometry ?? null,
+    blockers,
+  };
+}
+
+async function liveReadiness(
+  ctx: ToolContext,
+  raw: unknown,
+  input: PourInput,
+  plan: PourPlan,
+): Promise<Record<string, unknown>> {
+  try {
+    const pinned = await pinTargetDocument(ctx, raw, 'pcb');
+    const projectId = await currentPcbProjectId(ctx, pinnedNativeOptions(pinned));
+    const probe = await ctx.bridge.call(
+      'pcb.zonePreflight',
+      withPinnedTarget(
+        { netName: input.netName, layer: input.layer, rectangle: plan.bounds, projectId },
+        pinned,
+      ),
+    );
+    return summarizeProbe(probe, input.layer);
+  } catch (err) {
+    return {
+      available: false,
+      blockers: ['live-preflight-unavailable'],
+      error: prefixedError(err),
+    };
+  }
+}
+
+type GroupMode = { external: boolean } | { refusal: string };
+
+function commandGroupMode(pcbUuid: string): GroupMode {
+  const tracked = getOpenGroup(pcbUuid);
+  if (!tracked) return { external: false };
+  if (tracked.state === 'dangling') {
+    return {
+      refusal: `COMMAND_GROUP_DANGLING: ${tracked.danglingReason ?? 'unknown state'}. ${DANGLING_GROUP_HINT}`,
+    };
+  }
+  if (tracked.owner === 'internal') {
+    return {
+      refusal: 'COMMAND_GROUP_BUSY: another PCB write is running in its own command group.',
+    };
+  }
+  return { external: true };
+}
+
+function pourBridgeParams(input: PourInput, pourName: string, external: boolean) {
+  return {
+    netName: input.netName,
+    layer: input.layer,
+    ...(input.rectangle ? { rectangle: input.rectangle } : { points: input.polygon }),
+    fillMethod: input.fillMethod,
+    preserveSilos: input.preserveSilos,
+    pourName,
+    ...(input.priority !== undefined ? { priority: input.priority } : {}),
+    ...(input.lineWidth !== undefined ? { lineWidth: input.lineWidth } : {}),
+    ...(input.lock !== undefined ? { lock: input.lock } : {}),
+    allowUnfilled: input.allowUnfilled,
+    ...(external ? { commandGroup: 'external' } : {}),
+  };
+}
+
+function geometryMatch(state: Record<string, unknown>, bounds: PourRectangle): boolean | null {
+  const source = findPolygonSource(state.ComplexPolygon);
+  const found = source ? sourceBounds(source) : undefined;
+  return found ? boundsMatch(found, bounds) : null;
+}
+
+/** Exactly one read-back after an unacknowledged pcb.addPour: find pours by nonce. */
+async function reconcileByNonce(
+  ctx: ToolContext,
+  pinned: PinnedTargetDocument,
+  input: PourInput,
+  plan: PourPlan,
+  nonce: string,
+): Promise<Record<string, unknown>> {
+  try {
+    const pours = await callNative(
+      ctx,
+      'PCB_PrimitivePour.getAll',
+      [input.netName, input.layer],
+      pinnedNativeOptions(pinned, { maxDepth: 8 }),
+    );
+    if (!Array.isArray(pours)) return { readable: false, nonce };
+    const matches = pours
+      .map(nativeState)
+      .filter(
+        (s): s is Record<string, unknown> =>
+          typeof s?.PourName === 'string' && s.PourName.includes(nonce),
+      )
+      .map((s) => ({
+        primitiveId: s.PrimitiveId ?? null,
+        pourName: s.PourName,
+        geometryMatches: geometryMatch(s, plan.bounds),
+      }));
+    return { readable: true, nonce, matches };
+  } catch (err) {
+    return { readable: false, nonce, error: errorText(err) };
+  }
+}
+
+interface PourAttempt {
+  ctx: ToolContext;
+  pinned: PinnedTargetDocument;
+  input: PourInput;
+  plan: PourPlan;
+  nonce: string;
+  pourName: string;
+  external: boolean;
+}
+
+async function pourFailure(attempt: PourAttempt, err: unknown): Promise<PourOutput> {
+  const base = { plan: attempt.plan, nonce: attempt.nonce, pourName: attempt.pourName };
+  if (failedBeforeWrite(err)) {
+    if (bridgeErrorCode(err) === 'COMMAND_GROUP_STATE_UNKNOWN') {
+      markDangling(attempt.pinned.uuid, errorText(err), {
+        name: attempt.pourName,
+        owner: 'internal',
+      });
+    }
+    return pourResult('apply', 'not_attempted', { ...base, errors: [prefixedError(err)] });
+  }
+  const timedOut = isBridgeTimeout(err);
+  if (timedOut && attempt.external) {
+    markDangling(
+      attempt.pinned.uuid,
+      `pcb.addPour timed out inside an external group: ${errorText(err)}`,
+    );
+  }
+  const readBack = await reconcileByNonce(
+    attempt.ctx,
+    attempt.pinned,
+    attempt.input,
+    attempt.plan,
+    attempt.nonce,
+  );
+  const hint = timedOut
+    ? 'pcb.addPour timed out; the extension may still be finishing (it rolls back or commits its own command group). Outcome unknown: inspect the PCB by the pour-name nonce before any retry; no automatic rollback or retry was attempted.'
+    : 'pcb.addPour failed after it may have written. Inspect the PCB by the pour-name nonce before any retry.';
+  return pourResult('apply', 'unknown', { ...base, readBack, errors: [prefixedError(err), hint] });
+}
+
+const OUTCOME_WRITE: Record<PourOutcome, WriteOutcome> = {
+  created_filled: 'applied',
+  created_unfilled: 'applied',
+  rolled_back: 'not_applied',
+  not_created: 'not_applied',
+  unknown: 'unknown',
+};
+
+function mapPourReply(attempt: PourAttempt, reply: unknown): PourOutput {
+  const r = isRecord(reply) ? reply : {};
+  const outcome = pourOutcomeSchema.safeParse(r.outcome);
+  const base = { plan: attempt.plan, nonce: attempt.nonce, pourName: attempt.pourName };
+  if (!outcome.success) {
+    return pourResult('apply', 'unknown', {
+      ...base,
+      errors: ['pcb.addPour returned an unrecognised result.'],
+    });
+  }
+  const group = isRecord(r.commandGroup) ? r.commandGroup : undefined;
+  const errors = stringList(r.errors);
+  if (group?.state === 'dangling') {
+    markDangling(attempt.pinned.uuid, 'pcb.addPour could not close its command group', {
+      name: attempt.pourName,
+      owner: 'internal',
+    });
+    errors.push(DANGLING_GROUP_HINT);
+  }
+  const writeOutcome = OUTCOME_WRITE[outcome.data];
+  return pourResult('apply', writeOutcome, {
+    ...base,
+    ...pourReplyDetails(r),
+    outcome: outcome.data,
+    verified: writeOutcome === 'applied' && group?.state !== 'dangling',
+    errors,
+  });
+}
+
+/** Optional extension reply fields, passed through only when well-formed. */
+function pourReplyDetails(r: Record<string, unknown>): PourExtra {
+  const rollback = rollbackStatusSchema.safeParse(r.rollback);
+  return {
+    ...(typeof r.pourId === 'string' ? { pourId: r.pourId } : {}),
+    ...(rollback.success ? { rollback: rollback.data } : {}),
+    ...(r.rollbackReadBack !== undefined ? { readBack: r.rollbackReadBack } : {}),
+    ...(isRecord(r.capabilities)
+      ? { capabilities: r.capabilities as Record<string, boolean> }
+      : {}),
+    ...(isRecord(r.commandGroup) ? { commandGroup: r.commandGroup } : {}),
+    rebuild: Array.isArray(r.rebuild) ? r.rebuild : [],
+    fill: r.fill ?? null,
+    effective: r.effective ?? null,
+    collateralPourIds: stringList(r.collateralPourIds),
+    boardGeometry: r.boardGeometry ?? null,
+    warnings: stringList(r.warnings),
+  };
+}
+
+async function applyPour(
+  ctx: ToolContext,
+  raw: unknown,
+  input: PourInput,
+  plan: PourPlan,
+): Promise<PourOutput> {
+  let pinned: PinnedTargetDocument;
+  try {
+    pinned = await pinTargetDocument(ctx, raw, 'pcb');
+  } catch (err) {
+    return pourResult('apply', 'not_attempted', { plan, errors: [prefixedError(err)] });
+  }
+  const group = commandGroupMode(pinned.uuid);
+  if ('refusal' in group)
+    return pourResult('apply', 'not_attempted', { plan, errors: [group.refusal] });
+  const nonce = `mcp-${crypto.randomBytes(4).toString('hex')}`;
+  const pourName = pourNameWithNonce(input.pourName, nonce);
+  const attempt: PourAttempt = {
+    ctx,
+    pinned,
+    input,
+    plan,
+    nonce,
+    pourName,
+    external: group.external,
+  };
+  let reply: unknown;
+  try {
+    reply = await ctx.bridge.call(
+      'pcb.addPour',
+      withPinnedTarget(pourBridgeParams(input, pourName, group.external), pinned),
+      { timeoutMs: POUR_TIMEOUT_MS },
+    );
+  } catch (err) {
+    return pourFailure(attempt, err);
+  }
+  return mapPourReply(attempt, reply);
+}
+
+export async function handlePcbAddPour(ctx: ToolContext, raw: unknown): Promise<PourOutput> {
+  const body = stripControls(raw);
+  const parsed = pcbAddPourInputSchema.safeParse(body);
+  if (!parsed.success) {
+    return pourResult(requestedMode(body), 'not_attempted', { errors: [issuesText(parsed.error)] });
+  }
+  const input = parsed.data;
+  const plan = buildPourPlan(input);
+  if (Array.isArray(plan)) return pourResult(input.mode, 'not_attempted', { errors: plan });
+  if (input.mode === 'preview') {
+    const readiness = await liveReadiness(ctx, raw, input, plan);
+    return pourResult('preview', 'not_attempted', {
+      success: true,
+      plan,
+      liveReadiness: readiness,
+    });
+  }
+  if (input.confirmWrite !== true) {
+    return pourResult('apply', 'not_attempted', { plan, errors: [CONFIRM_REQUIRED] });
+  }
+  return applyPour(ctx, raw, input, plan);
+}
+
+// ── handlePcbRebuildPours (wired later into easyeda_pcb_rebuild_copper) ─────
+
+export const pcbRebuildPoursInputSchema = z
+  .object({
+    strategy: z
+      .enum(['ids', 'layer'])
+      .describe('ids: rebuild the listed pours; layer: one copper layer.'),
+    pourIds: z.array(z.string().trim().min(1)).min(1).max(200).optional(),
+    layer: copperLayerField.optional(),
+  })
+  .strict()
+  .refine(
+    (v) =>
+      v.strategy === 'ids'
+        ? v.pourIds !== undefined && v.layer === undefined
+        : v.layer !== undefined && v.pourIds === undefined,
+    {
+      path: ['strategy'],
+      message: 'strategy ids needs pourIds only; strategy layer needs layer only.',
+    },
+  );
+
+export const pcbRebuildPoursOutputSchema = z.object({
+  success: z.boolean(),
+  ...nativeWriteEnvelopeShape,
+  persisted: z.literal(false),
+  strategy: z.enum(['ids', 'layer']).optional(),
+  complete: z.boolean().optional(),
+  results: z.array(z.record(z.string(), z.unknown())).optional(),
+  collateralPourIds: z.array(z.string()).optional(),
+  capabilities: z.record(z.string(), z.boolean()).optional(),
+});
+export type PcbRebuildPoursOutput = z.infer<typeof pcbRebuildPoursOutputSchema>;
+
+function rebuildResult(
+  outcome: WriteOutcome,
+  extra: Partial<PcbRebuildPoursOutput> & {
+    verified?: boolean;
+    errors?: string[];
+    readBack?: unknown;
+  } = {},
+): PcbRebuildPoursOutput {
+  const { verified, errors, readBack, success, ...rest } = extra;
+  const envelope = nativeWriteEnvelope({
+    mode: 'apply',
+    writeOutcome: outcome,
+    verified,
+    errors,
+    readBack,
+  });
+  return { success: success ?? envelope.verified, ...envelope, persisted: false, ...rest };
+}
+
+function mapRebuildReply(reply: unknown): PcbRebuildPoursOutput {
+  const r = isRecord(reply) ? reply : {};
+  const results = Array.isArray(r.results) ? r.results.filter(isRecord) : [];
+  const complete = r.complete === true;
+  const errors = typeof r.error === 'string' ? [`Native rebuild error: ${r.error}`] : [];
+  const allRebuilt =
+    complete && results.length > 0 && results.every((item) => item.status === 'rebuilt');
+  return rebuildResult(complete ? 'applied' : 'unknown', {
+    verified: complete,
+    success: allRebuilt && errors.length === 0,
+    ...(r.strategy === 'ids' || r.strategy === 'layer' ? { strategy: r.strategy } : {}),
+    complete,
+    results,
+    collateralPourIds: stringList(r.collateralPourIds),
+    ...(isRecord(r.capabilities)
+      ? { capabilities: r.capabilities as Record<string, boolean> }
+      : {}),
+    errors,
+  });
+}
+
+/** Rebuild pour copper through bridge pcb.rebuildPours with fills attributed per pour id. */
+export async function handlePcbRebuildPours(
+  ctx: ToolContext,
+  input: unknown,
+): Promise<PcbRebuildPoursOutput> {
+  const parsed = pcbRebuildPoursInputSchema.safeParse(stripControls(input));
+  if (!parsed.success)
+    return rebuildResult('not_attempted', { errors: [issuesText(parsed.error)] });
+  let pinned: PinnedTargetDocument;
+  try {
+    pinned = await pinTargetDocument(ctx, input, 'pcb');
+  } catch (err) {
+    return rebuildResult('not_attempted', { errors: [prefixedError(err)] });
+  }
+  const { strategy, pourIds, layer } = parsed.data;
+  try {
+    const reply = await ctx.bridge.call(
+      'pcb.rebuildPours',
+      withPinnedTarget(strategy === 'ids' ? { strategy, pourIds } : { strategy, layer }, pinned),
+      { timeoutMs: REBUILD_POURS_TIMEOUT_MS },
+    );
+    return mapRebuildReply(reply);
+  } catch (err) {
+    if (failedBeforeWrite(err))
+      return rebuildResult('not_attempted', { errors: [prefixedError(err)] });
+    const hint = isBridgeTimeout(err)
+      ? 'Rebuild timed out; outcome unknown. Inspect copper before any retry.'
+      : 'Rebuild failed after it may have run; inspect copper before any retry.';
+    return rebuildResult('unknown', { errors: [prefixedError(err), hint] });
+  }
+}
+
+// ── easyeda_pcb_add_image ──────────────────────────────────────────────────
+
+const traceSchema = z
+  .object({
+    tolerance: z.number().min(0).max(1).optional().describe('Trace tolerance 0-1.'),
+    simplification: z.number().min(0).max(1).optional().describe('Simplification 0-1.'),
+    smoothing: z.number().min(0).max(1.33).optional().describe('Smoothing 0-1.33.'),
+    despeckling: z.number().min(0).max(5).optional().describe('Despeckling 0-5.'),
+    whiteAsBackground: z.boolean().optional().describe('Treat white as background.'),
+    invert: z.boolean().optional().describe('Invert the traced image.'),
+  })
+  .strict();
+
+export const pcbAddImageInputSchema = z
+  .object({
+    mode: modeField,
+    filePath: z
+      .string()
+      .trim()
+      .min(1)
+      .max(260)
+      .optional()
+      .describe('PNG or JPEG inside ARTIFACT_DIR, relative to it. Local server only.'),
+    contentBase64: z
+      .string()
+      .min(4)
+      .max(Math.ceil(MAX_IMAGE_BYTES / 3) * 4)
+      .optional()
+      .describe('PNG or JPEG bytes as canonical base64 (at most 512 KiB decoded).'),
+    fileName: z
+      .string()
+      .trim()
+      .min(1)
+      .max(128)
+      .regex(/^[^\\/\0]+$/, 'fileName must not contain path separators')
+      .optional()
+      .describe('File name for contentBase64; defaults to the filePath base name.'),
+    expectedSha256: z
+      .string()
+      .regex(/^[0-9a-fA-F]{64}$/)
+      .optional(),
+    x: milCoordinate('Bounding-box top-left X'),
+    y: milCoordinate('Bounding-box top-left Y'),
+    layer: z
+      .number()
+      .int()
+      .refine(isImageLayer, { message: 'layer must be a TPCB_LayersOfImage id.' })
+      .describe(
+        'Image layer: copper 1/2/15-44, silkscreen 3/4, solder mask 5/6, assembly 9/10, document 13, mechanical 14, drill drawing 56, custom 71-100.',
+      ),
+    width: z.number().finite().positive().optional().describe('Placed width in mil.'),
+    height: z.number().finite().positive().optional().describe('Placed height in mil.'),
+    rotation: z.number().finite().min(-360).max(360).optional().describe('Rotation in degrees.'),
+    mirror: z.boolean().optional().describe('Mirror horizontally.'),
+    lock: z.boolean().optional().describe('Lock the image primitive.'),
+    trace: traceSchema
+      .optional()
+      .describe('Bitmap trace options for convertImageToComplexPolygon.'),
+    confirmWrite: confirmWriteField,
+    writeMode: writeModeSchema.optional(),
+  })
+  .strict()
+  .refine((v) => (v.filePath === undefined) !== (v.contentBase64 === undefined), {
+    path: ['filePath'],
+    message: 'Provide exactly one of filePath or contentBase64.',
+  })
+  .refine((v) => v.filePath !== undefined || v.fileName !== undefined, {
+    path: ['fileName'],
+    message: 'fileName is required with contentBase64.',
+  });
+
+type ImageInput = z.infer<typeof pcbAddImageInputSchema>;
+
+const imageSourceSchema = z.object({
+  fileName: z.string(),
+  mimeType: z.string(),
+  byteLength: z.number().int(),
+  sha256: z.string(),
+  imageWidth: z.number().int(),
+  imageHeight: z.number().int(),
+  requestBytes: z.number().int(),
+  requestLimitBytes: z.number().int(),
+});
+type ImageSource = z.infer<typeof imageSourceSchema>;
+
+const imageOutcomeSchema = z.enum(['created', 'rolled_back', 'not_created', 'unknown']);
+
+export const pcbAddImageOutputSchema = z.object({
+  success: z.boolean(),
+  ...nativeWriteEnvelopeShape,
+  outcome: imageOutcomeSchema.optional(),
+  primitiveId: z.string().optional(),
+  persisted: z.literal(false),
+  errorCode: z.string().optional(),
+  source: imageSourceSchema.optional(),
+  candidateIds: z.array(z.string()).optional(),
+  warnings: z.array(z.string()),
+});
+type ImageOutput = z.infer<typeof pcbAddImageOutputSchema>;
+
+interface Refusal {
+  code: string;
+  message: string;
+}
+
+interface PreparedImage {
+  bytes: Buffer;
+  header: ImageHeader;
+  source: ImageSource;
+}
+
+type ImageExtra = Partial<
+  Omit<ImageOutput, keyof typeof nativeWriteEnvelopeShape | 'persisted'>
+> & {
+  verified?: boolean;
+  readBack?: unknown;
+  rollback?: RollbackStatus;
+  errors?: string[];
+};
+
+function imageResult(
+  mode: NativeWriteMode,
+  outcome: WriteOutcome,
+  extra: ImageExtra = {},
+): ImageOutput {
+  const { verified, readBack, rollback, errors, success, warnings, ...rest } = extra;
+  const envelope = nativeWriteEnvelope({
+    mode,
+    writeOutcome: outcome,
+    verified,
+    readBack,
+    rollback,
+    errors,
+  });
+  return {
+    success: success ?? envelope.verified,
+    ...envelope,
+    persisted: false,
+    warnings: warnings ?? [],
+    ...rest,
+  };
+}
+
+function refusalResult(mode: NativeWriteMode, refusal: Refusal): ImageOutput {
+  return imageResult(mode, 'not_attempted', {
+    errorCode: refusal.code,
+    errors: [`${refusal.code}: ${refusal.message}`],
+  });
+}
+
+function isRefusal(value: unknown): value is Refusal {
+  return isRecord(value) && typeof value.code === 'string' && typeof value.message === 'string';
+}
+
+function frameLimit(ctx: ToolContext): number {
+  const configured = ctx.config.BRIDGE_MAX_PAYLOAD_SIZE;
+  const max = typeof configured === 'number' && configured > 0 ? configured : DEFAULT_MAX_PAYLOAD;
+  return Math.max(0, max - FRAME_RESERVE_BYTES);
+}
+
+function isInside(parent: string, child: string): boolean {
+  const relative = path.relative(parent, child);
+  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
+const IMAGE_EXTENSIONS: Record<ImageHeader['mimeType'], readonly string[]> = {
+  'image/png': ['.png'],
+  'image/jpeg': ['.jpg', '.jpeg'],
+};
+
+/** Open the canonical path once (no symlink follow) and read at most MAX_IMAGE_BYTES. */
+function readBoundedImage(target: string): Buffer | Refusal {
+  const fd = fs.openSync(
+    target,
+    fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0),
+  );
+  try {
+    const before = fs.fstatSync(fd);
+    if (!before.isFile())
+      return { code: 'FILE_UNAVAILABLE', message: 'Image must be a regular file.' };
+    if (before.size > MAX_IMAGE_BYTES || before.size === 0) {
+      return { code: 'IMAGE_TOO_LARGE', message: `Image must be 1-${MAX_IMAGE_BYTES} bytes.` };
+    }
+    const buffer = Buffer.alloc(before.size);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const count = fs.readSync(fd, buffer, offset, buffer.length - offset, null);
+      if (count === 0) break;
+      offset += count;
+    }
+    const after = fs.fstatSync(fd);
+    if (offset !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs) {
+      return { code: 'FILE_UNAVAILABLE', message: 'Image file changed while being read.' };
+    }
+    return buffer;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function loadImageFile(ctx: ToolContext, filePath: string): Buffer | Refusal {
+  if (ctx.config.MCP_BRIDGE_BACKEND === 'remote_relay') {
+    return {
+      code: 'HOSTED_FILE_UNSUPPORTED',
+      message: 'filePath reads a local file; use contentBase64.',
+    };
+  }
+  const artifactDir = path.resolve(ctx.config.artifactDir);
+  const target = path.resolve(artifactDir, filePath);
+  if (!isInside(artifactDir, target)) {
+    return { code: 'PATH_NOT_ALLOWED', message: 'filePath must stay inside ARTIFACT_DIR.' };
+  }
+  try {
+    const root = fs.realpathSync(artifactDir);
+    const resolved = fs.realpathSync(target);
+    if (!isInside(root, resolved)) {
+      return { code: 'PATH_NOT_ALLOWED', message: 'filePath resolves outside ARTIFACT_DIR.' };
+    }
+    return readBoundedImage(resolved);
+  } catch {
+    return { code: 'FILE_UNAVAILABLE', message: 'The image file could not be read.' };
+  }
+}
+
+function decodeImage(content: string): Buffer | Refusal {
+  const bytes = Buffer.from(content, 'base64');
+  if (bytes.length === 0 || bytes.toString('base64') !== content) {
+    return {
+      code: 'INVALID_BASE64',
+      message: 'contentBase64 is not canonical base64 or is empty.',
+    };
+  }
+  if (bytes.length > MAX_IMAGE_BYTES) {
+    return { code: 'IMAGE_TOO_LARGE', message: `Image must be at most ${MAX_IMAGE_BYTES} bytes.` };
+  }
+  return bytes;
+}
+
+function imageFileName(input: ImageInput): string {
+  return input.fileName ?? path.basename(input.filePath ?? 'image');
+}
+
+function checkImage(input: ImageInput, bytes: Buffer, limit: number): PreparedImage | Refusal {
+  const header = parseImageHeader(bytes);
+  if (!header) {
+    return {
+      code: 'UNSUPPORTED_IMAGE',
+      message: 'Only PNG or JPEG up to 8192x8192 pixels is supported.',
+    };
+  }
+  const fileName = imageFileName(input);
+  if (!IMAGE_EXTENSIONS[header.mimeType].includes(path.extname(fileName).toLowerCase())) {
+    return {
+      code: 'FILE_EXTENSION_MISMATCH',
+      message: `fileName extension does not match ${header.mimeType}.`,
+    };
+  }
+  const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
+  if (input.expectedSha256 !== undefined && input.expectedSha256.toLowerCase() !== sha256) {
+    return {
+      code: 'SHA256_MISMATCH',
+      message: `Image SHA-256 is ${sha256}, not the expected value.`,
+    };
+  }
+  const requestBytes = Math.ceil(bytes.length / 3) * 4 + 1024;
+  if (requestBytes > limit) {
+    return {
+      code: 'PAYLOAD_TOO_LARGE',
+      message: `The request would be about ${requestBytes} bytes; the bridge limit is ${limit}. Raise BRIDGE_MAX_PAYLOAD_SIZE or use a smaller image.`,
+    };
+  }
+  const source: ImageSource = {
+    fileName,
+    mimeType: header.mimeType,
+    byteLength: bytes.length,
+    sha256,
+    imageWidth: header.width,
+    imageHeight: header.height,
+    requestBytes,
+    requestLimitBytes: limit,
+  };
+  return { bytes, header, source };
+}
+
+export function prepareImage(ctx: ToolContext, input: ImageInput): PreparedImage | Refusal {
+  const bytes =
+    input.contentBase64 !== undefined
+      ? decodeImage(input.contentBase64)
+      : loadImageFile(ctx, input.filePath ?? '');
+  return Buffer.isBuffer(bytes) ? checkImage(input, bytes, frameLimit(ctx)) : bytes;
+}
+
+function imageBridgeParams(input: ImageInput, prepared: PreparedImage) {
+  const { source } = prepared;
+  const optional = {
+    width: input.width,
+    height: input.height,
+    rotation: input.rotation,
+    mirror: input.mirror,
+    lock: input.lock,
+  };
+  return {
+    file: {
+      inline: {
+        base64: prepared.bytes.toString('base64'),
+        byteLength: source.byteLength,
+        fileName: source.fileName,
+        mimeType: source.mimeType,
+      },
+    },
+    imageWidth: source.imageWidth,
+    imageHeight: source.imageHeight,
+    x: input.x,
+    y: input.y,
+    layer: input.layer,
+    ...Object.fromEntries(Object.entries(optional).filter(([, value]) => value !== undefined)),
+    ...(input.trace ? { trace: input.trace } : {}),
+  };
+}
+
+async function readImageIds(ctx: ToolContext, pinned: PinnedTargetDocument): Promise<string[]> {
+  const ids = await callNative(
+    ctx,
+    'PCB_PrimitiveImage.getAllPrimitiveId',
+    [],
+    pinnedNativeOptions(pinned),
+  );
+  if (!Array.isArray(ids))
+    throw new Error('PCB_PrimitiveImage.getAllPrimitiveId returned no id array.');
+  return ids.filter((id): id is string => typeof id === 'string');
+}
+
+async function imageFailure(
+  ctx: ToolContext,
+  pinned: PinnedTargetDocument,
+  before: Set<string>,
+  source: ImageSource,
+  err: unknown,
+): Promise<ImageOutput> {
+  if (failedBeforeWrite(err)) {
+    return imageResult('apply', 'not_attempted', { source, errors: [prefixedError(err)] });
+  }
+  const errors = [
+    prefixedError(err),
+    'Image write outcome unknown; inspect the PCB before any retry.',
+  ];
+  try {
+    const after = await readImageIds(ctx, pinned);
+    const candidateIds = after.filter((id) => !before.has(id));
+    return imageResult('apply', 'unknown', {
+      source,
+      candidateIds,
+      readBack: { candidateIds },
+      errors,
+    });
+  } catch (readErr) {
+    return imageResult('apply', 'unknown', {
+      source,
+      errors: [...errors, `Read-back failed: ${errorText(readErr)}`],
+    });
+  }
+}
+
+const IMAGE_OUTCOME_WRITE: Record<z.infer<typeof imageOutcomeSchema>, WriteOutcome> = {
+  created: 'applied',
+  rolled_back: 'not_applied',
+  not_created: 'not_applied',
+  unknown: 'unknown',
+};
+
+function mapImageReply(reply: unknown, source: ImageSource): ImageOutput {
+  const r = isRecord(reply) ? reply : {};
+  const outcome = imageOutcomeSchema.safeParse(r.outcome);
+  if (!outcome.success) {
+    return imageResult('apply', 'unknown', {
+      source,
+      errors: ['pcb.addImage returned an unrecognised result.'],
+    });
+  }
+  const errors = stringList(r.errors);
+  const rollback = rollbackStatusSchema.safeParse(r.rollback);
+  const writeOutcome = IMAGE_OUTCOME_WRITE[outcome.data];
+  return imageResult('apply', writeOutcome, {
+    source,
+    outcome: outcome.data,
+    verified: writeOutcome === 'applied' && errors.length === 0,
+    ...(typeof r.primitiveId === 'string' ? { primitiveId: r.primitiveId } : {}),
+    ...(r.readBack !== undefined ? { readBack: r.readBack } : {}),
+    ...(rollback.success ? { rollback: rollback.data } : {}),
+    ...(Array.isArray(r.candidateIds) ? { candidateIds: stringList(r.candidateIds) } : {}),
+    warnings: stringList(r.warnings),
+    errors,
+  });
+}
+
+async function applyImage(
+  ctx: ToolContext,
+  raw: unknown,
+  input: ImageInput,
+  prepared: PreparedImage,
+): Promise<ImageOutput> {
+  const source = prepared.source;
+  let pinned: PinnedTargetDocument;
+  let before: Set<string>;
+  try {
+    pinned = await pinTargetDocument(ctx, raw, 'pcb');
+    before = new Set(await readImageIds(ctx, pinned));
+  } catch (err) {
+    return imageResult('apply', 'not_attempted', { source, errors: [prefixedError(err)] });
+  }
+  try {
+    const reply = await ctx.bridge.call(
+      'pcb.addImage',
+      withPinnedTarget(imageBridgeParams(input, prepared), pinned),
+      { timeoutMs: IMAGE_TIMEOUT_MS },
+    );
+    return mapImageReply(reply, source);
+  } catch (err) {
+    return imageFailure(ctx, pinned, before, source, err);
+  }
+}
+
+export async function handlePcbAddImage(ctx: ToolContext, raw: unknown): Promise<ImageOutput> {
+  const body = stripControls(raw);
+  const parsed = pcbAddImageInputSchema.safeParse(body);
+  if (!parsed.success) {
+    return imageResult(requestedMode(body), 'not_attempted', {
+      errors: [issuesText(parsed.error)],
+    });
+  }
+  const input = parsed.data;
+  const prepared = prepareImage(ctx, input);
+  if (isRefusal(prepared)) return refusalResult(input.mode, prepared);
+  if (input.mode === 'preview') {
+    return imageResult('preview', 'not_attempted', { success: true, source: prepared.source });
+  }
+  if (input.confirmWrite !== true) {
+    return imageResult('apply', 'not_attempted', {
+      source: prepared.source,
+      errors: [CONFIRM_REQUIRED],
+    });
+  }
+  return applyImage(ctx, raw, input, prepared);
+}
+
+// ── Registration ───────────────────────────────────────────────────────────
+
+const pourWriteMetadata = {
+  profile: 'full',
+  evidence: ['pro-api-types', 'inferred'],
+  confirmWrite: true,
+  confirmationPolicy: 'apply-mode',
+  sideEffect: 'design-mutation',
+  group: 'pcb-write',
+  version: '1.0.0',
+} satisfies Partial<ToolDefinition>;
+
 /** Copper pour creation and pour rebuild tools (bridge pcb.addPour / pcb.rebuildPours), PCB image placement (pcb.addImage). */
 export function registerPcbPourTools(
-  _registry: Pick<ToolRegistry, 'register'>,
+  registry: Pick<ToolRegistry, 'register'>,
   _config?: EnvConfig,
 ): void {
-  // Tools are added by the owning implementation stream.
+  registry.register({
+    ...pourWriteMetadata,
+    name: 'easyeda_pcb_add_pour',
+    title: 'Add PCB copper pour',
+    description:
+      'Preview or add a rectangular or polygon copper pour on a net and copper layer. Apply needs confirmWrite; ' +
+      'it creates, reads back and rebuilds copper in one bridge call and keeps the pour only when copper fill ' +
+      'is attributed to it, else rolls back. Not saved.',
+    risk: 'high',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+    inputSchema: pcbAddPourInputSchema,
+    outputSchema: pcbAddPourOutputSchema,
+    handler: handlePcbAddPour,
+  });
+  registry.register({
+    ...pourWriteMetadata,
+    name: 'easyeda_pcb_add_image',
+    title: 'Add PCB image',
+    description:
+      'Preview or add a PNG or JPEG image (ARTIFACT_DIR file or base64, at most 512 KiB) traced into a PCB image ' +
+      'primitive at x, y in mil. Apply needs confirmWrite and verifies exactly one new image by read-back.',
+    risk: 'medium',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+    inputSchema: pcbAddImageInputSchema,
+    outputSchema: pcbAddImageOutputSchema,
+    handler: handlePcbAddImage,
+  });
 }
