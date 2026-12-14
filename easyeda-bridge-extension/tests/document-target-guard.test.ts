@@ -204,6 +204,26 @@ describe('target document guard #946', () => {
     expect(deleteLine).not.toHaveBeenCalled();
   });
 
+  it.each(['pcb.addPour', 'pcb.rebuildPours', 'pcb.addImage'])(
+    'guards round-2 %s with the pinned PCB before reaching its handler',
+    async (method) => {
+      const { dispatcher } = makeDispatcher('production-board');
+      await expect(
+        dispatcher.dispatch(method, { expectedPcbUuid: 'board-copy' }),
+      ).rejects.toMatchObject({ code: 'TARGET_DOCUMENT_MISMATCH' });
+    },
+  );
+
+  it.each(['sys.importProject', 'sys.exportFile'])(
+    'refuses a PCB document guard on %s (sys.* is not document scoped)',
+    async (method) => {
+      const { dispatcher } = makeDispatcher('board-copy');
+      await expect(
+        dispatcher.dispatch(method, { expectedPcbUuid: 'board-copy' }),
+      ).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+    },
+  );
+
   it.each([
     ['foreign-board', 'project-1', 'TARGET_DOCUMENT_MISMATCH'],
     ['board-copy', 'foreign-project', 'TARGET_PROJECT_MISMATCH'],

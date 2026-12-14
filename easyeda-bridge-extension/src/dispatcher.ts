@@ -42,6 +42,11 @@ import { createExportOperations, type ExportOperations } from './export-operatio
 import { createExtensionRpcOperations } from './extension-rpc-operations.js';
 import { createLibraryEditorOperations } from './library-editor-operations.js';
 import { createModel3dUploadOperations } from './model3d-upload-operations.js';
+import { createPcbImageOperations } from './pcb-image-operations.js';
+import { createPcbPourOperations } from './pcb-pour-operations.js';
+import { createStagedFileStore } from './staged-file-store.js';
+import { createSysCompareOperations } from './sys-compare-operations.js';
+import { createSysFileOperations } from './sys-file-operations.js';
 import {
   createPcbMutationOperations,
   type PcbMutationOperations,
@@ -2171,6 +2176,7 @@ export function createDispatcher(toolkit: DispatcherToolkit): Dispatcher {
     createBridgeError: newBridgeError,
     logRecoverableError,
   });
+  const stagedFileStore = createStagedFileStore();
   domainRouter = createDispatcherDomainRouter({
     deviceMetadataOperations: createDeviceMetadataOperations({ callFirst, readFirstPath }),
     extensionRpcOperations: createExtensionRpcOperations({
@@ -2203,6 +2209,44 @@ export function createDispatcher(toolkit: DispatcherToolkit): Dispatcher {
       createBridgeError: newBridgeError,
       getGlobal: () => toolkit.getGlobal(),
       getBridgeMaxPayloadSize: () => toolkit.getBridgeMaxPayloadSize(),
+      isRecord,
+    }),
+    pcbPourOperations: createPcbPourOperations({
+      callFirst,
+      readFirstPath,
+      createBridgeError: newBridgeError,
+      readState: safeGetState,
+      extractPrimitiveId,
+      requireActivePcbContext: () => boardInspection.requireActivePcbContext(),
+      isRecord,
+    }),
+    pcbImageOperations: createPcbImageOperations({
+      callFirst,
+      readFirstPath,
+      createBridgeError: newBridgeError,
+      readState: safeGetState,
+      extractPrimitiveId,
+      requireActivePcbContext: () => boardInspection.requireActivePcbContext(),
+      isRecord,
+      getStagedFile: (id) => stagedFileStore.getStagedFile(id),
+      consumeStagedFile: (id) => stagedFileStore.consumeStagedFile(id),
+      getGlobal: () => toolkit.getGlobal(),
+      getBridgeMaxPayloadSize: () => toolkit.getBridgeMaxPayloadSize(),
+    }),
+    sysFileOperations: createSysFileOperations({
+      callFirst,
+      readFirstPath,
+      createBridgeError: newBridgeError,
+      isRecord,
+      stagedFileStore,
+      normalizeBinaryResult,
+      getGlobal: () => toolkit.getGlobal(),
+      getBridgeMaxPayloadSize: () => toolkit.getBridgeMaxPayloadSize(),
+    }),
+    sysCompareOperations: createSysCompareOperations({
+      callFirst,
+      readFirstPath,
+      createBridgeError: newBridgeError,
       isRecord,
     }),
   });

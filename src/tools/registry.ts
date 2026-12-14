@@ -178,6 +178,13 @@ const NAMED_TOOL_SCOPES: Readonly<Record<string, string[]>> = {
   // Opening an editor tab changes persistent editor state without confirmWrite;
   // a read-only library client must not be able to do that.
   easyeda_library_open_in_editor: ['library:write'],
+  // Selection and PCB view state are local editor-state writes without confirmWrite;
+  // a read-only client must not be able to change them. Either document write scope works
+  // because selection spans the focused PCB or schematic page.
+  easyeda_select: ['pcb:write', 'schematic:write'],
+  easyeda_pcb_view: ['pcb:write'],
+  // Reading the current selection is read-only on either document kind.
+  easyeda_get_selection: ['pcb:read', 'schematic:read'],
   easyeda_execute: ['bridge:execute'],
   easyeda_dev_hot_swap: ['bridge:execute'],
   easyeda_live_write_regression: ['diagnostics:write'],

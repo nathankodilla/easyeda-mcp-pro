@@ -10,6 +10,7 @@ import {
   projectSessionConsentEligible,
   sideEffectForTool,
   getRequiredToolScopes,
+  isToolScopeAllowedByServer,
   handleRegisteredToolCall,
 } from '../../../src/tools/registry.js';
 import { type ToolDefinition, type ToolContext } from '../../../src/tools/types.js';
@@ -2455,5 +2456,39 @@ describe('easyeda_library_open_in_editor scope', () => {
       risk: 'low',
     });
     expect(getRequiredToolScopes(tool)).toEqual(['library:write']);
+  });
+});
+
+describe('round-2 editor selection/view scopes', () => {
+  it('keeps local-state-write selection and view tools behind document write scopes', () => {
+    const select = createMockTool('easyeda_select', 'full', {
+      group: 'visual',
+      confirmWrite: false,
+      risk: 'low',
+      sideEffect: 'local-state-write',
+      annotations: { readOnlyHint: false },
+    });
+    const view = createMockTool('easyeda_pcb_view', 'full', {
+      group: 'pcb-write',
+      confirmWrite: false,
+      risk: 'low',
+      sideEffect: 'local-state-write',
+      annotations: { readOnlyHint: false },
+    });
+    expect(getRequiredToolScopes(select)).toEqual(['pcb:write', 'schematic:write']);
+    expect(getRequiredToolScopes(view)).toEqual(['pcb:write']);
+    for (const readOnlyGrant of ['easyeda:read', 'pcb:read schematic:read']) {
+      expect(isToolScopeAllowedByServer(select, readOnlyGrant)).toBe(false);
+      expect(isToolScopeAllowedByServer(view, readOnlyGrant)).toBe(false);
+    }
+    expect(isToolScopeAllowedByServer(select, 'schematic:write')).toBe(true);
+    expect(isToolScopeAllowedByServer(view, 'easyeda:write')).toBe(true);
+  });
+
+  it('lets read-only clients read the current selection', () => {
+    const tool = createMockTool('easyeda_get_selection', 'full', { group: 'visual' });
+    expect(getRequiredToolScopes(tool)).toEqual(['pcb:read', 'schematic:read']);
+    expect(isToolScopeAllowedByServer(tool, 'easyeda:read')).toBe(true);
+    expect(isToolScopeAllowedByServer(tool, 'schematic:read')).toBe(true);
   });
 });

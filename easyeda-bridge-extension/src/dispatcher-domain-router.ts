@@ -5,7 +5,9 @@ import type { ExportOperations } from './export-operations.js';
 import type { ExtensionRpcOperations } from './extension-rpc-operations.js';
 import type { LibraryEditorOperations } from './library-editor-operations.js';
 import type { Model3dUploadOperations } from './model3d-upload-operations.js';
+import type { PcbImageOperations } from './pcb-image-operations.js';
 import type { PcbMutationOperations } from './pcb-mutation-operations.js';
+import type { PcbPourOperations } from './pcb-pour-operations.js';
 import type { PcbReadOperations } from './pcb-read-operations.js';
 import type { PcbWriteOperations } from './pcb-write-operations.js';
 import type { ProjectOperations } from './project-operations.js';
@@ -13,6 +15,8 @@ import type { createDeviceMetadataOperations } from './device-metadata-operation
 import type { ReadOnlyOperations } from './read-only-operations.js';
 import type { SchematicTransactionOperations } from './schematic-transaction-operations.js';
 import { assertSchematicReadOperationScope } from './schematic-read-scope.js';
+import type { SysCompareOperations } from './sys-compare-operations.js';
+import type { SysFileOperations } from './sys-file-operations.js';
 import type { SystemApiOperations } from './system-api-operations.js';
 
 export interface DispatcherDomainRouterDependencies {
@@ -31,6 +35,10 @@ export interface DispatcherDomainRouterDependencies {
   pcbReadOperations: PcbReadOperations;
   libraryEditorOperations: LibraryEditorOperations;
   model3dUploadOperations: Model3dUploadOperations;
+  pcbPourOperations: PcbPourOperations;
+  pcbImageOperations: PcbImageOperations;
+  sysFileOperations: SysFileOperations;
+  sysCompareOperations: SysCompareOperations;
 }
 
 export type DispatcherDomainRouteResult = { handled: false } | { handled: true; value: unknown };
@@ -83,6 +91,15 @@ export function createDispatcherDomainRouter(
     'library.editorState': (params) => dependencies.libraryEditorOperations.editorState(params),
     'library.editorApply': (params) => dependencies.libraryEditorOperations.editorApply(params),
     'library.upload3dModel': (params) => dependencies.model3dUploadOperations.upload(params),
+    'pcb.addPour': (params) => dependencies.pcbPourOperations.addPour(params),
+    'pcb.rebuildPours': (params) => dependencies.pcbPourOperations.rebuildPours(params),
+    'pcb.addImage': (params) => dependencies.pcbImageOperations.addImage(params),
+    'sys.stageFile': (params) => dependencies.sysFileOperations.stageFile(params),
+    'sys.importProject': (params) => dependencies.sysFileOperations.importProject(params),
+    'sys.importLibrary': (params) => dependencies.sysFileOperations.importLibrary(params),
+    'sys.convertLibrary': (params) => dependencies.sysFileOperations.convertLibrary(params),
+    'sys.exportFile': (params) => dependencies.sysFileOperations.exportFile(params),
+    'sys.compare': (params) => dependencies.sysCompareOperations.compare(params),
     'api.call': (params) => dependencies.systemApiOperations.apiCall(params),
     'api.read': (params) => dependencies.systemApiOperations.apiRead(params),
     'api.execute': (params) => dependencies.systemApiOperations.apiExecute(params),

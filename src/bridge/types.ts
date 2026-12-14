@@ -94,4 +94,13 @@ export const EasyedaApiMethodSchema = z.enum([
   'library.editorState',
   'library.editorApply',
   'library.upload3dModel',
+  'pcb.addPour',
+  'pcb.rebuildPours',
+  'pcb.addImage',
+  'sys.stageFile',
+  'sys.importProject',
+  'sys.importLibrary',
+  'sys.convertLibrary',
+  'sys.exportFile',
+  'sys.compare',
 ]);

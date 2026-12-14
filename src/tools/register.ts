@@ -36,6 +36,18 @@ import { registerAutoroutingTools } from './L2_autorouting.js';
 import { registerSimulationTools } from './L2_simulation.js';
 import { registerSchematicLayoutTools } from './L2_schematic_layout.js';
 import { registerWorkflowTools } from './L2_workflows.js';
+import { registerPcbPourTools } from './L1_pcb_pour.js';
+import { registerSysFileTools } from './L1_sys_files.js';
+import { registerPcbEditTools } from './L1_pcb_edit.js';
+import { registerPcbCommandGroupTools } from './L1_pcb_command_group.js';
+import { registerEditorViewTools } from './L1_editor_view.js';
+import { registerDrcDetailsTools } from './L1_drc_details.js';
+import { registerPcbRulesEditTools } from './L1_pcb_rules_edit.js';
+import { registerDocumentManageTools } from './L1_document_manage.js';
+import { registerLibraryManageTools } from './L1_library_manage.js';
+import { registerPcbJobsTools } from './L1_pcb_jobs.js';
+import { registerPcbLayerTools } from './L1_pcb_layers.js';
+import { registerSchematicConnectorTools } from './L1_schematic_connectors.js';
 import { type ToolRegistry } from './registry.js';
 
 export function registerBuiltinTools(registry: ToolRegistry, config: EnvConfig): void {
@@ -71,6 +83,19 @@ export function registerBuiltinTools(registry: ToolRegistry, config: EnvConfig):
   registerDocumentCreateTools(registry);
   registerPcbPrimitiveTools(registry);
   registerPcbSetupTools(registry);
+  // Round-2 stream registrations (A-F); each file owns its tools.
+  registerPcbPourTools(registry, config);
+  registerSysFileTools(registry, config);
+  registerPcbEditTools(registry, config);
+  registerPcbCommandGroupTools(registry, config);
+  registerEditorViewTools(registry, config);
+  registerDrcDetailsTools(registry, config);
+  registerPcbRulesEditTools(registry, config);
+  registerDocumentManageTools(registry, config);
+  registerLibraryManageTools(registry, config);
+  registerPcbJobsTools(registry, config);
+  registerPcbLayerTools(registry, config);
+  registerSchematicConnectorTools(registry, config);
   registerDesignRulesTools(registry, config);
   registerWorkflowTools(registry, config);
   registerSchematicLayoutTools(registry, config);

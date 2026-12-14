@@ -195,6 +195,50 @@ function createDependencies() {
         params,
       })),
     },
+    pcbPourOperations: {
+      addPour: vi.fn(async (params: Record<string, unknown>) => ({
+        method: 'pcb.addPour',
+        params,
+      })),
+      rebuildPours: vi.fn(async (params: Record<string, unknown>) => ({
+        method: 'pcb.rebuildPours',
+        params,
+      })),
+    },
+    pcbImageOperations: {
+      addImage: vi.fn(async (params: Record<string, unknown>) => ({
+        method: 'pcb.addImage',
+        params,
+      })),
+    },
+    sysFileOperations: {
+      stageFile: vi.fn(async (params: Record<string, unknown>) => ({
+        method: 'sys.stageFile',
+        params,
+      })),
+      importProject: vi.fn(async (params: Record<string, unknown>) => ({
+        method: 'sys.importProject',
+        params,
+      })),
+      importLibrary: vi.fn(async (params: Record<string, unknown>) => ({
+        method: 'sys.importLibrary',
+        params,
+      })),
+      convertLibrary: vi.fn(async (params: Record<string, unknown>) => ({
+        method: 'sys.convertLibrary',
+        params,
+      })),
+      exportFile: vi.fn(async (params: Record<string, unknown>) => ({
+        method: 'sys.exportFile',
+        params,
+      })),
+    },
+    sysCompareOperations: {
+      compare: vi.fn(async (params: Record<string, unknown>) => ({
+        method: 'sys.compare',
+        params,
+      })),
+    },
     schematicTransactionOperations: {
       noteNativeWireMutation: vi.fn(),
       beginNativeWireMutation: vi.fn(() => 1),
@@ -327,6 +371,8 @@ const expectedMethods = [
   'library.getDeviceSubParts',
   'library.updateDeviceMetadata',
   'library.upload3dModel',
+  'pcb.addImage',
+  'pcb.addPour',
   'pcb.addSilkscreenLine',
   'pcb.addText',
   'pcb.addTrack',
@@ -347,6 +393,7 @@ const expectedMethods = [
   'pcb.listVias',
   'pcb.modifyComponent',
   'pcb.rebuildCopper',
+  'pcb.rebuildPours',
   'pcb.zonePreflight',
   'project.close',
   'project.create',
@@ -369,6 +416,12 @@ const expectedMethods = [
   'schematic.restorePrimitiveSnapshot',
   'schematic.searchDevice',
   'schematic.validateNetlist',
+  'sys.compare',
+  'sys.convertLibrary',
+  'sys.exportFile',
+  'sys.importLibrary',
+  'sys.importProject',
+  'sys.stageFile',
   'system.apiInventory',
   'system.getStatus',
   'system.inspectComponents',
@@ -973,6 +1026,15 @@ describe('createDispatcherDomainRouter', () => {
     ['library.editorState', 'libraryEditorOperations', 'editorState'],
     ['library.editorApply', 'libraryEditorOperations', 'editorApply'],
     ['library.upload3dModel', 'model3dUploadOperations', 'upload'],
+    ['pcb.addPour', 'pcbPourOperations', 'addPour'],
+    ['pcb.rebuildPours', 'pcbPourOperations', 'rebuildPours'],
+    ['pcb.addImage', 'pcbImageOperations', 'addImage'],
+    ['sys.stageFile', 'sysFileOperations', 'stageFile'],
+    ['sys.importProject', 'sysFileOperations', 'importProject'],
+    ['sys.importLibrary', 'sysFileOperations', 'importLibrary'],
+    ['sys.convertLibrary', 'sysFileOperations', 'convertLibrary'],
+    ['sys.exportFile', 'sysFileOperations', 'exportFile'],
+    ['sys.compare', 'sysCompareOperations', 'compare'],
   ] as const)('routes %s without PCB/schematic project scoping', async (method, owner, handler) => {
     const deps = createDependencies();
     const router = createDispatcherDomainRouter(deps);
