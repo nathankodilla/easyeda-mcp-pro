@@ -15,6 +15,7 @@ import {
   type DesignFileKind,
   validateDesignFile,
 } from './design-file-validation.js';
+import { isCanonicalBase64 } from './bridge-file-transfer.js';
 
 interface BinaryBridgeResult {
   base64?: string;
@@ -204,8 +205,6 @@ interface DesignFileDelivered {
   content_base64?: string;
 }
 
-const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
-
 /** Hosted Cloud can only deliver inline; inline never takes a server-side path. */
 function resolveDesignFileDelivery(
   ctx: ToolContext,
@@ -234,7 +233,7 @@ function decodeDesignFilePayload(
   result: unknown,
 ): DesignFilePayload | Failure {
   const base64 = (result as BinaryBridgeResult | null)?.base64;
-  if (typeof base64 !== 'string' || base64.length === 0 || !BASE64_PATTERN.test(base64)) {
+  if (typeof base64 !== 'string' || !isCanonicalBase64(base64)) {
     return { error: `Bridge returned an empty or invalid ${kind} payload.` };
   }
   const buffer = Buffer.from(base64, 'base64');
@@ -1145,8 +1144,7 @@ function registerExportTools(
         const base64 = binary?.base64;
         if (
           typeof base64 !== 'string' ||
-          base64.length === 0 ||
-          !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(base64) ||
+          !isCanonicalBase64(base64) ||
           Buffer.from(base64, 'base64').byteLength === 0
         ) {
           return {

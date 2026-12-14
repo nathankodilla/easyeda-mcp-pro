@@ -1000,6 +1000,17 @@ function writeSourceArtifact(
   }
 }
 
+/**
+ * Error text for a failed source read. pro-api-types 0.4.33 documents (LIB_Symbol
+ * getDocumentSource example) that the symbol Promise does not settle in that version, so a
+ * symbol read that times out is explained instead of looking like a transient bridge failure.
+ */
+function sourceReadErrorText(kind: SourceKind, error: unknown): string {
+  const text = errorText(error);
+  if (kind !== 'symbol' || !isBridgeTimeout(error)) return text;
+  return `${text} LIB_Symbol.getDocumentSource is documented not to settle in EasyEDA Pro API 0.4.33; symbol sources are unavailable until a version that resolves it. Footprint sources are unaffected.`;
+}
+
 async function readSource(ctx: ToolContext, kind: SourceKind, uuid: string, libraryUuid: string) {
   const value = await callNative(
     ctx,
@@ -1100,7 +1111,7 @@ async function handleGetSource(ctx: ToolContext, raw: unknown): Promise<GetSourc
   try {
     text = await readSource(ctx, input.kind, input.uuid, input.libraryUuid);
   } catch (error) {
-    return getSourceFailure(base, failureCode(error), errorText(error));
+    return getSourceFailure(base, failureCode(error), sourceReadErrorText(input.kind, error));
   }
   if (text === undefined)
     return getSourceFailure(
@@ -1269,7 +1280,7 @@ async function planSourceUpdate(
   try {
     base = await readSource(ctx, input.kind, input.uuid, input.libraryUuid);
   } catch (error) {
-    return refusal(failureCode(error), errorText(error));
+    return refusal(failureCode(error), sourceReadErrorText(input.kind, error));
   }
   if (base === undefined)
     return refusal('SOURCE_UNREADABLE', 'The current source could not be read.');
@@ -1469,7 +1480,7 @@ export function registerLibraryManageTools(
     name: 'easyeda_library_get_source',
     title: 'Export a footprint or symbol document source',
     description:
-      'Export the 3.0 document source of a library footprint or symbol into the artifact folder with its SHA-256, or inline up to 256 KiB. Use the hash as expectedBaseSha256 for easyeda_library_update_source. Changes no design data.',
+      'Export a footprint or symbol 3.0 document source with its SHA-256 (expectedBaseSha256 for easyeda_library_update_source). delivery file writes a new artifact in ARTIFACT_DIR/library-source; inline returns up to 256 KiB. No design changes. Symbol reads time out on API 0.4.33 (native never settles).',
     evidence: ['pro-api-types'],
     risk: 'low',
     sideEffect: 'artifact-write',
@@ -1490,7 +1501,7 @@ export function registerLibraryManageTools(
     name: 'easyeda_library_update_source',
     title: 'Replace a footprint or symbol document source',
     description:
-      'Preview or replace the document source of a library footprint or symbol from an artifact file or text. Apply needs confirmWrite and expectedBaseSha256 matching the current source, writes a backup first, then re-reads the source and compares hashes.',
+      'Preview or replace the document source of a library footprint or symbol from an artifact file or text. Apply needs confirmWrite and expectedBaseSha256 matching the current source, writes a backup first, then re-reads the source and compares hashes. Symbols need a source read, which times out on API 0.4.33.',
     evidence: ['pro-api-types', 'inferred'],
     annotations: DESTRUCTIVE_ANNOTATIONS,
     inputSchema: updateSourceInput,

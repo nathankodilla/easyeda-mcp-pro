@@ -140,10 +140,19 @@ describe('easyeda_project_import', () => {
     });
   });
 
-  it('reports native undefined as not_applied', async () => {
-    const { run } = setup(vi.fn(async () => ({ project: null, readBack: null })));
+  it('reports native undefined as unknown with a list hint, never not_applied (review M3)', async () => {
+    const call = vi.fn(async () => ({ project: null, readBack: null }));
+    const { run } = setup(call);
     const out = await run(NAME, { filePath: 'board.zip', mode: 'apply', confirmWrite: true });
-    expect(out).toMatchObject({ success: false, writeOutcome: 'not_applied', verified: false });
+    expect(out).toMatchObject({
+      success: false,
+      status: 'unknown',
+      writeOutcome: 'unknown',
+      verified: false,
+      errorCode: 'IMPORT_RETURNED_UNDEFINED',
+    });
+    expect(out.hint).toContain('easyeda_project_list');
+    expect(call).toHaveBeenCalledTimes(1);
   });
 
   it('reports a timeout as unknown with a list hint and no retry', async () => {
@@ -297,7 +306,13 @@ describe('easyeda_library_import', () => {
       confirmWrite: true,
     });
     expect(call.mock.calls[1][1]).toMatchObject({ projectUuid: 'P', convertFrom: 'altium' });
-    expect(out).toMatchObject({ writeOutcome: 'not_applied' });
+    // Native undefined is documented as failure, but the library was not re-read (review M3).
+    expect(out).toMatchObject({
+      status: 'unknown',
+      writeOutcome: 'unknown',
+      errorCode: 'IMPORT_RETURNED_UNDEFINED',
+    });
+    expect(out.hint).toContain('before any retry');
   });
 
   it('treats a pre-native extension refusal as not_attempted', async () => {
@@ -313,6 +328,38 @@ describe('easyeda_library_import', () => {
       confirmWrite: true,
     });
     expect(out).toMatchObject({ writeOutcome: 'not_attempted', errorCode: 'CONVERSION_FAILED' });
+  });
+
+  it.each([
+    ['overwrite mode with every new item resolved', 'overwrite', [{ uuid: 'd1' }]],
+    ['overwrite mode where every item collided', 'overwrite', []],
+    ['an empty create result', 'create', []],
+  ])('never reports %s as verified (review M2)', async (_label, mode, devices) => {
+    const reply = {
+      result: { ...importReply.result, mode, devices, symbols: [] as Array<{ uuid: string }> },
+    };
+    const call = vi.fn(async (method: string, params: Record<string, any>) =>
+      method === 'sys.importLibrary' ? reply : { result: { uuid: params.args[0] } },
+    );
+    const { run } = setup(call);
+    const out = await run(NAME, {
+      filePath: 'lib.elibz',
+      libraryUuid: 'L',
+      mode: 'apply',
+      confirmWrite: true,
+    });
+    expect(out).toMatchObject({
+      success: false,
+      status: 'unverified',
+      writeOutcome: 'unknown',
+      verified: false,
+      errorCode: 'READBACK_UNCONFIRMED',
+    });
+  });
+
+  it('is annotated destructive because same-name items are overwritten (review M2)', () => {
+    const { registry } = setup();
+    expect(registry.get(NAME)!.annotations).toMatchObject({ destructiveHint: true });
   });
 
   it('requires exactly one target', () => {
@@ -339,6 +386,22 @@ describe('easyeda_export_source_file', () => {
     expect(
       registry.get(NAME)!.inputSchema.safeParse({ kind: 'project', password: 'x' }).success,
     ).toBe(false);
+  });
+
+  it('does not overwrite: default names get a free suffix, an explicit filePath is refused (review L1)', async () => {
+    const reply = { ...payload, fileName: 'again.epro2' };
+    const { run } = setup(vi.fn(async () => reply));
+    const first = await run(NAME, { kind: 'project', fileType: 'epro2' });
+    const second = await run(NAME, { kind: 'project', fileType: 'epro2' });
+    expect(first).toMatchObject({ exported: true, file_name: 'again.epro2' });
+    expect(second).toMatchObject({ exported: true, file_name: 'again-1.epro2' });
+    expect(fs.readFileSync(first.file_path, 'utf8')).toBe('EPRO');
+    const explicit = await run(NAME, {
+      kind: 'project',
+      fileType: 'epro2',
+      filePath: 'again.epro2',
+    });
+    expect(explicit).toMatchObject({ exported: false, error_code: 'FILE_EXISTS' });
   });
 
   it('writes the exported file into ARTIFACT_DIR with sha256', async () => {
@@ -396,14 +459,60 @@ describe('easyeda_export_source_file', () => {
 describe('easyeda_compare_designs', () => {
   const NAME = 'easyeda_compare_designs';
 
-  it('returns netlist differences and identical only for an empty diff', async () => {
-    const call = vi.fn(async () => ({ total: 0, truncated: false, differences: [] }));
+  /** sys.compare plus DMT_Pcb.getPcbInfo / DMT_Schematic.getSchematicInfo read-backs. */
+  function compareBridge(docs: Record<string, { kind: 'pcb' | 'sch'; project: string }>) {
+    return vi.fn(async (method: string, params: Record<string, any>) => {
+      if (method === 'sys.compare') return { total: 0, truncated: false, differences: [] };
+      const doc = docs[params.args[0]];
+      const wanted = params.path === 'DMT_Pcb.getPcbInfo' ? 'pcb' : 'sch';
+      return {
+        result:
+          doc?.kind === wanted ? { uuid: params.args[0], parentProjectUuid: doc.project } : null,
+      };
+    });
+  }
+
+  it('reports identical for an empty diff only when both documents read back (review L3)', async () => {
+    const call = compareBridge({
+      a: { kind: 'pcb', project: 'P' },
+      b: { kind: 'sch', project: 'P' },
+    });
     const { run } = setup(call);
     expect(await run(NAME, { kind: 'netlist', first: 'a', second: 'b' })).toMatchObject({
       identical: true,
+      documentsVerified: true,
       total: 0,
     });
     expect(call.mock.calls[0][1]).toEqual({ kind: 'netlist', first: 'a', second: 'b' });
+  });
+
+  it('reports "no differences reported", not identical, when a document is missing (review L3)', async () => {
+    const { run } = setup(compareBridge({ a: { kind: 'pcb', project: 'P' } }));
+    const out = await run(NAME, { kind: 'netlist', first: 'a', second: 'typo' });
+    expect(out).toMatchObject({ total: 0, documentsVerified: false });
+    expect(out).not.toHaveProperty('identical');
+    expect(out.note).toMatch(/No differences reported/);
+
+    const otherProject = setup(
+      compareBridge({ a: { kind: 'pcb', project: 'P' }, b: { kind: 'pcb', project: 'Q' } }),
+    );
+    const out2 = await otherProject.run(NAME, {
+      kind: 'netlist',
+      first: 'a',
+      second: { projectUuid: 'P', documentUuid: 'b' },
+    });
+    expect(out2).toMatchObject({ documentsVerified: false });
+    expect(out2).not.toHaveProperty('identical');
+
+    const unreadable = setup(
+      vi.fn(async (method: string) => {
+        if (method === 'sys.compare') return { total: 0, truncated: false, differences: [] };
+        throw new Error('bridge down');
+      }),
+    );
+    const out3 = await unreadable.run(NAME, { kind: 'netlist', first: 'a', second: 'b' });
+    expect(out3).toMatchObject({ documentsVerified: false });
+    expect(out3).not.toHaveProperty('identical');
   });
 
   it('maps pcb sources and options to native shapes', async () => {

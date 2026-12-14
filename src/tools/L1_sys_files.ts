@@ -413,13 +413,18 @@ function projectReply(input: ProjectImportInput, prepared: Prepared, raw: unknow
   const warnings = projectWarnings(input);
   const base = { readBack: reply.readBack ?? null, warnings };
   if (reply.project === null || reply.project === undefined) {
+    // The native API documents undefined as a failed import, but the project list was not read
+    // before/after, so a partial import cannot be ruled out: unknown, never not_applied.
     return envelope('apply', prepared.source, {
       ...base,
       success: false,
-      status: 'not_applied',
-      writeOutcome: 'not_applied',
+      status: 'unknown',
+      writeOutcome: 'unknown',
       errorCode: 'IMPORT_RETURNED_UNDEFINED',
-      errors: ['importProjectByProjectFile returned undefined (import failed).'],
+      errors: [
+        'importProjectByProjectFile returned undefined (documented as a failed import); the ' +
+          'project list was not re-read, so a partial import is not ruled out.',
+      ],
       hint: PROJECT_HINT,
     });
   }
@@ -562,6 +567,19 @@ async function readBackItems(ctx: ToolContext, result: ImportResult) {
   return { counts, unresolved, checked };
 }
 
+/**
+ * Why a native import result cannot be fully verified, if so. ILIB_LibraryFileImportResult lists
+ * only NEW items: with mode 'overwrite' the overwritten items are invisible, and an empty result
+ * proves nothing was read back (e.g. every item collided and was overwritten).
+ */
+function unverifiableReason(result: ImportResult, checked: number): string | undefined {
+  if (result.mode === 'overwrite') {
+    return 'The import overwrote existing items, which the native result does not list; they were not verified.';
+  }
+  if (checked === 0) return 'The native result lists no new items, so nothing could be read back.';
+  return undefined;
+}
+
 function libraryWarnings(result: ImportResult, checked: number): string[] {
   const warnings: string[] = [];
   if (result.mode === 'overwrite') {
@@ -582,12 +600,16 @@ async function libraryReply(
 ) {
   const reply = (raw ?? {}) as { result?: unknown };
   if (reply.result === null || reply.result === undefined) {
+    // Documented as a failed import, but the target library was not re-read: unknown.
     return envelope('apply', prepared.source, {
       success: false,
-      status: 'not_applied',
-      writeOutcome: 'not_applied',
+      status: 'unknown',
+      writeOutcome: 'unknown',
       errorCode: 'IMPORT_RETURNED_UNDEFINED',
-      errors: ['The native library import returned undefined (import failed).'],
+      errors: [
+        'The native library import returned undefined (documented as a failed import); the ' +
+          'library was not re-read, so a partial import is not ruled out.',
+      ],
       hint: LIBRARY_HINT,
     });
   }
@@ -606,7 +628,12 @@ async function libraryReply(
   const result = parsed.data;
   const { counts, unresolved, checked } = await readBackItems(ctx, result);
   const targetOk = input.libraryUuid === undefined || input.libraryUuid === result.libraryUuid;
-  const confirmed = targetOk && unresolved.length === 0;
+  const failure = !targetOk
+    ? 'Import landed in a different library.'
+    : unresolved.length > 0
+      ? 'Some imported items did not resolve via LIB_*.get.'
+      : unverifiableReason(result, checked);
+  const confirmed = failure === undefined;
   return {
     ...envelope('apply', prepared.source, {
       success: confirmed,
@@ -616,15 +643,7 @@ async function libraryReply(
       warnings: libraryWarnings(result, checked),
       ...(confirmed
         ? {}
-        : {
-            errorCode: 'READBACK_UNCONFIRMED',
-            errors: [
-              targetOk
-                ? 'Some imported items did not resolve via LIB_*.get.'
-                : 'Import landed in a different library.',
-            ],
-            hint: LIBRARY_HINT,
-          }),
+        : { errorCode: 'READBACK_UNCONFIRMED', errors: [failure], hint: LIBRARY_HINT }),
     }),
     library: {
       libraryUuid: result.libraryUuid,
@@ -709,7 +728,9 @@ const exportInput = z
       .min(1)
       .max(260)
       .optional()
-      .describe('File delivery only: destination inside ARTIFACT_DIR.'),
+      .describe(
+        'File delivery only: new destination inside ARTIFACT_DIR; an existing file is refused (FILE_EXISTS). Omitted: a free name is chosen.',
+      ),
   })
   .strict();
 type ExportInput = z.infer<typeof exportInput>;
@@ -856,6 +877,8 @@ const compareOutput = z.object({
   total: z.number().int().nonnegative().optional(),
   truncated: z.boolean(),
   identical: z.boolean().optional(),
+  documentsVerified: z.boolean().optional(),
+  note: z.string().optional(),
   differences: z.array(diffItem).optional(),
   data: z.unknown().optional(),
   evidence: z.object({ contract: z.string(), liveVerified: z.literal(false) }),
@@ -890,11 +913,13 @@ function compareResult(kind: CompareInput['kind'], raw: unknown) {
       throw compareError('COMPARE_REPLY_INVALID', 'Unexpected netlist comparison reply.');
     const differences = reply.data.differences.slice(0, COMPARE_ITEM_CAP);
     const truncated = reply.data.truncated || reply.data.differences.length > COMPARE_ITEM_CAP;
+    // Differences prove non-identical; an empty diff alone does not prove identical (see
+    // withNetlistIdentity, which checks that both documents exist first).
     return {
       kind,
       total: reply.data.total,
       truncated,
-      identical: reply.data.total === 0,
+      ...(reply.data.total > 0 ? { identical: false } : {}),
       differences,
       evidence,
     };
@@ -904,6 +929,50 @@ function compareResult(kind: CompareInput['kind'], raw: unknown) {
     throw compareError('COMPARE_REPLY_INVALID', 'The comparison returned no data.');
   }
   return { kind, truncated: reply.data.truncated, data: reply.data.data, evidence };
+}
+
+/** True only when the compared schematic/PCB document is read back by UUID (and project). */
+async function compareDocumentExists(
+  ctx: ToolContext,
+  source: CompareInput['first'],
+): Promise<boolean> {
+  const uuid = typeof source === 'string' ? source : source.documentUuid;
+  const project = typeof source === 'string' ? undefined : source.projectUuid;
+  for (const path of ['DMT_Pcb.getPcbInfo', 'DMT_Schematic.getSchematicInfo']) {
+    try {
+      const info = (await callNative(ctx, path, [uuid], { maxDepth: 2 })) as {
+        uuid?: unknown;
+        parentProjectUuid?: unknown;
+      } | null;
+      if (info?.uuid === uuid) return project === undefined || info.parentProjectUuid === project;
+    } catch {
+      /* Unreadable is not proof of existence: try the other document kind. */
+    }
+  }
+  return false;
+}
+
+/**
+ * An empty native netlist diff is reported as identical only when both source documents were
+ * read back; otherwise (e.g. a mistyped UUID the native tool silently compares as empty) it is
+ * just "no differences reported".
+ */
+async function withNetlistIdentity(
+  ctx: ToolContext,
+  input: CompareInput,
+  result: ReturnType<typeof compareResult>,
+) {
+  if (input.kind !== 'netlist' || !('total' in result) || result.total !== 0) return result;
+  const documentsVerified =
+    (await compareDocumentExists(ctx, input.first)) &&
+    (await compareDocumentExists(ctx, input.second));
+  return documentsVerified
+    ? { ...result, identical: true, documentsVerified }
+    : {
+        ...result,
+        documentsVerified,
+        note: 'No differences reported, but both documents could not be read back by UUID, so the designs are not confirmed identical.',
+      };
 }
 
 async function compareDesigns(ctx: ToolContext, raw: unknown) {
@@ -925,7 +994,7 @@ async function compareDesigns(ctx: ToolContext, raw: unknown) {
   } catch (error) {
     throw compareError(bridgeErrorCode(error) ?? 'COMPARE_FAILED', messageOf(error));
   }
-  return compareResult(input.kind, reply);
+  return withNetlistIdentity(ctx, input, compareResult(input.kind, reply));
 }
 
 // ── Registration ─────────────────────────────────────────────────────────────
@@ -963,8 +1032,9 @@ const TOOLS: ToolDefinition[] = [
     title: 'Import a library file into a library',
     description:
       'Preview or import an .elibz/.elibz2 library file (optionally converted from Altium or ' +
-      'T/DISA first) into a personal/team library or a project library. Apply needs confirmWrite, ' +
-      'reads every new item back and never retries after a timeout.',
+      'T/DISA first) into a personal/team library or a project library; same-name items are ' +
+      'overwritten. Apply needs confirmWrite, reads every new item back (overwrites stay ' +
+      'unverified) and never retries after a timeout.',
     profile: 'full',
     evidence: ['pro-api-types', 'inferred'],
     risk: 'high',
@@ -973,7 +1043,8 @@ const TOOLS: ToolDefinition[] = [
     confirmationPolicy: 'apply-mode',
     group: 'library',
     version: '1.0.0',
-    annotations: writeAnnotations,
+    // Same-name items in the target library are overwritten in place (native mode 'overwrite').
+    annotations: { ...writeAnnotations, destructiveHint: true },
     inputSchema: libraryImportInput,
     outputSchema: libraryOutput,
     handler: importLibrary,
@@ -1002,8 +1073,8 @@ const TOOLS: ToolDefinition[] = [
     title: 'Compare two netlists, schematics or PCBs',
     description:
       'Compare two netlists, schematics or PCBs with the native comparison tool. Differences are ' +
-      'capped at 500 items with a truncated flag; a failed comparison is reported as an error, ' +
-      'never as identical designs. Read-only.',
+      'capped at 500 items with a truncated flag; a failed comparison is an error, and an empty ' +
+      'netlist diff is identical only if both documents read back. Read-only.',
     profile: 'full',
     evidence: ['pro-api-types', 'inferred'],
     risk: 'low',

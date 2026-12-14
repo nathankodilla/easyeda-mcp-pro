@@ -28,7 +28,39 @@ const STAGED_MAX_CHUNKS = 4096;
 const CHUNK_FRAME_RATIO = 0.7;
 const DEFAULT_MAX_PAYLOAD = 1_048_576;
 const DEFAULT_EXTRA_FRAME_BYTES = 1024;
-const CANONICAL_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+/** Value of one standard-alphabet base64 character code, or -1. */
+function base64Value(code: number): number {
+  if (code >= 65 && code <= 90) return code - 65; // A-Z
+  if (code >= 97 && code <= 122) return code - 71; // a-z
+  if (code >= 48 && code <= 57) return code + 4; // 0-9
+  if (code === 43) return 62; // +
+  return code === 47 ? 63 : -1; // /
+}
+
+/**
+ * Decoded length of canonical padded base64 (standard alphabet, length % 4 === 0, at most two
+ * '=' only at the end, zero unused pad bits), or undefined. A single linear scan: no regex,
+ * so multi-megabyte payloads cannot overflow the regex backtracking stack. Mirrors
+ * canonicalBase64Length in easyeda-bridge-extension/src/bridge-file.ts.
+ */
+export function canonicalBase64Length(base64: string): number | undefined {
+  if (base64.length % 4 !== 0) return undefined;
+  const padding = base64.endsWith('==') ? 2 : base64.endsWith('=') ? 1 : 0;
+  const body = base64.length - padding;
+  for (let index = 0; index < body; index += 1) {
+    if (base64Value(base64.charCodeAt(index)) < 0) return undefined;
+  }
+  if (padding > 0 && (base64Value(base64.charCodeAt(body - 1)) & (padding === 2 ? 15 : 3)) !== 0) {
+    return undefined;
+  }
+  return (base64.length / 4) * 3 - padding;
+}
+
+/** True for non-empty canonical base64 (see canonicalBase64Length). */
+export function isCanonicalBase64(value: string): boolean {
+  return value.length > 0 && canonicalBase64Length(value) !== undefined;
+}
 
 export class BridgeFileTransferError extends Error {
   constructor(
@@ -168,27 +200,57 @@ function tooLarge(size: number, limit: number): FileRefusal {
   return { code: 'FILE_TOO_LARGE', message: `File is ${size} bytes; the limit is ${limit} bytes.` };
 }
 
+/** Same file (device + inode) as compared with bigint stats, so 64-bit inodes stay exact. */
+function sameFile(a: fs.BigIntStats, b: fs.BigIntStats): boolean {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+/**
+ * After opening `target` (a realpath inside `root`), prove the descriptor is that path: the
+ * path still canonicalizes to itself inside root and its lstat matches the fd's dev/ino. This
+ * closes the realpath-then-open race (a component swapped for a link between the two).
+ */
+function openedIsTarget(fd: number, root: string, target: string): boolean {
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Re-canonicalizing a path already verified inside ARTIFACT_DIR.
+  const again = fs.realpathSync(target);
+  if (again !== target || !isInside(root, again)) return false;
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Same verified path; compared with the open descriptor.
+  return sameFile(fs.fstatSync(fd, { bigint: true }), fs.lstatSync(again, { bigint: true }));
+}
+
+function readAll(fd: number, size: number): Buffer {
+  const buffer = Buffer.alloc(size);
+  let offset = 0;
+  while (offset < buffer.length) {
+    const count = fs.readSync(fd, buffer, offset, buffer.length - offset, null);
+    if (count === 0) break;
+    offset += count;
+  }
+  return offset === size ? buffer : buffer.subarray(0, offset);
+}
+
 /** Open the canonical path once (no symlink follow) and read a regular file within maxBytes. */
-function readBounded(target: string, maxBytes: number): Buffer | FileRefusal {
-  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Callers pass a realpath already verified inside ARTIFACT_DIR; O_NOFOLLOW.
+function readBounded(root: string, target: string, maxBytes: number): Buffer | FileRefusal {
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Callers pass a realpath already verified inside ARTIFACT_DIR; O_NOFOLLOW; identity re-checked after open.
   const fd = fs.openSync(
     target,
     fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0),
   );
   try {
+    if (!openedIsTarget(fd, root, target)) {
+      return { code: 'FILE_UNAVAILABLE', message: 'The file changed while being opened.' };
+    }
     const before = fs.fstatSync(fd);
     if (!before.isFile()) return { code: 'FILE_UNAVAILABLE', message: 'Not a regular file.' };
     if (before.size === 0) return { code: 'FILE_EMPTY', message: 'The file is empty.' };
     if (before.size > maxBytes) return tooLarge(before.size, maxBytes);
-    const buffer = Buffer.alloc(before.size);
-    let offset = 0;
-    while (offset < buffer.length) {
-      const count = fs.readSync(fd, buffer, offset, buffer.length - offset, null);
-      if (count === 0) break;
-      offset += count;
-    }
+    const buffer = readAll(fd, before.size);
     const after = fs.fstatSync(fd);
-    if (offset !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs) {
+    if (
+      buffer.length !== before.size ||
+      after.size !== before.size ||
+      after.mtimeMs !== before.mtimeMs
+    ) {
       return { code: 'FILE_UNAVAILABLE', message: 'The file changed while being read.' };
     }
     return buffer;
@@ -222,7 +284,7 @@ export function readArtifactFile(
     if (!isInside(root, resolved)) {
       return { code: 'PATH_NOT_ALLOWED', message: 'filePath resolves outside ARTIFACT_DIR.' };
     }
-    return readBounded(resolved, maxBytes);
+    return readBounded(root, resolved, maxBytes);
   } catch {
     return { code: 'FILE_UNAVAILABLE', message: 'The file could not be read.' };
   }
@@ -232,7 +294,7 @@ export function readArtifactFile(
 export function decodeBase64Content(content: string, maxBytes: number): Buffer | FileRefusal {
   if (Math.floor((content.length * 3) / 4) > maxBytes + 2)
     return tooLarge(content.length, maxBytes);
-  if (content.length === 0 || !CANONICAL_BASE64.test(content)) {
+  if (!isCanonicalBase64(content)) {
     return { code: 'INVALID_BASE64', message: 'contentBase64 is not canonical base64.' };
   }
   const bytes = Buffer.from(content, 'base64');
@@ -300,7 +362,7 @@ export function decodeBinaryPayload(
 ): { payload: BinaryPayload; bytes: Buffer } | FileRefusal {
   const payload = value as BinaryPayload | null;
   const base64 = typeof payload?.base64 === 'string' ? payload.base64 : '';
-  if (!base64 || !CANONICAL_BASE64.test(base64)) {
+  if (!isCanonicalBase64(base64)) {
     return { code: 'EXPORT_EMPTY', message: 'The bridge returned no file payload.' };
   }
   const bytes = Buffer.from(base64, 'base64');
@@ -318,43 +380,119 @@ export function safeFileName(candidate: unknown, fallback: string): string {
   return clean && path.extname(clean) && !clean.startsWith('.') ? clean : fallback;
 }
 
-/** Write bytes inside ARTIFACT_DIR (relative or absolute target), refusing escapes and symlinks. */
+const MAX_UNIQUE_NAME_ATTEMPTS = 1000;
+
+function outsideArtifactDir(): FileRefusal {
+  return { code: 'PATH_NOT_ALLOWED', message: 'File path resolves outside ARTIFACT_DIR.' };
+}
+
+/**
+ * Canonical directory for `relativeDir` below the real ARTIFACT_DIR `root`. Every existing
+ * component is realpath-checked inside root BEFORE anything is created, and each missing
+ * component is created one level at a time directly below an already-verified real path, so a
+ * link/junction inside ARTIFACT_DIR can never make the server create directories elsewhere.
+ */
+function ensureRealDirectory(root: string, relativeDir: string): string | FileRefusal {
+  let current = root;
+  for (const segment of relativeDir.split(path.sep).filter(Boolean)) {
+    const next = path.join(current, segment);
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- `current` is a realpath verified inside ARTIFACT_DIR.
+    if (!fs.existsSync(next)) fs.mkdirSync(next);
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Canonicalized and checked against ARTIFACT_DIR below.
+    const real = fs.realpathSync(next);
+    if (!isInside(root, real)) return outsideArtifactDir();
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Verified realpath inside ARTIFACT_DIR.
+    if (!fs.statSync(real).isDirectory()) {
+      return { code: 'PATH_NOT_ALLOWED', message: `${segment} is not a directory.` };
+    }
+    current = real;
+  }
+  return current;
+}
+
+function fileExists(filePath: string): FileRefusal {
+  return {
+    code: 'FILE_EXISTS',
+    message: `Refusing to overwrite existing artifact ${filePath}; choose a new file name.`,
+  };
+}
+
+/** `name.ext` → `name-<n>.ext`. */
+function numberedName(baseName: string, attempt: number): string {
+  if (attempt === 0) return baseName;
+  const extension = path.extname(baseName);
+  return `${baseName.slice(0, baseName.length - extension.length)}-${attempt}${extension}`;
+}
+
+/** O_CREAT|O_EXCL (never overwrites, never follows a planted leaf link) + O_NOFOLLOW. */
+const CREATE_NEW_FLAGS =
+  fs.constants.O_WRONLY |
+  fs.constants.O_CREAT |
+  fs.constants.O_EXCL |
+  (fs.constants.O_NOFOLLOW ?? 0);
+
+/** Create a brand-new file under the verified real directory; undefined when the name exists. */
+function createNewFile(
+  realDir: string,
+  baseName: string,
+  unique: boolean,
+): { fd: number; filePath: string } | undefined {
+  const attempts = unique ? MAX_UNIQUE_NAME_ATTEMPTS : 1;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    const filePath = path.join(realDir, numberedName(baseName, attempt));
+    try {
+      // eslint-disable-next-line security/detect-non-literal-fs-filename -- realDir is a realpath verified inside ARTIFACT_DIR; O_EXCL + O_NOFOLLOW; identity re-checked after open.
+      return { fd: fs.openSync(filePath, CREATE_NEW_FLAGS, 0o644), filePath };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+  }
+  return undefined;
+}
+
+function writeAll(fd: number, bytes: Uint8Array): void {
+  let offset = 0;
+  while (offset < bytes.length) {
+    offset += fs.writeSync(fd, bytes, offset, bytes.length - offset);
+  }
+}
+
+/**
+ * Write bytes to a NEW file inside ARTIFACT_DIR (relative or absolute target), refusing
+ * escapes, links and existing files (an artifact — e.g. a rollback backup — is never
+ * overwritten). With `uniqueName` an existing name gets a `-<n>` suffix instead of a refusal.
+ */
 export function writeArtifactFile(
   ctx: ToolContext,
   target: string,
   bytes: Uint8Array,
+  opts: { uniqueName?: boolean } = {},
 ): { filePath: string } | FileRefusal {
   if (ctx.config.MCP_BRIDGE_BACKEND === 'remote_relay') {
     return { code: 'HOSTED_FILE_UNSUPPORTED', message: 'Hosted servers cannot write local files.' };
   }
   const artifactDir = path.resolve(ctx.config.artifactDir);
-  const filePath = path.resolve(artifactDir, target);
-  if (!isInside(artifactDir, filePath)) {
+  const lexical = path.resolve(artifactDir, target);
+  if (!isInside(artifactDir, lexical)) {
     return { code: 'PATH_NOT_ALLOWED', message: 'File path must be inside ARTIFACT_DIR.' };
   }
   try {
-    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Parent lexically confined to ARTIFACT_DIR above; realpath checked below.
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- The configured ARTIFACT_DIR itself.
+    fs.mkdirSync(artifactDir, { recursive: true });
     // eslint-disable-next-line security/detect-non-literal-fs-filename -- Configured local artifact directory.
     const root = fs.realpathSync(artifactDir);
-    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Lexically confined parent; canonical result checked below.
-    const parent = fs.realpathSync(path.dirname(filePath));
-    if (parent !== root && !isInside(root, parent)) {
-      return { code: 'PATH_NOT_ALLOWED', message: 'File path resolves outside ARTIFACT_DIR.' };
-    }
-    const flags =
-      fs.constants.O_WRONLY |
-      fs.constants.O_CREAT |
-      fs.constants.O_TRUNC |
-      (fs.constants.O_NOFOLLOW ?? 0);
-    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Parent realpath verified inside ARTIFACT_DIR; O_NOFOLLOW refuses a symlinked leaf.
-    const fd = fs.openSync(filePath, flags, 0o644);
+    const realDir = ensureRealDirectory(root, path.relative(artifactDir, path.dirname(lexical)));
+    if (isFileRefusal(realDir)) return realDir;
+    const created = createNewFile(realDir, path.basename(lexical), opts.uniqueName === true);
+    if (!created) return fileExists(lexical);
     try {
-      fs.writeSync(fd, bytes);
+      if (!openedIsTarget(created.fd, root, created.filePath)) return outsideArtifactDir();
+      writeAll(created.fd, bytes);
     } finally {
-      fs.closeSync(fd);
+      fs.closeSync(created.fd);
     }
-    return { filePath };
+    // Report the caller-facing (lexical) path; only the chosen basename may differ.
+    return { filePath: path.join(path.dirname(lexical), path.basename(created.filePath)) };
   } catch (error) {
     return {
       code: 'FILE_WRITE_FAILED',
@@ -381,7 +519,11 @@ export function deliverFile(
     }
     return { delivery: 'inline', ...common, content_base64: file.bytes.toString('base64') };
   }
-  const written = writeArtifactFile(ctx, opts.filePath ?? file.fileName, file.bytes);
+  // A caller-chosen filePath is never overwritten (FILE_EXISTS); a default name derived from
+  // the native file name gets a numbered suffix instead, so repeated exports keep working.
+  const written = writeArtifactFile(ctx, opts.filePath ?? file.fileName, file.bytes, {
+    uniqueName: opts.filePath === undefined,
+  });
   if (isFileRefusal(written)) return written;
   return {
     delivery: 'file',

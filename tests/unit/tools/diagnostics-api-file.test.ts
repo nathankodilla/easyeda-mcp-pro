@@ -69,3 +69,60 @@ describe('easyeda_api_call saveFileResultAs', () => {
     expect(shape).not.toHaveProperty('saveFileResultAs');
   });
 });
+
+describe('easyeda_api_call saveFileResultAs never overwrites (review L1)', () => {
+  it('refuses an existing target with FILE_EXISTS and keeps the original bytes', async () => {
+    fs.writeFileSync(path.join(dir, 'keep.bin'), 'original');
+    const { run } = setup(vi.fn(async () => fileResult));
+    const out = await run({ path: 'PCB_X.getFile', saveFileResultAs: 'keep.bin' });
+    expect(out.ok).toBe(true);
+    expect(out.save_error).toMatch(/Refusing to overwrite/);
+    expect(out.result.$file.base64).toBe('YWJj');
+    expect(fs.readFileSync(path.join(dir, 'keep.bin'), 'utf8')).toBe('original');
+  });
+});
+
+describe('native API path policy at the MCP boundary (review H1)', () => {
+  const REFUSED = [
+    'SYS_FileSystem.listFilesOfFileSystem',
+    'SYS_FileSystem.deleteFileInFileSystem',
+    'sys_FileSystem.readFileFromFileSystem',
+    'SYS_Shell.exec',
+    'PCB_PrimitiveVia.constructor',
+    'PCB_PrimitiveVia.prototype',
+    'PCB_PrimitiveVia.__proto__',
+  ];
+
+  it.each(['easyeda_api_call', 'easyeda_api_read'])(
+    '%s input schema accepts only DMT_/SCH_/PCB_/LIB_ Class.method paths',
+    (name) => {
+      const { registry } = setup(vi.fn());
+      const schema = registry.get(name)!.inputSchema;
+      for (const path of REFUSED) {
+        expect(schema.safeParse({ path, args: [] }).success, path).toBe(false);
+      }
+      for (const path of ['PCB_PrimitiveVia.getAll', 'dmt_Project.getCurrentProjectInfo']) {
+        expect(schema.safeParse({ path, args: [] }).success, path).toBe(true);
+      }
+    },
+  );
+
+  it.each(['easyeda_api_call', 'easyeda_api_read'])(
+    '%s handler refuses SYS_* without calling the bridge',
+    async (name) => {
+      const call = vi.fn();
+      const { registry } = setup(call);
+      const ctx = {
+        profile: 'dev',
+        bridge: { connected: true, call },
+        config: { ...EnvSchema.parse({ NODE_ENV: 'test' }), artifactDir: dir },
+      } as unknown as ToolContext;
+      for (const path of REFUSED) {
+        await expect(
+          registry.get(name)!.handler(ctx, { path, args: [], confirmWrite: true }),
+        ).resolves.toMatchObject({ ok: false, path });
+      }
+      expect(call).not.toHaveBeenCalled();
+    },
+  );
+});

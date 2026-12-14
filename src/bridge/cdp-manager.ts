@@ -5,6 +5,7 @@ import { type EnvConfig } from '../config/env.js';
 import { SERVER_VERSION } from '../config/version.js';
 import { getLogger } from '../utils/logger.js';
 import { EasyedaApiMethodSchema } from './types.js';
+import { isAllowedApiPath, withClassNameVariants } from './api-path-policy.js';
 import {
   BRIDGE_CONTRACT_VERSION,
   SUPPORTED_PROTOCOL_VERSIONS,
@@ -666,8 +667,9 @@ export class CdpBridgeManager extends EventEmitter {
 
   /**
    * api.call over CDP, matching the extension contract: `{ path, args }` (legacy
-   * `method`/`name` and `params` still accepted), resolved against the eda/EDA/api roots with
-   * the lower-case class-prefix variant, called with its owner as `this`, and answered with
+   * `method`/`name` and `params` still accepted), gated by the extension's isAllowedApiPath
+   * policy (api-path-policy.ts), resolved against the eda/EDA/api roots only (never globalThis)
+   * with the class-prefix case variants, called with its owner as `this`, and answered with
    * the `{ path, resolvedPath, result }` envelope callNative reads. The focused-document guard
    * (expectedPcbUuid / expectedSchematicPageUuid / expectedProjectUuid) is enforced in the
    * page before the native call. Invalid requests are refused before anything is sent with
@@ -682,6 +684,13 @@ export class CdpBridgeManager extends EventEmitter {
     if (!API_PATH_RE.test(target)) {
       throw cdpRequestInvalid(`api.call path is not a dotted API identifier: ${target}`);
     }
+    // The extension's isAllowedApiPath policy (DMT_/SCH_/PCB_/LIB_, exactly Class.method,
+    // no constructor/prototype/__*): SYS_* and other globals are never reachable over CDP.
+    if (!isAllowedApiPath(target)) {
+      throw cdpRequestInvalid(
+        `API path is not allowed: ${target}. Use a documented EasyEDA API class method such as SCH_PrimitiveWire.getAll.`,
+      );
+    }
     const args = record.args ?? record.params ?? [];
     if (!Array.isArray(args)) throw cdpRequestInvalid('api.call args must be an array.');
     const guard = cdpDocumentGuard(record, target);
@@ -690,18 +699,11 @@ export class CdpBridgeManager extends EventEmitter {
       try { if (typeof eda !== 'undefined' && eda) roots.push(['eda', eda]); } catch {}
       try { if (typeof EDA !== 'undefined' && EDA) roots.push(['EDA', EDA]); } catch {}
       try { if (typeof api !== 'undefined' && api) roots.push(['api', api]); } catch {}
-      roots.push(['globalThis', globalThis]);
-      const variants = (path) => {
-        const [head, ...rest] = path.split('.');
-        const lower = head.replace(/^[A-Z]+_/, (prefix) => prefix.toLowerCase());
-        return lower === head ? [path] : [path, [lower, ...rest].join('.')];
-      };
-      const resolve = (path) => {
-        for (const [name, root] of roots) for (const candidate of variants(path)) {
-          const parts = candidate.split('.');
-          let owner = root;
-          for (const part of parts.slice(0, -1)) owner = owner == null ? undefined : owner[part];
-          const fn = owner == null ? undefined : owner[parts[parts.length - 1]];
+      const resolve = (variants) => {
+        for (const [name, root] of roots) for (const candidate of variants) {
+          const [className, methodName] = candidate.split('.');
+          const owner = root[className];
+          const fn = owner == null ? undefined : owner[methodName];
           if (typeof fn === 'function') return { fn, owner, resolvedPath: name + '.' + candidate };
         }
         return undefined;
@@ -709,7 +711,7 @@ export class CdpBridgeManager extends EventEmitter {
       const refuse = (code, message, data) => ({ __easyedaBridgeError: { code, message, data } });
       const guard = ${JSON.stringify(guard ?? null)};
       if (guard) {
-        const focus = resolve('DMT_SelectControl.getCurrentDocumentInfo');
+        const focus = resolve(${JSON.stringify(withClassNameVariants(['DMT_SelectControl.getCurrentDocumentInfo']))});
         const doc = focus ? await focus.fn.call(focus.owner) : undefined;
         if (!doc || typeof doc.uuid !== 'string' || !doc.uuid) {
           return refuse('CONTEXT_UNAVAILABLE', 'Focused document identity is not readable; call refused.');
@@ -724,7 +726,7 @@ export class CdpBridgeManager extends EventEmitter {
         }
       }
       const path = ${JSON.stringify(target)};
-      const found = resolve(path);
+      const found = resolve(${JSON.stringify(withClassNameVariants([target]))});
       if (!found) return refuse('METHOD_NOT_FOUND', 'No EasyEDA API implementation found for ' + path);
       const result = await found.fn.apply(found.owner, ${JSON.stringify(args)});
       return { path, resolvedPath: found.resolvedPath, result };

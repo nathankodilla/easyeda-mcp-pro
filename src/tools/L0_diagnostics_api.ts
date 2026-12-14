@@ -16,9 +16,14 @@ import {
   sha256Hex,
   writeArtifactFile,
 } from './bridge-file-transfer.js';
+import { ALLOWED_API_PATH_PATTERN, isAllowedApiPath } from '../bridge/api-path-policy.js';
 
 const apiCallInputSchema = z.object({
-  path: z.string().regex(/^[A-Za-z]+_[A-Za-z0-9]+\.[A-Za-z][A-Za-z0-9_]*$/),
+  // Defence in depth: the same DMT_/SCH_/PCB_/LIB_ Class.method policy both bridges enforce.
+  path: z
+    .string()
+    .regex(ALLOWED_API_PATH_PATTERN, 'Only DMT_/SCH_/PCB_/LIB_ Class.method paths are allowed.')
+    .describe('Native EasyEDA API path, exactly Class.method with a DMT_/SCH_/PCB_/LIB_ class.'),
   args: z
     .array(z.unknown())
     .default([])
@@ -33,7 +38,7 @@ const apiCallInputSchema = z.object({
     .max(260)
     .optional()
     .describe(
-      'When the native result is a file (returned as {$file: {base64, ...}}), write it to this path inside ARTIFACT_DIR and return its path and SHA-256 instead of the base64. Local server only.',
+      'When the native result is a file (returned as {$file: {base64, ...}}), write it to this new path inside ARTIFACT_DIR (an existing file is never overwritten: FILE_EXISTS) and return its path and SHA-256 instead of the base64. Local server only.',
     ),
   includeMethods: z
     .boolean()
@@ -94,6 +99,20 @@ const READ_ONLY_NATIVE_PATHS = new Set([
   'SCH_PrimitiveWire.getAll',
   'SCH_PrimitiveWire.getAllPrimitiveId',
 ]);
+
+/**
+ * Plain refusal for a string path outside the shared DMT_/SCH_/PCB_/LIB_ Class.method policy,
+ * for handlers reached without the registry's schema validation (same rule as the schema).
+ */
+function disallowedPathRefusal(params: unknown): { ok: false; path: string; error: string } | null {
+  const path = (params as { path?: unknown } | null)?.path;
+  if (typeof path !== 'string' || isAllowedApiPath(path)) return null;
+  return {
+    ok: false,
+    path,
+    error: `Native API path is not allowed: ${path}. Only DMT_/SCH_/PCB_/LIB_ Class.method paths are reachable.`,
+  };
+}
 
 function isReviewedReadOnlyPath(path: string): boolean {
   const match = /^([a-z]+)_(.+)\.([A-Za-z][A-Za-z0-9_]*)$/.exec(path);
@@ -481,6 +500,8 @@ function registerDiagnosticsApi(
       save_error: z.string().optional(),
     }),
     handler: async (ctx: ToolContext, params: unknown) => {
+      const refused = disallowedPathRefusal(params);
+      if (refused) return refused;
       const { path, args, confirmWrite, maxDepth, includeMethods, saveFileResultAs } =
         apiCallInputSchema.parse(params);
       if (requiresWriteConfirmation(path) && !confirmWrite) {
@@ -554,6 +575,8 @@ function registerDiagnosticsApi(
       details: z.record(z.string(), z.unknown()).optional(),
     }),
     handler: async (ctx: ToolContext, params: unknown) => {
+      const refused = disallowedPathRefusal(params);
+      if (refused) return refused;
       const { path, args, maxDepth, includeMethods } = apiReadInputSchema.parse(params);
       if (!isReviewedReadOnlyPath(path)) {
         return {

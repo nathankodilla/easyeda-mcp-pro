@@ -5,8 +5,12 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   BridgeFileTransferError,
+  canonicalBase64Length,
   decodeBase64Content,
+  decodeBinaryPayload,
   deliverFile,
+  isCanonicalBase64,
+  isFileRefusal,
   loadToolFile,
   readArtifactFile,
   safeFileName,
@@ -176,5 +180,144 @@ describe('file delivery', () => {
     expect(safeFileName('C:\\x\\proj.epro2', 'd.bin')).toBe('proj.epro2');
     expect(safeFileName('noext', 'd.bin')).toBe('d.bin');
     expect(safeFileName(undefined, 'd.bin')).toBe('d.bin');
+  });
+});
+
+describe('canonical base64 (review M1)', () => {
+  it('accepts canonical padded base64 and reports the decoded length', () => {
+    expect(canonicalBase64Length('')).toBe(0);
+    expect(canonicalBase64Length('YWJj')).toBe(3);
+    expect(canonicalBase64Length('YWI=')).toBe(2);
+    expect(canonicalBase64Length('YQ==')).toBe(1);
+    expect(canonicalBase64Length('+/+/')).toBe(3);
+    expect(isCanonicalBase64('')).toBe(false);
+    expect(isCanonicalBase64('YQ==')).toBe(true);
+  });
+
+  it.each([
+    ['YWJ', 'length not a multiple of 4'],
+    ['YR==', 'non-zero pad bits (2 pad chars)'],
+    ['YWJ=', 'non-zero pad bits (1 pad char)'],
+    ['Y===', 'three pad chars'],
+    ['====', 'only padding'],
+    ['YW=j', 'padding in the middle'],
+    ['YW J', 'whitespace'],
+    ['YW-_', 'url-safe alphabet'],
+    ['YWJj\n', 'trailing newline'],
+    ['YWJjé===', 'non-ASCII'],
+  ])('refuses %j (%s)', (value) => {
+    expect(canonicalBase64Length(value)).toBeUndefined();
+    expect(isCanonicalBase64(value)).toBe(false);
+  });
+
+  it('round-trips every pad-bit case produced by Buffer', () => {
+    for (let size = 1; size <= 64; size += 1) {
+      const encoded = crypto.randomBytes(size).toString('base64');
+      expect(canonicalBase64Length(encoded)).toBe(size);
+    }
+  });
+
+  it('validates a ~6M-character payload without a stack overflow', () => {
+    const bytes = crypto.randomBytes(4_500_000);
+    const encoded = bytes.toString('base64');
+    expect(encoded.length).toBeGreaterThanOrEqual(6_000_000);
+    expect(canonicalBase64Length(encoded)).toBe(bytes.length);
+    const content = decodeBase64Content(encoded, 5_000_000);
+    expect(Buffer.isBuffer(content) && content.equals(bytes)).toBe(true);
+    const decoded = decodeBinaryPayload({ base64: encoded, byteLength: bytes.length });
+    expect(isFileRefusal(decoded) ? decoded : decoded.bytes.equals(bytes)).toBe(true);
+    expect(decodeBase64Content(`${encoded.slice(0, -4)}!!!!`, 5_000_000)).toMatchObject({
+      code: 'INVALID_BASE64',
+    });
+  });
+});
+
+describe('artifact write hardening (review L1)', () => {
+  it('refuses to overwrite an existing artifact and leaves it intact', () => {
+    const ctx = ctxWith();
+    fs.mkdirSync(path.join(dir, 'keep'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'keep', 'backup.json'), 'rollback evidence');
+    const result = writeArtifactFile(ctx, 'keep/backup.json', Buffer.from('new'));
+    expect(result).toMatchObject({ code: 'FILE_EXISTS' });
+    expect((result as { message: string }).message).toMatch(/Refusing to overwrite/);
+    expect(fs.readFileSync(path.join(dir, 'keep', 'backup.json'), 'utf8')).toBe(
+      'rollback evidence',
+    );
+  });
+
+  it('picks a numbered free name when uniqueName is set', () => {
+    const ctx = ctxWith();
+    const first = writeArtifactFile(ctx, 'uniq/f.epro', Buffer.from('1'), { uniqueName: true });
+    const second = writeArtifactFile(ctx, 'uniq/f.epro', Buffer.from('2'), { uniqueName: true });
+    expect(first).toEqual({ filePath: path.join(dir, 'uniq', 'f.epro') });
+    expect(second).toEqual({ filePath: path.join(dir, 'uniq', 'f-1.epro') });
+    expect(fs.readFileSync(path.join(dir, 'uniq', 'f.epro'), 'utf8')).toBe('1');
+    expect(fs.readFileSync(path.join(dir, 'uniq', 'f-1.epro'), 'utf8')).toBe('2');
+  });
+
+  it('deliverFile keeps default-named exports working but refuses an explicit existing path', () => {
+    const ctx = ctxWith();
+    const file = { bytes: Buffer.from('x'), fileName: 'dup.epro', mimeType: 'a/b' };
+    const opts = { delivery: 'file' as const, inlineMaxBytes: 10 };
+    const a = deliverFile(ctx, file, opts);
+    const b = deliverFile(ctx, file, opts);
+    expect(a).toMatchObject({ file_name: 'dup.epro' });
+    expect(b).toMatchObject({ file_name: 'dup-1.epro' });
+    expect(deliverFile(ctx, file, { ...opts, filePath: 'dup.epro' })).toMatchObject({
+      code: 'FILE_EXISTS',
+    });
+  });
+
+  it('refuses a planted leaf symlink instead of writing through it', (ctx) => {
+    const target = path.join(outside, 'leaf-target.txt');
+    fs.writeFileSync(target, 'outside');
+    try {
+      fs.symlinkSync(target, path.join(dir, 'leaf-link.txt'));
+    } catch {
+      ctx.skip();
+    }
+    expect(writeArtifactFile(ctxWith(), 'leaf-link.txt', Buffer.from('pwn'))).toMatchObject({
+      code: 'FILE_EXISTS',
+    });
+    expect(fs.readFileSync(target, 'utf8')).toBe('outside');
+  });
+
+  it('never creates directories through a link that leaves ARTIFACT_DIR', (ctx) => {
+    try {
+      fs.symlinkSync(outside, path.join(dir, 'escape-dir'), 'junction');
+    } catch {
+      ctx.skip();
+    }
+    const result = writeArtifactFile(ctxWith(), 'escape-dir/new/deeper/x.bin', Buffer.from('a'));
+    expect(result).toMatchObject({ code: 'PATH_NOT_ALLOWED' });
+    expect(fs.existsSync(path.join(outside, 'new'))).toBe(false);
+    expect(fs.existsSync(path.join(outside, 'x.bin'))).toBe(false);
+  });
+
+  it('creates missing directories below ARTIFACT_DIR one level at a time', () => {
+    const written = writeArtifactFile(ctxWith(), 'a1/b2/c3/x.bin', Buffer.from('abc'));
+    expect(written).toEqual({ filePath: path.join(dir, 'a1', 'b2', 'c3', 'x.bin') });
+    expect(writeArtifactFile(ctxWith(), 'a.elibz/x.bin', Buffer.from('a'))).toMatchObject({
+      code: 'PATH_NOT_ALLOWED',
+    });
+  });
+});
+
+describe('artifact read identity check (review L2)', () => {
+  it('refuses when the opened descriptor is not the resolved file', () => {
+    const real = fs.lstatSync;
+    const spy = vi.spyOn(fs, 'lstatSync').mockImplementation(((p: fs.PathLike, o?: unknown) => {
+      const stats = real(p, o as fs.StatSyncOptions) as fs.BigIntStats;
+      return { ...stats, ino: stats.ino + 1n } as unknown as fs.BigIntStats;
+    }) as typeof fs.lstatSync);
+    try {
+      expect(readArtifactFile(ctxWith(), 'a.elibz', 100)).toMatchObject({
+        code: 'FILE_UNAVAILABLE',
+        message: 'The file changed while being opened.',
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(readArtifactFile(ctxWith(), 'a.elibz', 100)).toEqual(Buffer.from('hello'));
   });
 });

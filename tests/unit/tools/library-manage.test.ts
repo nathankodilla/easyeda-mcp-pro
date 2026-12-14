@@ -449,6 +449,34 @@ describe('easyeda_library_manage_item', () => {
 });
 
 describe('easyeda_library_get_source', () => {
+  it('explains a symbol source timeout as the documented non-settling native (review L4)', async () => {
+    const symbol = setup({
+      'LIB_Symbol.getDocumentSource': () => {
+        throw timeout();
+      },
+    });
+    const out = await symbol.run(GET, { kind: 'symbol', uuid: 's1', libraryUuid: 'lib' });
+    expect(out).toMatchObject({ success: false, errorCode: 'BRIDGE_TIMEOUT' });
+    expect(out.errors[0]).toMatch(/documented not to settle/);
+    const update = await symbol.run(UPDATE, {
+      kind: 'symbol',
+      uuid: 's1',
+      libraryUuid: 'lib',
+      source: NEXT,
+      expectedBaseSha256: sha(BASE),
+      ...APPLY,
+    });
+    expect(update).toMatchObject({ errorCode: 'BRIDGE_TIMEOUT', writeOutcome: 'not_attempted' });
+    expect(JSON.stringify(update)).toMatch(/documented not to settle/);
+    const footprint = setup({
+      'LIB_Footprint.getDocumentSource': () => {
+        throw timeout();
+      },
+    });
+    const out2 = await footprint.run(GET, { kind: 'footprint', uuid: 'f1', libraryUuid: 'lib' });
+    expect(out2.errors[0]).not.toMatch(/documented not to settle/);
+  });
+
   it('writes the source into the artifact folder with its hash', async () => {
     const { run, calls } = setup({ 'LIB_Footprint.getDocumentSource': () => BASE });
     const out = await run(GET, { kind: 'footprint', uuid: 'f1', libraryUuid: 'lib' });
