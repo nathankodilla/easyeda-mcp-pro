@@ -496,6 +496,22 @@ describe('PCB pour and image tools', () => {
       expect(result.errors.join(' ')).toContain('native failed');
     });
 
+    it('maps a timed-out native rebuild to unknown even when copper read back unchanged', async () => {
+      bridge(() => ({
+        strategy: 'ids',
+        complete: true,
+        nativeStatus: 'timeout',
+        nativeReturnedCount: null,
+        error: 'TIMEOUT: native call timed out',
+        copperChanged: false,
+        results: [{ pourId: 'p1', status: 'unverified', fillCount: 3, changed: false }],
+        collateralPourIds: [],
+      }));
+      const result = await handlePcbRebuildPours(context, { strategy: 'ids', pourIds: ['p1'] });
+      expect(result).toMatchObject({ success: false, writeOutcome: 'unknown', verified: false });
+      expect(result.errors.join(' ')).toContain('may still be running');
+    });
+
     it('never reports old copper as rebuilt for an undefined native return', async () => {
       // Older extension shape: no nativeStatus; existing fill reported as 'rebuilt'.
       bridge(() => ({

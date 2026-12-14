@@ -137,4 +137,35 @@ describe('staged file store', () => {
     await store.stageChunk(split('r')[0]);
     expect(await codeOf(store.stageChunk(split('r')[0]))).toBe('INVALID_PARAMS');
   });
+
+  it('keeps the slot reserved while an aborted finalization still holds its bytes', async () => {
+    let settle!: (value: string | undefined) => void;
+    const store = createStagedFileStore({
+      maxFiles: 1,
+      digest: () =>
+        new Promise<string | undefined>((resolve) => {
+          settle = resolve;
+        }),
+    });
+    const finalizing = codeOf(store.stageChunk(chunk({ sha256: SHA })));
+    expect(store.abort('up_1')).toBe(true);
+    expect(store.abort('up_1')).toBe(false);
+    store.consumeStagedFile('up_1');
+    expect(await codeOf(store.stageChunk(chunk({ uploadId: 'up_2' })))).toBe('STAGING_FULL');
+    settle(SHA);
+    expect(await finalizing).toBe('STAGED_FILE_NOT_FOUND');
+    expect(store.getStagedFile('up_1')).toBeUndefined();
+    expect(await codeOf(store.stageChunk(chunk({ uploadId: 'up_2' })))).toBeUndefined();
+  });
+
+  it('releases the slot when the digest itself rejects', async () => {
+    const store = createStagedFileStore({
+      maxFiles: 1,
+      digest: async () => {
+        throw new Error('digest failed');
+      },
+    });
+    await expect(store.stageChunk(chunk({ sha256: SHA }))).rejects.toThrow('digest failed');
+    expect(await codeOf(store.stageChunk(chunk({ uploadId: 'up_2' })))).toBeUndefined();
+  });
 });

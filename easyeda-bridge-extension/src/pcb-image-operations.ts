@@ -1,5 +1,11 @@
 import type { ApiRuntime, BridgeErrorFactory } from './api-runtime.js';
 import { resolveBridgeFile, type BridgeFileDependencies } from './bridge-file.js';
+import {
+  FOCUS_LOST,
+  isNativeTimeout,
+  pcbFocusHeld,
+  readPcbFocusPin,
+} from './pcb-write-continuity.js';
 import type { StagedFile } from './staged-file-store.js';
 
 /** PCB image placement (pcb.addImage) from a resolveBridgeFile reference. Stream A. */
@@ -55,6 +61,22 @@ interface ImageRequest {
 interface ImageRuntime {
   math: unknown;
   image: unknown;
+}
+
+type Guard = () => Promise<boolean>;
+
+interface ImageRun {
+  runtime: ImageRuntime;
+  request: ImageRequest;
+  before: Set<string>;
+  /** True while the dispatcher-verified PCB is still focused. */
+  guard: Guard;
+  errors: string[];
+}
+
+interface CreateReply {
+  returnedId?: string;
+  timedOut: boolean;
 }
 
 function nativeMethod(target: unknown, name: string): NativeFn | undefined {
@@ -241,26 +263,49 @@ export function createPcbImageOperations(
       .map(([key, want, got]) => `${key}: requested ${String(want)}, effective ${String(got)}.`);
   }
 
-  async function compensate(
-    runtime: ImageRuntime,
-    before: Set<string>,
-    deleteIds: string[],
-    errors: string[],
-  ): Promise<{ outcome: ImageOutcome; rollback: 'compensated' | 'failed' }> {
-    if (deleteIds.length > 0) {
-      try {
-        if ((await invoke(runtime.image, 'delete', deleteIds)) !== true) {
-          errors.push('Image.delete did not return true.');
-        }
-      } catch (error) {
-        errors.push(`Image.delete threw: ${message(error)}`);
-      }
+  async function requireFocus(guard: Guard): Promise<void> {
+    if (!(await guard())) {
+      throw fail(
+        'TARGET_DOCUMENT_MISMATCH',
+        'The focused PCB changed before the write; nothing written.',
+      );
     }
-    const after = await readIds(runtime.image);
-    const restored = after !== undefined && [...after].every((id) => before.has(id));
-    return restored
-      ? { outcome: 'rolled_back', rollback: 'compensated' }
-      : { outcome: 'unknown', rollback: 'failed' };
+  }
+
+  function sameIds(a: Set<string>, b: Set<string>): boolean {
+    return a.size === b.size && [...a].every((id) => b.has(id));
+  }
+
+  /** Restored only on full pre/post equality; our id gone but a baseline id missing is partial. */
+  function rollbackVerdict(
+    before: Set<string>,
+    after: Set<string> | undefined,
+    deleteIds: string[],
+  ): { outcome: ImageOutcome; rollback: 'compensated' | 'partial' | 'failed' } {
+    if (after && sameIds(after, before)) return { outcome: 'rolled_back', rollback: 'compensated' };
+    const ownGone = after !== undefined && deleteIds.every((id) => !after.has(id));
+    const baselineMissing = after !== undefined && [...before].some((id) => !after.has(id));
+    return { outcome: 'unknown', rollback: ownGone && baselineMissing ? 'partial' : 'failed' };
+  }
+
+  async function compensate(run: ImageRun, deleteIds: string[]) {
+    const { errors } = run;
+    if (!(await run.guard())) {
+      errors.push(FOCUS_LOST);
+      return { outcome: 'unknown' as const, rollback: 'failed' as const };
+    }
+    try {
+      if ((await invoke(run.runtime.image, 'delete', deleteIds)) !== true) {
+        errors.push('Image.delete did not return true.');
+      }
+    } catch (error) {
+      errors.push(`Image.delete threw: ${message(error)}`);
+    }
+    if (!(await run.guard())) {
+      errors.push(FOCUS_LOST);
+      return { outcome: 'unknown' as const, rollback: 'failed' as const };
+    }
+    return rollbackVerdict(run.before, await readIds(run.runtime.image), deleteIds);
   }
 
   async function verifyCreated(
@@ -287,67 +332,93 @@ export function createPcbImageOperations(
     return ok ? state : undefined;
   }
 
-  async function settle(
-    runtime: ImageRuntime,
-    request: ImageRequest,
-    before: Set<string>,
-    created: unknown,
-    errors: string[],
-  ) {
-    const returnedId = dependencies.extractPrimitiveId(created) || undefined;
-    const after = await readIds(runtime.image);
-    if (!after) {
-      errors.push('Image ids unreadable after create.');
-      return { outcome: 'unknown' as const, ...(returnedId ? { candidateIds: [returnedId] } : {}) };
+  async function createImage(run: ImageRun, polygon: unknown): Promise<CreateReply> {
+    const r = run.request;
+    try {
+      const created = await invoke(
+        run.runtime.image,
+        'create',
+        r.x,
+        r.y,
+        polygon,
+        r.layer,
+        r.width,
+        r.height,
+        r.rotation,
+        r.mirror,
+        r.lock,
+      );
+      const returnedId = dependencies.extractPrimitiveId(created) || undefined;
+      return { timedOut: false, ...(returnedId ? { returnedId } : {}) };
+    } catch (error) {
+      run.errors.push(`Image.create threw: ${message(error)}`);
+      return { timedOut: isNativeTimeout(error) };
     }
-    const newIds = [...after].filter((id) => !before.has(id));
-    if (newIds.length === 0) return { outcome: 'not_created' as const };
-    const single = newIds.length === 1 && (!returnedId || returnedId === newIds[0]);
-    const id = single ? newIds[0] : undefined;
-    const state = id ? await verifyCreated(runtime, request, id, errors) : undefined;
-    if (id && state) {
+  }
+
+  /** Only the id native create returned is ours; an inventory delta alone is never deleted. */
+  async function settleOwned(run: ImageRun, id: string, newIds: string[]) {
+    if (!(await run.guard())) {
+      run.errors.push(FOCUS_LOST);
+      return { outcome: 'unknown' as const, candidateIds: newIds };
+    }
+    const single = newIds.length === 1;
+    const state = single
+      ? await verifyCreated(run.runtime, run.request, id, run.errors)
+      : undefined;
+    if (state) {
       return {
         outcome: 'created' as const,
         primitiveId: id,
         readBack: state,
-        warnings: optionalWarnings(request, state),
+        warnings: optionalWarnings(run.request, state),
       };
     }
-    if (!single) errors.push(`Cannot attribute new image ids (${newIds.length}).`);
-    const ours = id ? [id] : returnedId && newIds.includes(returnedId) ? [returnedId] : [];
-    const undone = await compensate(runtime, before, ours, errors);
-    return { ...undone, candidateIds: newIds };
+    if (!single) run.errors.push(`Cannot attribute new image ids (${newIds.length}).`);
+    return { ...(await compensate(run, [id])), candidateIds: newIds };
+  }
+
+  async function settle(run: ImageRun, created: CreateReply) {
+    const { returnedId } = created;
+    const returned = returnedId ? { candidateIds: [returnedId] } : {};
+    if (!(await run.guard())) {
+      run.errors.push(FOCUS_LOST);
+      return { outcome: 'unknown' as const, ...returned };
+    }
+    const after = await readIds(run.runtime.image);
+    if (!after) {
+      run.errors.push('Image ids unreadable after create.');
+      return { outcome: 'unknown' as const, ...returned };
+    }
+    const newIds = [...after].filter((id) => !run.before.has(id));
+    if (created.timedOut) {
+      run.errors.push('Image.create timed out; outcome unknown. No deletion or retry attempted.');
+      return { outcome: 'unknown' as const, candidateIds: newIds };
+    }
+    if (newIds.length === 0) return { outcome: 'not_created' as const };
+    if (returnedId && newIds.includes(returnedId)) return settleOwned(run, returnedId, newIds);
+    run.errors.push(
+      `Image.create returned no id of the new image(s) (${newIds.length}); not attributed or deleted.`,
+    );
+    return { outcome: 'unknown' as const, candidateIds: newIds };
   }
 
   async function addImage(params: Record<string, unknown>): Promise<unknown> {
     const request = parseRequest(params);
+    const pin = readPcbFocusPin(params);
+    const guard: Guard = () => pcbFocusHeld(readFirstPath, pin);
     await dependencies.requireActivePcbContext();
     const runtime = resolveRuntime();
     const file = resolveFile(params.file);
     const polygon = await trace(runtime, file, request);
+    await requireFocus(guard);
     const before = await readIds(runtime.image);
     if (!before) throw fail('INVENTORY_UNREADABLE', 'Image ids unreadable; nothing written.');
-    const errors: string[] = [];
-    let created: unknown;
-    try {
-      created = await invoke(
-        runtime.image,
-        'create',
-        request.x,
-        request.y,
-        polygon,
-        request.layer,
-        request.width,
-        request.height,
-        request.rotation,
-        request.mirror,
-        request.lock,
-      );
-    } catch (error) {
-      errors.push(`Image.create threw: ${message(error)}`);
-    }
-    const settled = await settle(runtime, request, before, created, errors);
-    return { warnings: [], ...settled, persisted: false, errors };
+    await requireFocus(guard);
+    const run: ImageRun = { runtime, request, before, guard, errors: [] };
+    const created = await createImage(run, polygon);
+    const settled = await settle(run, created);
+    return { warnings: [], ...settled, persisted: false, errors: run.errors };
   }
 
   return { addImage };

@@ -90,8 +90,24 @@ function make(options: { offsetX?: number; extraId?: boolean; traceResult?: unkn
     getGlobal: () => ({ File: FakeFile }),
     getBridgeMaxPayloadSize: () => 1_048_576,
   });
-  return { operations, image, math, images };
+  return { operations, image, math, images, classes };
 }
+
+/** Native focus fakes read by documentIdentity; `focus.pcb` switches the focused PCB. */
+function addFocus(classes: Record<string, unknown>) {
+  const focus = { pcb: 'pcb-A' };
+  classes.DMT_Project = { getCurrentProjectInfo: async () => ({ uuid: 'prj-1' }) };
+  classes.DMT_SelectControl = {
+    getCurrentDocumentInfo: async () => ({
+      uuid: focus.pcb,
+      parentProjectUuid: 'prj-1',
+      documentType: 3,
+    }),
+  };
+  return focus;
+}
+
+const PINNED = { ...PARAMS, expectedPcbUuid: 'pcb-A', expectedProjectUuid: 'prj-1' };
 
 type Result = Record<string, any>;
 
@@ -155,5 +171,83 @@ describe('pcb.addImage', () => {
     await expect(operations.addImage({ ...PARAMS, trace: { smoothing: 2 } })).rejects.toMatchObject(
       { code: 'INVALID_PARAMS' },
     );
+  });
+});
+
+describe('pcb.addImage target continuity, ownership and timeouts (r3)', () => {
+  it('refuses before any write when focus switches during tracing', async () => {
+    const { operations, image, math, classes } = make();
+    const focus = addFocus(classes);
+    math.convertImageToComplexPolygon.mockImplementationOnce(async () => {
+      focus.pcb = 'pcb-B';
+      return { polygon: true };
+    });
+    await expect(operations.addImage(PINNED)).rejects.toMatchObject({
+      code: 'TARGET_DOCUMENT_MISMATCH',
+    });
+    expect(image.create).not.toHaveBeenCalled();
+  });
+
+  it('stops after create when focus switched: no verification read, no delete', async () => {
+    const { operations, image, classes } = make({ offsetX: 5 });
+    const focus = addFocus(classes);
+    const original = image.create.getMockImplementation()!;
+    image.create.mockImplementationOnce(async (...args: Parameters<typeof original>) => {
+      const created = await original(...args);
+      focus.pcb = 'pcb-B';
+      return created;
+    });
+    const result = (await operations.addImage(PINNED)) as Result;
+    expect(result.outcome).toBe('unknown');
+    expect(result.candidateIds).toEqual(['img-new']);
+    expect(result.errors.join(' ')).toContain('focused PCB changed');
+    expect(image.getAllPrimitiveId).toHaveBeenCalledTimes(1);
+    expect(image.get).not.toHaveBeenCalled();
+    expect(image.delete).not.toHaveBeenCalled();
+  });
+
+  it('never deletes an inventory-delta image when create returned no id', async () => {
+    const { operations, image, images } = make();
+    image.create.mockImplementationOnce(async () => {
+      images.set('img-foreign', { id: 'img-foreign', x: 9, y: 9, layer: 3, width: 5 });
+      return undefined as never;
+    });
+    const result = (await operations.addImage(PARAMS)) as Result;
+    expect(result.outcome).toBe('unknown');
+    expect(result.candidateIds).toEqual(['img-foreign']);
+    expect(image.delete).not.toHaveBeenCalled();
+    expect(images.has('img-foreign')).toBe(true);
+  });
+
+  it('keeps a create timeout unknown with one read-back even when the inventory is unchanged', async () => {
+    const { operations, image } = make();
+    image.create.mockRejectedValueOnce(
+      Object.assign(new Error('native call timed out'), { code: 'TIMEOUT' }),
+    );
+    const result = (await operations.addImage(PARAMS)) as Result;
+    expect(result.outcome).toBe('unknown');
+    expect(result.candidateIds).toEqual([]);
+    expect(image.getAllPrimitiveId).toHaveBeenCalledTimes(2);
+    expect(image.get).not.toHaveBeenCalled();
+    expect(image.delete).not.toHaveBeenCalled();
+  });
+
+  it('reports partial, not rolled_back, when compensation also removed a baseline image', async () => {
+    const { operations, image, images } = make({ offsetX: 5 });
+    image.delete.mockImplementationOnce(async (ids: string[]) => {
+      ids.forEach((id) => images.delete(id));
+      images.delete('img-old');
+      return true;
+    });
+    const result = (await operations.addImage(PARAMS)) as Result;
+    expect(image.delete).toHaveBeenCalledWith(['img-new']);
+    expect(result).toMatchObject({ outcome: 'unknown', rollback: 'partial' });
+  });
+
+  it('still creates and verifies when the pinned PCB stays focused', async () => {
+    const { operations, classes } = make();
+    addFocus(classes);
+    const result = (await operations.addImage(PINNED)) as Result;
+    expect(result).toMatchObject({ outcome: 'created', primitiveId: 'img-new' });
   });
 });

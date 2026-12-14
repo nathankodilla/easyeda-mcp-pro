@@ -65,6 +65,10 @@ interface Entry {
   received: number;
   file?: StagedFile;
   touchedAt: number;
+  /** The concatenated bytes are held by a pending digest; the slot stays reserved. */
+  finalizing?: boolean;
+  /** Aborted or consumed mid-finalization; dropped once the digest settles. */
+  cancelled?: boolean;
 }
 
 function stageError(code: string, message: string): Error {
@@ -99,7 +103,30 @@ export function createStagedFileStore(options: StagedFileStoreOptions = {}): Sta
 
   function evictExpired(): void {
     const cutoff = now() - limits.ttlMs;
-    for (const [id, entry] of entries) if (entry.touchedAt <= cutoff) entries.delete(id);
+    for (const [id, entry] of entries) {
+      if (entry.touchedAt <= cutoff && !entry.finalizing) entries.delete(id);
+    }
+  }
+
+  /** Drop an entry, or mark a finalizing one cancelled without freeing its reservation. */
+  function release(id: string): boolean {
+    const entry = entries.get(id);
+    if (!entry || entry.cancelled) return false;
+    if (entry.finalizing) entry.cancelled = true;
+    else entries.delete(id);
+    return true;
+  }
+
+  async function digestOnce(id: string, entry: Entry, bytes: Uint8Array) {
+    entry.finalizing = true;
+    try {
+      return entry.meta.sha256 ? await digest(bytes) : undefined;
+    } catch (error) {
+      entries.delete(id);
+      throw error;
+    } finally {
+      entry.finalizing = false;
+    }
   }
 
   function begin(chunk: StageChunk): Entry {
@@ -127,7 +154,9 @@ export function createStagedFileStore(options: StagedFileStoreOptions = {}): Sta
 
   function pendingEntry(chunk: StageChunk): Entry {
     const entry = entries.get(chunk.uploadId);
-    if (!entry || entry.file) throw stageError('STAGED_FILE_NOT_FOUND', 'Unknown upload.');
+    if (!entry || entry.file || entry.finalizing) {
+      throw stageError('STAGED_FILE_NOT_FOUND', 'Unknown upload.');
+    }
     const { meta } = entry;
     const same =
       meta.total === chunk.total &&
@@ -150,7 +179,11 @@ export function createStagedFileStore(options: StagedFileStoreOptions = {}): Sta
     }
     const bytes = concat(entry.chunks, entry.received);
     entry.chunks = [];
-    const actual = meta.sha256 ? await digest(bytes) : undefined;
+    const actual = await digestOnce(id, entry, bytes);
+    if (entry.cancelled) {
+      entries.delete(id);
+      throw stageError('STAGED_FILE_NOT_FOUND', 'Upload aborted during finalization.');
+    }
     if (actual !== undefined && actual !== meta.sha256?.toLowerCase()) {
       entries.delete(id);
       throw stageError('STAGED_HASH_MISMATCH', 'SHA-256 of the staged bytes does not match.');
@@ -173,10 +206,10 @@ export function createStagedFileStore(options: StagedFileStoreOptions = {}): Sta
       return entries.get(id)?.file;
     },
     consumeStagedFile(id) {
-      entries.delete(id);
+      release(id);
     },
     abort(id) {
-      return entries.delete(id);
+      return release(id);
     },
     async stageChunk(chunk) {
       evictExpired();

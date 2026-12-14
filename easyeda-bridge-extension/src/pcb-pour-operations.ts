@@ -14,6 +14,13 @@ import {
   type ZoneRectangle,
 } from './zone-outline-evidence.js';
 import { nativeClosedPolyline } from './zone-polygon-intersection.js';
+import {
+  FOCUS_LOST,
+  isNativeTimeout,
+  pcbFocusHeld,
+  readPcbFocusPin,
+  type PcbFocusPin,
+} from './pcb-write-continuity.js';
 
 /** Copper pour create (pcb.addPour) and fill rebuild (pcb.rebuildPours). Stream A. */
 export interface PcbPourOperationDependencies {
@@ -81,11 +88,12 @@ interface RebuildAttempt {
   returnedCount?: number | null;
   fillCount?: number;
   error?: string;
+  timedOut?: true;
   readBack?: 'unreadable';
 }
 
 interface NativeRebuild {
-  status: 'ok' | 'error' | 'non-array';
+  status: 'ok' | 'error' | 'non-array' | 'timeout';
   returnedCount: number | null;
   error?: string;
 }
@@ -102,10 +110,19 @@ interface PourRun {
   errors: string[];
   collateral: string[];
   rollback: RollbackStatus;
+  /** Re-checks the dispatcher-verified PCB before every later native step. */
+  pin?: PcbFocusPin;
+  focusLost?: boolean;
   pourId?: string;
   effective?: Record<string, unknown>;
   fill?: PourAttribution;
-  rollbackReadBack?: { pourAbsent: boolean | null; layerCopperMatchesBaseline: boolean | null };
+  rollbackReadBack?: RollbackReadBack;
+}
+
+interface RollbackReadBack {
+  pourAbsent: boolean | null;
+  baselineIntact: boolean | null;
+  layerCopperMatchesBaseline: boolean | null;
 }
 
 const FILL_METHODS = new Set<FillMethod>(['solid', '45grid', '90grid']);
@@ -191,7 +208,8 @@ function validPolygon(points: ReadonlyArray<[number, number]>): boolean {
 function rebuildStatus(
   nativeStatus: NativeRebuild['status'],
   fillCount: number,
-): 'error' | 'rebuilt' | 'no-copper' {
+): 'error' | 'rebuilt' | 'no-copper' | 'unverified' {
+  if (nativeStatus === 'timeout') return 'unverified';
   if (nativeStatus !== 'ok') return 'error';
   return fillCount > 0 ? 'rebuilt' : 'no-copper';
 }
@@ -216,6 +234,34 @@ export function createPcbPourOperations(
 
   const fail = (code: string, text: string, data?: unknown): Error =>
     dependencies.createBridgeError(code, text, SUGGESTION, data);
+
+  async function requireFocus(pin: PcbFocusPin | undefined): Promise<void> {
+    if (!(await pcbFocusHeld(readFirstPath, pin))) {
+      throw fail(
+        'TARGET_DOCUMENT_MISMATCH',
+        'The focused PCB changed before the write; nothing written.',
+      );
+    }
+  }
+
+  /** After a write: a focus change stops every later native call (latched once). */
+  async function held(run: PourRun): Promise<boolean> {
+    if (run.focusLost) return false;
+    if (await pcbFocusHeld(readFirstPath, run.pin)) return true;
+    run.focusLost = true;
+    run.errors.push(FOCUS_LOST);
+    return false;
+  }
+
+  /** Stop without commit, rollback or delete; an open group is reported dangling. */
+  function stopUnknown(run: PourRun, reason?: string): Outcome {
+    if (reason) run.errors.push(reason);
+    if (run.group.state === 'open') {
+      run.group.state = 'dangling';
+      run.warnings.push('Command group left open; it was neither committed nor rolled back.');
+    }
+    return 'unknown';
+  }
 
   function parseGeometry(params: Record<string, unknown>): Partial<PourRequest> {
     const hasRect = params.rectangle !== undefined;
@@ -438,7 +484,8 @@ export function createPcbPourOperations(
     const name = action === 'commit' ? 'commitCommandGroup' : 'rollbackCommandGroup';
     let ok = false;
     try {
-      ok = (await invoke(run.classes.document, name, run.group.groupId)) === true;
+      if (await held(run))
+        ok = (await invoke(run.classes.document, name, run.group.groupId)) === true;
     } catch (error) {
       run.errors.push(`${name} threw: ${message(error)}`);
     }
@@ -452,7 +499,14 @@ export function createPcbPourOperations(
     return outcome;
   }
 
-  async function rollbackProof(run: PourRun, checkIds: readonly string[]) {
+  /** Restoration needs full pre/post id equality: pourAbsent plus baselineIntact. */
+  async function rollbackProof(
+    run: PourRun,
+    checkIds: readonly string[],
+  ): Promise<RollbackReadBack> {
+    if (!(await held(run))) {
+      return { pourAbsent: null, baselineIntact: null, layerCopperMatchesBaseline: null };
+    }
     const ids = await readIds(run.classes.pour);
     const records = await readPouredRecords(run.classes.poured, readState);
     const layer = run.request.layer;
@@ -460,6 +514,7 @@ export function createPcbPourOperations(
       pourAbsent: ids
         ? [...ids].every((id) => run.baselineIds.has(id)) && checkIds.every((id) => !ids.has(id))
         : null,
+      baselineIntact: ids ? [...run.baselineIds].every((id) => ids.has(id)) : null,
       layerCopperMatchesBaseline: records
         ? layerSignature(records, layer) === layerSignature(run.baselinePoured, layer)
         : null,
@@ -467,6 +522,7 @@ export function createPcbPourOperations(
   }
 
   async function deleteExact(run: PourRun, ids: readonly string[]): Promise<void> {
+    if (!(await held(run))) return;
     try {
       const deleted = await invoke(run.classes.pour, 'delete', [...ids]);
       if (deleted !== true) run.errors.push('Pour.delete did not return true.');
@@ -488,22 +544,22 @@ export function createPcbPourOperations(
     if (!groupRolledBack && deleteIds.length > 0) await deleteExact(run, deleteIds);
     const proof = await rollbackProof(run, checkIds);
     run.rollbackReadBack = proof;
+    const restored =
+      proof.baselineIntact === true &&
+      proof.layerCopperMatchesBaseline === true &&
+      run.group.state !== 'dangling';
     if (proof.pourAbsent !== true) run.rollback = 'failed';
-    else if (proof.layerCopperMatchesBaseline === true && run.group.state !== 'dangling') {
-      run.rollback = 'compensated';
-    } else run.rollback = 'partial';
+    else run.rollback = restored ? 'compensated' : 'partial';
     return run.rollback === 'compensated' ? 'rolled_back' : 'unknown';
   }
 
-  async function createPour(
+  async function nativeCreate(
     run: PourRun,
     polygon: unknown,
-  ): Promise<{ newId: string; adopted: boolean } | { outcome: Outcome }> {
+  ): Promise<{ returnedId?: string; createError?: string; timedOut?: true }> {
     const r = run.request;
-    let created: unknown;
-    let createError: string | undefined;
     try {
-      created = await invoke(
+      const created = await invoke(
         run.classes.pour,
         'create',
         r.netName,
@@ -516,11 +572,30 @@ export function createPcbPourOperations(
         r.lineWidth,
         r.lock,
       );
+      const returnedId = extractPrimitiveId(created) || undefined;
+      return returnedId ? { returnedId } : {};
     } catch (error) {
-      createError = `Pour.create threw: ${message(error)}`;
+      const createError = `Pour.create threw: ${message(error)}`;
+      return isNativeTimeout(error) ? { createError, timedOut: true } : { createError };
     }
-    const returnedId = extractPrimitiveId(created) || undefined;
+  }
+
+  /** A timed-out create may still finish: one read-back, no rollback, delete or retry. */
+  function createTimedOut(run: PourRun, createError: string, ids: Set<string> | undefined) {
+    const seen = ids ? [...ids].filter((id) => !run.baselineIds.has(id)) : null;
+    run.errors.push(createError);
+    const evidence = seen ? `new pour ids ${JSON.stringify(seen)}` : 'pour ids unreadable';
+    return stopUnknown(run, `Pour.create timed out (${evidence}); no rollback or retry attempted.`);
+  }
+
+  async function createPour(
+    run: PourRun,
+    polygon: unknown,
+  ): Promise<{ newId: string; adopted: boolean } | { outcome: Outcome }> {
+    const { returnedId, createError, timedOut } = await nativeCreate(run, polygon);
+    if (!(await held(run))) return { outcome: stopUnknown(run, createError) };
     const ids = await readIds(run.classes.pour);
+    if (timedOut && createError) return { outcome: createTimedOut(run, createError, ids) };
     const own = returnedId ? [returnedId] : [];
     if (!ids) return { outcome: await undo(run, own, own, 'Pour ids unreadable after create.') };
     const newIds = [...ids].filter((id) => !run.baselineIds.has(id));
@@ -561,6 +636,7 @@ export function createPcbPourOperations(
   }
 
   async function verifyPour(run: PourRun, id: string): Promise<string[]> {
+    if (!(await held(run))) return [FOCUS_LOST];
     let pour: unknown;
     try {
       pour = await invoke(run.classes.pour, 'get', id);
@@ -600,6 +676,7 @@ export function createPcbPourOperations(
   }
 
   async function rebuildOnce(run: PourRun, attempt: RebuildAttempt, id: string): Promise<boolean> {
+    if (!(await held(run))) return false;
     try {
       const returned =
         attempt.strategy === 'ids'
@@ -608,7 +685,9 @@ export function createPcbPourOperations(
       attempt.returnedCount = Array.isArray(returned) ? returned.length : null;
     } catch (error) {
       attempt.error = message(error);
+      if (isNativeTimeout(error)) attempt.timedOut = true;
     }
+    if (!(await held(run))) return false;
     const records = await readPouredRecords(run.classes.poured, readState);
     if (!records) {
       attempt.readBack = 'unreadable';
@@ -617,7 +696,8 @@ export function createPcbPourOperations(
     run.fill = attributeFill(records, id);
     attempt.fillCount = run.fill.fillCount;
     run.collateral = changedSources(run.baselinePoured, records).filter((key) => key !== id);
-    return run.fill.fillCount > 0;
+    // A timed-out rebuild may still be running: its read-back is evidence, never success.
+    return run.fill.fillCount > 0 && !attempt.timedOut;
   }
 
   /** Rebuild by id first, then by layer; success only by Poured attribution to the new id. */
@@ -629,8 +709,14 @@ export function createPcbPourOperations(
       const attempt: RebuildAttempt = { strategy };
       run.attempts.push(attempt);
       if (await rebuildOnce(run, attempt, id)) return true;
+      // No fallback write after a timeout or a focus change.
+      if (attempt.timedOut || run.focusLost) return false;
     }
     return false;
+  }
+
+  function rebuildStopped(run: PourRun): boolean {
+    return run.focusLost === true || run.attempts.some((attempt) => attempt.timedOut);
   }
 
   /**
@@ -656,12 +742,19 @@ export function createPcbPourOperations(
     if ('outcome' in created) return created.outcome;
     const id = created.newId;
     const mismatches = await verifyPour(run, id);
+    if (run.focusLost) return stopUnknown(run);
     if (created.adopted && run.effective?.pourName !== run.request.pourName) {
       return attributionFailure(run, id);
     }
     run.pourId = id;
     if (mismatches.length > 0) return undo(run, [id], [id], mismatches.join(' '));
     if (await rebuildAndAttribute(run, id)) return commit(run, 'created_filled');
+    if (rebuildStopped(run)) {
+      return stopUnknown(
+        run,
+        'Copper rebuild timed out or focus changed; no fallback or rollback.',
+      );
+    }
     if (run.request.allowUnfilled) {
       run.warnings.push('No copper fill is attributed to the new pour (allowUnfilled).');
       return commit(run, 'created_unfilled');
@@ -698,20 +791,29 @@ export function createPcbPourOperations(
     };
   }
 
-  async function runAddPour(request: PourRequest): Promise<unknown> {
+  async function runAddPour(request: PourRequest, pin?: PcbFocusPin): Promise<unknown> {
     await dependencies.requireActivePcbContext();
     const { classes, capabilities } = resolveAddRuntime(request);
     await assertNet(classes, request.netName);
     await assertLayer(classes, request.layer);
     const boardGeometry = await checkBoardGeometry(request);
     const polygon = buildPolygon(classes, request);
+    await requireFocus(pin);
     const baselineIds = await readIds(classes.pour);
     const baselinePoured = await readPouredRecords(classes.poured, readState);
     if (!baselineIds || !baselinePoured) {
       throw fail('INVENTORY_UNREADABLE', 'Pour/Poured inventory unreadable; nothing written.');
     }
+    await requireFocus(pin);
     const group = await openGroup(classes, capabilities, request);
+    if (group.mechanism === 'command-group' && !(await pcbFocusHeld(readFirstPath, pin))) {
+      throw fail(
+        'COMMAND_GROUP_STATE_UNKNOWN',
+        'Focused PCB changed after beginCommandGroup; nothing written.',
+      );
+    }
     const run: PourRun = {
+      ...(pin ? { pin } : {}),
       classes,
       capabilities,
       request,
@@ -789,7 +891,10 @@ export function createPcbPourOperations(
     return request.pourIds;
   }
 
-  async function runRebuild(request: ReturnType<typeof parseRebuild>): Promise<unknown> {
+  async function runRebuild(
+    request: ReturnType<typeof parseRebuild>,
+    pin?: PcbFocusPin,
+  ): Promise<unknown> {
     await dependencies.requireActivePcbContext();
     const classes = readClasses();
     requireMembers(classes, [
@@ -803,11 +908,21 @@ export function createPcbPourOperations(
       throw fail('INVENTORY_UNREADABLE', 'Poured inventory unreadable; nothing rebuilt.');
     // Latch before the native call; release only after an accepted native return and a
     // readable post-state. Native error, non-array return or unreadable read-back keep it.
+    await requireFocus(pin);
     latch.requiresReconciliation = true;
     const native = await invokeRebuild(classes.pour, request, targets);
-    const after = await readPouredRecords(classes.poured, readState);
+    const focused = await pcbFocusHeld(readFirstPath, pin);
+    const after = focused ? await readPouredRecords(classes.poured, readState) : undefined;
     if (native.status === 'ok' && after) latch.requiresReconciliation = false;
-    return rebuildResult(request.strategy, capabilitiesOf(classes), targets, before, after, native);
+    const result = rebuildResult(
+      request.strategy,
+      capabilitiesOf(classes),
+      targets,
+      before,
+      after,
+      native,
+    );
+    return focused ? result : { ...result, focusChanged: true };
   }
 
   async function invokeRebuild(
@@ -824,7 +939,8 @@ export function createPcbPourOperations(
         ? { status: 'ok', returnedCount: returned.length }
         : { status: 'non-array', returnedCount: null };
     } catch (caught) {
-      return { status: 'error', returnedCount: null, error: message(caught) };
+      const status = isNativeTimeout(caught) ? 'timeout' : 'error';
+      return { status, returnedCount: null, error: message(caught) };
     }
   }
 
@@ -869,12 +985,12 @@ export function createPcbPourOperations(
     async addPour(params) {
       assertIdle();
       const request = parsePourRequest(params);
-      return exclusive(() => runAddPour(request));
+      return exclusive(() => runAddPour(request, readPcbFocusPin(params)));
     },
     async rebuildPours(params) {
       assertIdle();
       const request = parseRebuild(params);
-      return exclusive(() => runRebuild(request));
+      return exclusive(() => runRebuild(request, readPcbFocusPin(params)));
     },
   };
 }
