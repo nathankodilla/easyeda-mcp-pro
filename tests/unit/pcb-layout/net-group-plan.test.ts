@@ -7,6 +7,9 @@ import {
   checkFanoutReadBack,
   checkNetGroupReadBack,
   countCopperLayers,
+  countCopperTrackRows,
+  isCopperLayerId,
+  normalizeCopperLayerCount,
   normalizeDiffPairs,
   normalizeLayers,
   normalizeNetGroups,
@@ -166,6 +169,33 @@ describe('layer planning', () => {
     expect(normalizeLayers([{ id: 'x' }])).toBeUndefined();
   });
 
+  it('counts enabled internal-plane (PLANE) copper layers and ignores non-copper ids', () => {
+    const sixWithPlanes = normalizeLayers([
+      { id: 1, name: 'Top', type: 'SIGNAL', layerStatus: 1 },
+      { id: 2, name: 'Bottom', type: 'SIGNAL', layerStatus: 1 },
+      { id: 15, name: 'GND', type: 'PLANE', layerStatus: 1 },
+      { id: 16, name: 'PWR', type: 'PLANE', layerStatus: 2 },
+      { id: 17, name: 'In3', type: 'SIGNAL', layerStatus: 1 },
+      { id: 44, name: 'In30', type: 'PLANE', layerStatus: 1 },
+      { id: 18, name: 'Off', type: 'PLANE', layerStatus: 0 },
+      { id: 72, name: 'Weird', type: 'SIGNAL', layerStatus: 1 },
+      { id: 3, name: 'Silk', type: 'SILKSCREEN', layerStatus: 1 },
+    ])!;
+    expect(countCopperLayers(sixWithPlanes)).toBe(6);
+    expect(preflightCopperLayerChange(countCopperLayers(sixWithPlanes), 4, false)[0]).toContain(
+      'REDUCTION_NOT_ACKNOWLEDGED',
+    );
+    expect([1, 2, 15, 30, 44].every(isCopperLayerId)).toBe(true);
+    expect([3, 11, 12, 14, 45, 71, 15.5].some(isCopperLayerId)).toBe(false);
+  });
+
+  it('accepts only a plausible native copper layer count', () => {
+    expect(normalizeCopperLayerCount(6)).toBe(6);
+    for (const bad of [0, 33, 2.5, '4', undefined, null]) {
+      expect(normalizeCopperLayerCount(bad)).toBeUndefined();
+    }
+  });
+
   it('validates the target count', () => {
     for (const bad of [1, 3, 5, 34, 2.5, Number.NaN]) {
       expect(validateCopperLayerTarget(bad)).toHaveLength(1);
@@ -212,5 +242,20 @@ describe('fanout and routing helpers', () => {
     expect(checkClearRoutingReadBack(a, { tracks: 0, vias: 0 })).toEqual([]);
     expect(checkClearRoutingReadBack(a, a)).toHaveLength(2);
     expect(checkClearRoutingReadBack({ tracks: 0, vias: 2 }, { tracks: 0, vias: 0 })).toEqual([]);
+  });
+
+  it('counts copper track rows only, keeping rows with an unreadable layer', () => {
+    expect(
+      countCopperTrackRows([
+        { layer: 1 },
+        { layer: 2 },
+        { layer: 20 },
+        { layer: 3 },
+        { layer: 11 },
+        { layer: 13 },
+        { layer: undefined },
+        null,
+      ]),
+    ).toBe(5);
   });
 });

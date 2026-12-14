@@ -188,6 +188,40 @@ describe('Autorouting Tools', () => {
       const unknown = (await tool?.handler(context, input)) as any;
       expect(unknown).toMatchObject({ success: false, applied: false, write_outcome: 'unknown' });
     });
+
+    it('uses the current native rotation for bounds when a device omits rotation', async () => {
+      const tool = registry.get('easyeda_pcb_floorplan');
+      bridgeCall.mockImplementation(async (method: string, params: any) => {
+        if (method === 'api.call' && params?.path === 'DMT_Project.getCurrentProjectInfo') {
+          return { result: { uuid: 'project-1' } };
+        }
+        if (method === 'pcb.listComponents') {
+          return {
+            total: 1,
+            items: [{ primitiveId: 'pcb-u1', x: 0, y: 0, rotation: 90, layer: 1, locked: false }],
+          };
+        }
+        throw new Error(`unexpected ${method}`);
+      });
+
+      const result = (await tool?.handler(context, {
+        circuitIR: validCircuitIR,
+        devices: [
+          { deviceId: 'dev-u1', ref: 'U1', primitiveId: 'pcb-u1', widthMm: 8, heightMm: 2 },
+        ],
+        board: { widthMm: 20, heightMm: 20 },
+        anchor: { x: 10, y: 2 },
+        mode: 'apply',
+        confirmWrite: true,
+      })) as any;
+
+      expect(result).toMatchObject({ success: false, applied: false, blocked: true });
+      expect(result.placements[0]).toMatchObject({ rotation: 90 });
+      expect(result.issues.map((entry: { code: string }) => entry.code)).toContain(
+        'LAYOUT_COMPONENT_OUTSIDE_BOARD',
+      );
+      expect(bridgeCall).not.toHaveBeenCalledWith('pcb.modifyComponent', expect.anything());
+    });
   });
 
   describe('easyeda_pcb_autoroute', () => {

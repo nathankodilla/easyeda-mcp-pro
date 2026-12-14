@@ -3,6 +3,7 @@ import type {
   BoardBox,
   ComponentGroupPlacementInput,
   ComponentGroupPlacementPlan,
+  ComponentPlacementInput,
   LayoutIssue,
   NativePcbBoardBox,
   NativePcbPoint,
@@ -125,19 +126,175 @@ function invalidBoard(board: BoardBox): boolean {
   return board.widthMm <= 0 || board.heightMm <= 0;
 }
 
+interface GridLayout {
+  input: ComponentGroupPlacementInput;
+  columns: number;
+  spacing: number;
+  layer: number;
+}
+
+/**
+ * Rotation used for footprint bounds. An omitted rotation keeps the part's current native
+ * rotation, so the bounds must use the angle read back from the board (`existingRotation`).
+ */
+function boundsRotation(component: ComponentPlacementInput): number | undefined {
+  return component.rotation ?? component.existingRotation;
+}
+
+function plannedPlacement(
+  component: ComponentPlacementInput,
+  index: number,
+  grid: GridLayout,
+): PlannedComponentPlacement {
+  const col = index % grid.columns;
+  const row = Math.floor(index / grid.columns);
+  const x = grid.input.anchor.x + col * (component.widthMm + grid.spacing);
+  const y = grid.input.anchor.y + row * (component.heightMm + grid.spacing);
+  const rotation = boundsRotation(component) ?? 0;
+  const rotated = rotatedFootprintSize(component.widthMm, component.heightMm, rotation);
+  return {
+    ref: component.ref,
+    primitiveId: component.primitiveId,
+    footprint: component.footprint,
+    x,
+    y,
+    rotation,
+    layer: grid.layer,
+    widthMm: component.widthMm,
+    heightMm: component.heightMm,
+    bbox: {
+      x: x - rotated.widthMm / 2,
+      y: y - rotated.heightMm / 2,
+      widthMm: rotated.widthMm,
+      heightMm: rotated.heightMm,
+      name: component.ref,
+    },
+  };
+}
+
+function boundsIssues(
+  placement: PlannedComponentPlacement,
+  input: ComponentGroupPlacementInput,
+): LayoutIssue[] {
+  const { ref, bbox } = placement;
+  const issues: LayoutIssue[] = [];
+  if (!rectInsideBoard(bbox, input.board)) {
+    issues.push(
+      issue(
+        'LAYOUT_COMPONENT_OUTSIDE_BOARD',
+        'error',
+        `Component ${ref} would be outside the board`,
+        'Move the anchor, reduce spacing, increase board size, or reduce the component group size.',
+        { ref, bbox, board: input.board },
+      ),
+    );
+  }
+  for (const keepout of input.keepouts ?? []) {
+    if (!rectsOverlap(bbox, keepout)) continue;
+    issues.push(
+      issue(
+        'LAYOUT_COMPONENT_IN_KEEPOUT',
+        'error',
+        `Component ${ref} overlaps keepout ${keepout.name ?? ''}`.trim(),
+        'Move the component group away from keepout regions.',
+        { ref, keepout, bbox },
+      ),
+    );
+  }
+  return issues;
+}
+
+function collisionIssues(
+  placement: PlannedComponentPlacement,
+  previous: readonly PlannedComponentPlacement[],
+  minSpacing: number,
+): LayoutIssue[] {
+  const mine = inflate(placement.bbox, minSpacing);
+  return previous
+    .filter((other) => rectsOverlap(inflate(other.bbox, minSpacing), mine))
+    .map((other) =>
+      issue(
+        'LAYOUT_COMPONENT_COLLISION',
+        'error',
+        `Component ${placement.ref} collides with ${other.ref}`,
+        'Increase placement spacing or change grid columns/anchor.',
+        { ref: placement.ref, otherRef: other.ref, minSpacingMm: minSpacing },
+      ),
+    );
+}
+
+function identityIssues(
+  component: ComponentPlacementInput,
+  confirmedApply: boolean,
+): LayoutIssue[] {
+  if (!component.primitiveId) {
+    return [
+      issue(
+        'LAYOUT_COMPONENT_NOT_ON_BOARD',
+        'error',
+        `Component ${component.ref} has no existing PCB primitive ID`,
+        'Sync the component from the schematic into the PCB first, then pass its primitiveId for placement.',
+        { ref: component.ref },
+      ),
+    ];
+  }
+  if (confirmedApply && boundsRotation(component) === undefined) {
+    // Bounds would assume 0 deg while the move keeps the native angle: never apply on that guess.
+    return [
+      issue(
+        'LAYOUT_COMPONENT_ROTATION_UNKNOWN',
+        'error',
+        `Component ${component.ref} has no rotation and its current rotation could not be read`,
+        'Pass an explicit rotation, or make sure the component is readable on the active PCB.',
+        { ref: component.ref, primitiveId: component.primitiveId },
+      ),
+    ];
+  }
+  return [];
+}
+
+function invalidComponentIssue(component: ComponentPlacementInput, index: number): LayoutIssue {
+  return issue(
+    'LAYOUT_INVALID_COMPONENT',
+    'error',
+    `Component ${component.ref || index} has invalid dimensions or reference`,
+    'Provide component ref, width, and height in millimeters.',
+    { component },
+  );
+}
+
+/** Planning is in millimetres; PCB_PrimitiveComponent.modify takes native mil. An omitted
+ * rotation is not written, so the part keeps its current native rotation. */
+function placementOperation(placement: PlannedComponentPlacement, requested: number | undefined) {
+  return {
+    method: 'pcb.modifyComponent',
+    params: {
+      primitiveId: placement.primitiveId as string,
+      property: {
+        x: mmToPcbMil(placement.x),
+        y: mmToPcbMil(placement.y),
+        ...(requested === undefined ? {} : { rotation: requested }),
+        layer: placement.layer,
+      },
+    },
+  };
+}
+
 /** Create a preview/apply plan for placing a group of components on a grid. */
 export function planComponentGroupPlacement(
   input: ComponentGroupPlacementInput,
 ): ComponentGroupPlacementPlan {
   const mode = input.mode ?? 'preview';
-  const layer = input.layer ?? 1;
-  const columns = Math.max(1, input.columns ?? input.components.length);
-  const spacing = input.spacingMm ?? 1.5;
+  const grid: GridLayout = {
+    input,
+    columns: Math.max(1, input.columns ?? input.components.length),
+    spacing: input.spacingMm ?? 1.5,
+    layer: input.layer ?? 1,
+  };
   const minSpacing = input.minSpacingMm ?? 0.25;
+  const confirmedApply = mode === 'apply' && input.confirmWrite === true;
   const issues: LayoutIssue[] = [];
   const placements: PlannedComponentPlacement[] = [];
-  // An omitted rotation keeps the part's current native rotation; the plan only
-  // assumes 0 deg for its footprint bounds and must not write it.
   const requestedRotation = new Map<PlannedComponentPlacement, number | undefined>();
 
   if (invalidBoard(input.board)) {
@@ -154,121 +311,22 @@ export function planComponentGroupPlacement(
 
   input.components.forEach((component, index) => {
     if (!component.ref || component.widthMm <= 0 || component.heightMm <= 0) {
-      issues.push(
-        issue(
-          'LAYOUT_INVALID_COMPONENT',
-          'error',
-          `Component ${component.ref || index} has invalid dimensions or reference`,
-          'Provide component ref, width, and height in millimeters.',
-          { component },
-        ),
-      );
+      issues.push(invalidComponentIssue(component, index));
       return;
     }
-
-    const col = index % columns;
-    const row = Math.floor(index / columns);
-    const x = input.anchor.x + col * (component.widthMm + spacing);
-    const y = input.anchor.y + row * (component.heightMm + spacing);
-    const rotated = rotatedFootprintSize(
-      component.widthMm,
-      component.heightMm,
-      component.rotation ?? 0,
+    const placement = plannedPlacement(component, index, grid);
+    issues.push(
+      ...boundsIssues(placement, input),
+      ...collisionIssues(placement, placements, minSpacing),
+      ...identityIssues(component, confirmedApply),
     );
-    const bbox = {
-      x: x - rotated.widthMm / 2,
-      y: y - rotated.heightMm / 2,
-      widthMm: rotated.widthMm,
-      heightMm: rotated.heightMm,
-      name: component.ref,
-    };
-    const placement = {
-      ref: component.ref,
-      primitiveId: component.primitiveId,
-      footprint: component.footprint,
-      x,
-      y,
-      rotation: component.rotation ?? 0,
-      layer,
-      widthMm: component.widthMm,
-      heightMm: component.heightMm,
-      bbox,
-    };
-
-    if (!rectInsideBoard(bbox, input.board)) {
-      issues.push(
-        issue(
-          'LAYOUT_COMPONENT_OUTSIDE_BOARD',
-          'error',
-          `Component ${component.ref} would be outside the board`,
-          'Move the anchor, reduce spacing, increase board size, or reduce the component group size.',
-          { ref: component.ref, bbox, board: input.board },
-        ),
-      );
-    }
-
-    for (const keepout of input.keepouts ?? []) {
-      if (rectsOverlap(bbox, keepout)) {
-        issues.push(
-          issue(
-            'LAYOUT_COMPONENT_IN_KEEPOUT',
-            'error',
-            `Component ${component.ref} overlaps keepout ${keepout.name ?? ''}`.trim(),
-            'Move the component group away from keepout regions.',
-            { ref: component.ref, keepout, bbox },
-          ),
-        );
-      }
-    }
-
-    for (const previous of placements) {
-      if (rectsOverlap(inflate(previous.bbox, minSpacing), inflate(bbox, minSpacing))) {
-        issues.push(
-          issue(
-            'LAYOUT_COMPONENT_COLLISION',
-            'error',
-            `Component ${component.ref} collides with ${previous.ref}`,
-            'Increase placement spacing or change grid columns/anchor.',
-            { ref: component.ref, otherRef: previous.ref, minSpacingMm: minSpacing },
-          ),
-        );
-      }
-    }
-
-    if (!component.primitiveId) {
-      issues.push(
-        issue(
-          'LAYOUT_COMPONENT_NOT_ON_BOARD',
-          'error',
-          `Component ${component.ref} has no existing PCB primitive ID`,
-          'Sync the component from the schematic into the PCB first, then pass its primitiveId for placement.',
-          { ref: component.ref },
-        ),
-      );
-    }
-
     requestedRotation.set(placement, component.rotation);
     placements.push(placement);
   });
 
-  // Planning is in millimetres; PCB_PrimitiveComponent.modify takes native mil.
   const operations = placements
     .filter((placement) => Boolean(placement.primitiveId))
-    .map((placement) => {
-      const rotation = requestedRotation.get(placement);
-      return {
-        method: 'pcb.modifyComponent',
-        params: {
-          primitiveId: placement.primitiveId as string,
-          property: {
-            x: mmToPcbMil(placement.x),
-            y: mmToPcbMil(placement.y),
-            ...(rotation === undefined ? {} : { rotation }),
-            layer: placement.layer,
-          },
-        },
-      };
-    });
+    .map((placement) => placementOperation(placement, requestedRotation.get(placement)));
   const blocked = issues.some((i) => i.severity === 'error');
 
   return {

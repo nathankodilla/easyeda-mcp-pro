@@ -56,9 +56,12 @@ function createOperations(
 ) {
   const callFirst = vi.fn(async (_paths: readonly string[], ...args: unknown[]) => ({ args }));
   const deletePrimitives = vi.fn(
-    async (ids: string[]): Promise<{ deleted: string[]; notFound: string[] }> => ({
-      deleted: ids.filter((id) => id !== 'missing'),
+    async (
+      ids: string[],
+    ): Promise<{ deleted: string[]; notFound: string[]; failed: string[] }> => ({
+      deleted: ids.filter((id) => id !== 'missing' && id !== 'stuck'),
       notFound: ids.filter((id) => id === 'missing'),
+      failed: ids.filter((id) => id === 'stuck'),
     }),
   );
   const runtime: Record<string, unknown> = {
@@ -1406,8 +1409,23 @@ describe('createPcbMutationOperations', () => {
       deletedCount: 1,
       deleted: ['component-1'],
       notFound: ['missing'],
+      failed: [],
     });
     expect(deletePrimitives).toHaveBeenCalledWith(['component-1', 'missing']);
+  });
+
+  it('reports unproven deletions as failed and never as success', async () => {
+    const { operations } = createOperations();
+
+    await expect(
+      operations.deleteComponents({ primitiveIds: ['component-1', 'stuck'] }),
+    ).resolves.toEqual({
+      success: false,
+      deletedCount: 1,
+      deleted: ['component-1'],
+      notFound: [],
+      failed: ['stuck'],
+    });
   });
 
   it('treats a non-array primitiveIds value as an empty deletion request', async () => {
@@ -1418,6 +1436,7 @@ describe('createPcbMutationOperations', () => {
       deletedCount: 0,
       deleted: [],
       notFound: [],
+      failed: [],
     });
     expect(deletePrimitives).toHaveBeenCalledWith([]);
   });

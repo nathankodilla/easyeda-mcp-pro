@@ -10,6 +10,11 @@ import {
   resetGlobalTransactionManagerForTests,
 } from '../../../src/transactions/manager.js';
 
+/** api.call reply for PCB_PrimitiveVia.get: normalised getState_* values. */
+const viaState = (viaType: number, rule: string | null) => ({
+  result: { state: { ViaType: viaType, DesignRuleBlindViaName: rule } },
+});
+
 describe('PCB Write Tools', () => {
   let registry: ToolRegistry;
   let context: ToolContext;
@@ -167,6 +172,44 @@ describe('PCB Write Tools', () => {
         y: property.y,
       });
     }
+  });
+
+  it('easyeda_pcb_place_component_group reads the current rotation before checking bounds', async () => {
+    const tool = registry.get('easyeda_pcb_place_component_group');
+    const board = boardDouble([{ primitiveId: 'p-u1', x: 0, y: 0 }]);
+    board.set('p-u1', { ...board.get('p-u1')!, rotation: 90 });
+
+    const result = await tool?.handler(context, {
+      mode: 'apply',
+      confirmWrite: true,
+      board: { widthMm: 20, heightMm: 20 },
+      anchor: { x: 10, y: 2 },
+      components: [{ ref: 'U1', primitiveId: 'p-u1', widthMm: 8, heightMm: 2 }],
+    });
+
+    expect(result).toMatchObject({ success: false, applied: false, blocked: true });
+    expect(result?.issues.map((entry: { code: string }) => entry.code)).toContain(
+      'LAYOUT_COMPONENT_OUTSIDE_BOARD',
+    );
+    expect(bridgeCall).not.toHaveBeenCalledWith('pcb.modifyComponent', expect.anything());
+  });
+
+  it('easyeda_pcb_place_component_group blocks apply when the current rotation is unreadable', async () => {
+    const tool = registry.get('easyeda_pcb_place_component_group');
+    bridgeCall.mockImplementation(async () => {
+      throw new Error('No PCB focused');
+    });
+
+    const result = await tool?.handler(context, {
+      ...groupInput,
+      components: [{ ref: 'U1', primitiveId: 'p-u1', widthMm: 6, heightMm: 6 }],
+    });
+
+    expect(result).toMatchObject({ success: false, applied: false, blocked: true });
+    expect(result?.issues.map((entry: { code: string }) => entry.code)).toEqual([
+      'LAYOUT_COMPONENT_ROTATION_UNKNOWN',
+    ]);
+    expect(bridgeCall).not.toHaveBeenCalledWith('pcb.modifyComponent', expect.anything());
   });
 
   it('easyeda_pcb_place_component_group compensates earlier moves when a later read-back fails', async () => {
@@ -1232,6 +1275,7 @@ describe('PCB Write Tools', () => {
         { primitiveId: 'via-999', net: 'VCC', x: 15, y: 15, holeDiameter: 12, diameter: 24 },
       ],
     });
+    bridgeCall.mockResolvedValueOnce(viaState(0, null));
 
     const result = await tool?.handler(context, {
       x: 15,
@@ -1251,7 +1295,16 @@ describe('PCB Write Tools', () => {
       viaType: 0,
     });
     expect(bridgeCall).toHaveBeenNthCalledWith(2, 'pcb.listVias', { projectId: 'project-uuid-1' });
-    expect(result).toMatchObject({ success: true, primitiveId: 'via-999', verified: true });
+    expect(bridgeCall).toHaveBeenNthCalledWith(3, 'api.call', {
+      path: 'PCB_PrimitiveVia.get',
+      args: ['via-999'],
+    });
+    expect(result).toMatchObject({
+      success: true,
+      primitiveId: 'via-999',
+      verified: true,
+      readBack: { viaType: 0, designRuleBlindViaName: null },
+    });
   });
 
   it('easyeda_pcb_add_via maps via types and requires blindViaRuleName only for blind_buried', async () => {
@@ -1264,9 +1317,12 @@ describe('PCB Write Tools', () => {
     ).toBe(false);
     expect(tool?.inputSchema.safeParse({ ...base, outerDiameter: 8 }).success).toBe(false);
 
-    bridgeCall.mockResolvedValueOnce({ primitiveId: 'via-b' }).mockResolvedValueOnce({
-      items: [{ primitiveId: 'via-b', net: '', x: 1, y: 2, holeDiameter: 8, diameter: 16 }],
-    });
+    bridgeCall
+      .mockResolvedValueOnce({ primitiveId: 'via-b' })
+      .mockResolvedValueOnce({
+        items: [{ primitiveId: 'via-b', net: '', x: 1, y: 2, holeDiameter: 8, diameter: 16 }],
+      })
+      .mockResolvedValueOnce(viaState(1, 'L1-L2'));
     const result = await tool?.handler(context, {
       ...base,
       viaType: 'blind_buried',
@@ -1283,6 +1339,44 @@ describe('PCB Write Tools', () => {
       blindViaRuleName: 'L1-L2',
     });
     expect(result).toMatchObject({ success: true, verified: true });
+  });
+
+  it('easyeda_pcb_add_via verifies blind/buried type and rule, and never verifies without them', async () => {
+    const tool = registry.get('easyeda_pcb_add_via');
+    const input = {
+      x: 1,
+      y: 2,
+      outerDiameter: 16,
+      holeSize: 8,
+      viaType: 'blind_buried',
+      blindViaRuleName: 'L1-L2',
+      confirmWrite: true,
+    };
+    const listed = (id: string) => ({
+      items: [{ primitiveId: id, net: '', x: 1, y: 2, holeDiameter: 8, diameter: 16 }],
+    });
+    const cases: Array<[unknown, string]> = [
+      [viaState(0, null), 'viaType'],
+      [viaState(1, 'L1-L4'), 'designRuleBlindViaName'],
+      [{ result: { state: { Net: '' } } }, 'metadata unavailable'],
+      [{ result: undefined }, 'metadata unavailable'],
+    ];
+    for (const [index, [state, expected]] of cases.entries()) {
+      bridgeCall
+        .mockResolvedValueOnce({ primitiveId: `via-${index}` })
+        .mockResolvedValueOnce(listed(`via-${index}`))
+        .mockResolvedValueOnce(state);
+      const result = await tool?.handler(context, input);
+      expect(result, expected).toMatchObject({ success: false, verified: false });
+      expect(result?.error).toContain(expected);
+    }
+    bridgeCall
+      .mockResolvedValueOnce({ primitiveId: 'via-x' })
+      .mockResolvedValueOnce(listed('via-x'))
+      .mockRejectedValueOnce(new Error('No EasyEDA API implementation found'));
+    const unreadable = await tool?.handler(context, input);
+    expect(unreadable).toMatchObject({ success: false, verified: false });
+    expect(unreadable?.error).toContain('metadata unavailable');
   });
 
   it('easyeda_pcb_add_via does not report success when the native create returns no id', async () => {
@@ -1311,6 +1405,7 @@ describe('PCB Write Tools', () => {
       .mockResolvedValueOnce({
         items: [{ primitiveId: 'via-2', net: '', x: 1, y: 2, holeDiameter: 8, diameter: 20 }],
       })
+      .mockResolvedValueOnce(viaState(0, null))
       .mockResolvedValueOnce({ primitiveId: 'via-3' })
       .mockRejectedValueOnce(new Error('list failed'));
 
@@ -2380,6 +2475,30 @@ describe('PCB Write Tools', () => {
     const result = await tool?.handler(context, { primitiveIds: ['a', 'b'], confirmWrite: true });
 
     expect(result).toMatchObject({ success: false, deleted: ['a'] });
+  });
+
+  it('easyeda_pcb_delete_component reports unproven deletions as failed, never notFound or success', async () => {
+    const tool = registry.get('easyeda_pcb_delete_component');
+    bridgeCall.mockResolvedValue({
+      success: false,
+      deletedCount: 1,
+      deleted: ['comp-1'],
+      notFound: [],
+      failed: ['comp-2'],
+    });
+
+    const result = await tool?.handler(context, {
+      primitiveIds: ['comp-1', 'comp-2'],
+      confirmWrite: true,
+    });
+
+    expect(result).toMatchObject({
+      success: false,
+      deleted: ['comp-1'],
+      notFound: [],
+      failed: ['comp-2'],
+    });
+    expect(result?.error).toContain('outcome is unknown');
   });
 
   it('easyeda_pcb_delete_component should report bridge errors instead of throwing', async () => {

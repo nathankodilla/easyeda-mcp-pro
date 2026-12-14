@@ -740,12 +740,27 @@ describe('PCB primitive deletion routing', () => {
     ).resolves.toEqual({
       deleted: ['component-1', 'via-1'],
       notFound: [],
+      failed: [],
     });
     expect(component.delete).toHaveBeenCalledWith(['component-1']);
     expect(via.delete).toHaveBeenCalledWith(['via-1']);
   });
 
-  it('treats null or non-matching ownership results as not found', async () => {
+  it('reports an id absent from every readable inventory as not found', async () => {
+    const viaDelete = vi.fn(async () => true);
+    const { operations } = makeOperations({
+      PCB_PrimitiveVia: { getAllPrimitiveId: async () => ['other-via'], delete: viaDelete },
+    });
+
+    await expect(operations.deletePrimitives(['missing'])).resolves.toEqual({
+      deleted: [],
+      notFound: ['missing'],
+      failed: [],
+    });
+    expect(viaDelete).not.toHaveBeenCalled();
+  });
+
+  it('never proves absence from a null ownership inventory', async () => {
     const componentDelete = vi.fn(async () => true);
     const viaDelete = vi.fn(async () => true);
     const { operations } = makeOperations({
@@ -761,13 +776,14 @@ describe('PCB primitive deletion routing', () => {
 
     await expect(operations.deletePrimitives(['missing'])).resolves.toEqual({
       deleted: [],
-      notFound: ['missing'],
+      notFound: [],
+      failed: ['missing'],
     });
     expect(componentDelete).not.toHaveBeenCalled();
     expect(viaDelete).not.toHaveBeenCalled();
   });
 
-  it('continues after ownership reads fail and reports the id as not found', async () => {
+  it('continues after ownership reads fail and reports the id as failed, not missing', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const deletePrimitive = vi.fn(async () => true);
     const { operations } = makeOperations({
@@ -779,7 +795,8 @@ describe('PCB primitive deletion routing', () => {
 
     await expect(operations.deletePrimitives(['component-1'])).resolves.toEqual({
       deleted: [],
-      notFound: ['component-1'],
+      notFound: [],
+      failed: ['component-1'],
     });
     expect(deletePrimitive).not.toHaveBeenCalled();
     expect(warn).toHaveBeenCalledWith(
@@ -800,7 +817,8 @@ describe('PCB primitive deletion routing', () => {
 
     await expect(operations.deletePrimitives(['via-1'])).resolves.toEqual({
       deleted: [],
-      notFound: ['via-1'],
+      notFound: [],
+      failed: ['via-1'],
     });
     expect(warn).toHaveBeenCalledWith(
       '[easyeda-mcp-pro]',
@@ -816,7 +834,8 @@ describe('PCB primitive deletion routing', () => {
 
     await expect(operations.deletePrimitives(['via-1'])).resolves.toEqual({
       deleted: [],
-      notFound: ['via-1'],
+      notFound: [],
+      failed: ['via-1'],
     });
     expect(via.delete).toHaveBeenCalledWith(['via-1']);
   });
@@ -831,7 +850,41 @@ describe('PCB primitive deletion routing', () => {
 
     await expect(operations.deletePrimitives(['line-1', 'line-2'])).resolves.toEqual({
       deleted: [],
-      notFound: ['line-1', 'line-2'],
+      notFound: [],
+      failed: ['line-1', 'line-2'],
+    });
+  });
+
+  it('never treats an unreadable post-delete inventory as proof of deletion', async () => {
+    for (const after of [undefined, null, 'not-a-list']) {
+      let reads = 0;
+      const remove = vi.fn(async () => true);
+      const { operations } = makeOperations({
+        PCB_PrimitiveVia: {
+          getAllPrimitiveId: async () => (reads++ === 0 ? ['via-1', 'via-2'] : after),
+          delete: remove,
+        },
+      });
+
+      await expect(operations.deletePrimitives(['via-1', 'via-2'])).resolves.toEqual({
+        deleted: [],
+        notFound: [],
+        failed: ['via-1', 'via-2'],
+      });
+      expect(remove).toHaveBeenCalledWith(['via-1', 'via-2']);
+    }
+  });
+
+  it('keeps a proven delete and reports the unreadable remainder as failed', async () => {
+    const { operations } = makeOperations({
+      PCB_PrimitiveComponent: nativeClass(['component-1']),
+      PCB_PrimitiveVia: { getAllPrimitiveId: async () => undefined, delete: async () => true },
+    });
+
+    await expect(operations.deletePrimitives(['component-1', 'ghost'])).resolves.toEqual({
+      deleted: ['component-1'],
+      notFound: [],
+      failed: ['ghost'],
     });
   });
 
@@ -849,6 +902,7 @@ describe('PCB primitive deletion routing', () => {
     await expect(operations.deletePrimitives(['component-1'])).resolves.toEqual({
       deleted: ['component-1'],
       notFound: [],
+      failed: [],
     });
     expect(laterMembership).not.toHaveBeenCalled();
   });

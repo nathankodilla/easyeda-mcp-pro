@@ -257,20 +257,24 @@ describe('PCB write operations', () => {
       }),
     ).resolves.toEqual({ primitiveId: 'id-1' });
 
-    // create(net, x, y, holeDiameter, diameter, viaType, designRuleBlindViaName,
-    // solderMaskExpansion, primitiveLock): lock must not land in solderMaskExpansion.
-    expect(callFirst).toHaveBeenCalledWith(
-      ['PCB_PrimitiveVia.create'],
-      'VCC',
-      100,
-      200,
-      30,
-      60,
-      0,
-      null,
-      null,
-      false,
-    );
+    // Through vias stop after viaType: the disputed solderMaskExpansion/primitiveLock tail and
+    // the blind rule name are never sent, so the call is correct under either argument order.
+    expect(callFirst).toHaveBeenCalledWith(['PCB_PrimitiveVia.create'], 'VCC', 100, 200, 30, 60, 0);
+  });
+
+  it('never sends a blind rule or the trailing args for stitching vias', async () => {
+    const { callFirst, operations } = makeOperations();
+
+    await operations.addVia({
+      x: 1,
+      y: 2,
+      holeSize: 8,
+      outerDiameter: 16,
+      viaType: 2,
+      blindViaRuleName: 'ignored',
+    });
+
+    expect(callFirst).toHaveBeenCalledWith(['PCB_PrimitiveVia.create'], '', 1, 2, 8, 16, 2);
   });
 
   it('passes blind/buried via type and rule name through and defaults the net to empty', async () => {
@@ -294,8 +298,6 @@ describe('PCB write operations', () => {
       16,
       1,
       'L1-L2',
-      null,
-      false,
     );
   });
 

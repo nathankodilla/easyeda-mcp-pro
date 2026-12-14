@@ -1977,10 +1977,9 @@ describe('createDispatcher', () => {
   });
 
   // Live probing (2026-07-07) established net FIRST and hole/outer diameter order.
-  // pro-api-types 0.4.33 documents the tail as (viaType, designRuleBlindViaName,
-  // solderMaskExpansion, primitiveLock): the lock flag must not land in
-  // solderMaskExpansion, and null means "not blind" / "follow the rule".
-  it('pcb.addVia calls PCB_PrimitiveVia.create with the pro-api-types argument order', async () => {
+  // pro-api-types 0.4.33 and the older live probe disagree only on the tail after
+  // designRuleBlindViaName, so a through via sends nothing after viaType.
+  it('pcb.addVia calls PCB_PrimitiveVia.create without the disputed trailing args', async () => {
     const create = vi.fn(async () => ({ primitiveId: 'via1' }));
     const dispatcher = createDispatcher(makeToolkit({ PCB_PrimitiveVia: { create } }));
     await dispatcher.dispatch('pcb.addVia', {
@@ -1990,7 +1989,7 @@ describe('createDispatcher', () => {
       holeSize: 300,
       netName: 'GND',
     });
-    expect(create).toHaveBeenCalledWith('GND', 150, 150, 300, 600, 0, null, null, false);
+    expect(create).toHaveBeenCalledWith('GND', 150, 150, 300, 600, 0);
   });
 
   // Live-verified against EasyEDA Pro (2026-07-07): PCB_PrimitivePolyline.create
@@ -3100,6 +3099,7 @@ describe('createDispatcher', () => {
       deletedCount: 2,
       deleted: ['comp1', 'via1'],
       notFound: [],
+      failed: [],
     });
   });
 
@@ -3123,6 +3123,7 @@ describe('createDispatcher', () => {
       deletedCount: 1,
       deleted: ['comp1'],
       notFound: ['nonexistent'],
+      failed: [],
     });
   });
 

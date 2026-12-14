@@ -306,6 +306,16 @@ async function runSchematicRegression(
   return createdIds;
 }
 
+/** Native PCB geometry is mil (1 mil = 0.0254 mm); the regression's sizes are given in mm. */
+const REGRESSION_MIL_PER_MM = 1 / 0.0254;
+const regressionMil = (mm: number): number => Number((mm * REGRESSION_MIL_PER_MM).toFixed(3));
+/** 0.3 mm drill / 0.6 mm via and a 0.2 mm track, expressed in native mil. */
+const PCB_REGRESSION_GEOMETRY_MIL = {
+  holeSize: regressionMil(0.3),
+  outerDiameter: regressionMil(0.6),
+  trackWidth: regressionMil(0.2),
+} as const;
+
 /**
  * Live-exercise real PCB write paths: add a via and a track, confirm both
  * appear in the readback tools, delete them, and confirm they're actually
@@ -340,8 +350,8 @@ async function runPcbRegression(
       netName,
       x: 5000,
       y: 5000,
-      holeSize: 0.3,
-      outerDiameter: 0.6,
+      holeSize: PCB_REGRESSION_GEOMETRY_MIL.holeSize,
+      outerDiameter: PCB_REGRESSION_GEOMETRY_MIL.outerDiameter,
     })) as { primitiveId?: string };
     if (!r?.primitiveId) throw new Error('addVia returned no primitiveId');
     viaId = r.primitiveId;
@@ -356,7 +366,7 @@ async function runPcbRegression(
         { x: 5000, y: 5000 },
         { x: 5500, y: 5000 },
       ],
-      width: 0.2,
+      width: PCB_REGRESSION_GEOMETRY_MIL.trackWidth,
     })) as { primitiveIds?: string[]; primitiveId?: string };
     trackIds = r?.primitiveIds ?? (r?.primitiveId ? [r.primitiveId] : []);
     if (trackIds.length === 0) throw new Error('addTrack returned no primitiveIds');
@@ -373,11 +383,11 @@ async function runPcbRegression(
   await runRegressionStep(steps, 'pcb.delete_and_verify_gone', async () => {
     const del = (await ctx.bridge.call('pcb.deleteComponent', {
       primitiveIds: idsToDelete,
-    })) as { notFound?: string[] };
-    const notFound = del?.notFound ?? [];
-    if (notFound.length > 0) {
+    })) as { notFound?: string[]; failed?: string[] };
+    const unresolved = [...(del?.notFound ?? []), ...(del?.failed ?? [])];
+    if (unresolved.length > 0) {
       throw new Error(
-        `delete left ${notFound.length} primitive(s) unresolved: ${notFound.join(', ')}`,
+        `delete left ${unresolved.length} primitive(s) unresolved: ${unresolved.join(', ')}`,
       );
     }
     const stillThere = (await listViaItems()).some((v) => v.primitiveId === viaId);

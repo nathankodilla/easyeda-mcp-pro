@@ -535,10 +535,43 @@ export function normalizeLayers(raw: unknown): LayerItem[] | undefined {
   return items;
 }
 
-/** Enabled copper (SIGNAL) layers. `getAllLayers` also lists disabled inner layers
- * (layerStatus 0), so those must not be counted. */
+/** Native copper layer ids: TOP (1), BOTTOM (2) and INNER_1..INNER_30 (15..44). */
+export function isCopperLayerId(id: number): boolean {
+  return id === 1 || id === 2 || (Number.isInteger(id) && id >= 15 && id <= 44);
+}
+
+/** Inner copper layers may be SIGNAL or internal-plane (`EPCB_LayerType.INTERNAL_ELECTRICAL`). */
+const COPPER_LAYER_TYPES = new Set(['SIGNAL', 'PLANE']);
+
+/** Enabled copper layers: copper ids of type SIGNAL or PLANE. `getAllLayers` also lists
+ * disabled inner layers (layerStatus 0 = NOT_USED), so those must not be counted. */
 export function countCopperLayers(layers: readonly LayerItem[]): number {
-  return layers.filter((l) => l.type === 'SIGNAL' && l.layerStatus !== 0).length;
+  return layers.filter(
+    (l) => isCopperLayerId(l.id) && COPPER_LAYER_TYPES.has(l.type) && l.layerStatus !== 0,
+  ).length;
+}
+
+/** A plausible `PCB_Layer.getTheNumberOfCopperLayers` result (integer 1..32), else undefined. */
+export function normalizeCopperLayerCount(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isInteger(raw) && raw >= 1 && raw <= 32
+    ? raw
+    : undefined;
+}
+
+/** Layer list plus the copper count, preferring the native counter when it answered. */
+export interface CopperLayerState {
+  layers: LayerItem[];
+  copperLayerCount: number;
+  source: 'getTheNumberOfCopperLayers' | 'getAllLayers';
+}
+
+export function copperLayerState(
+  layers: LayerItem[],
+  nativeCount: number | undefined,
+): CopperLayerState {
+  return nativeCount === undefined
+    ? { layers, copperLayerCount: countCopperLayers(layers), source: 'getAllLayers' }
+    : { layers, copperLayerCount: nativeCount, source: 'getTheNumberOfCopperLayers' };
 }
 
 export const MAX_CUSTOM_LAYERS = 30;
@@ -572,8 +605,8 @@ export function preflightCopperLayerChange(
   return problems;
 }
 
-export function checkCopperLayerReadBack(target: number, after: readonly LayerItem[]): string[] {
-  const count = countCopperLayers(after);
+export function checkCopperLayerReadBack(target: number, after: CopperLayerState): string[] {
+  const count = after.copperLayerCount;
   return count === target ? [] : [`Copper layer count is ${count}, expected ${target}.`];
 }
 
@@ -721,8 +754,18 @@ export function checkFanoutReadBack(
   return [];
 }
 
+/** Track rows from a `pcb.listTracks` page that lie on copper. `PCB_PrimitiveLine` also
+ * covers silkscreen, outline and document lines; a row whose layer is not a number cannot
+ * be proven non-copper, so it is counted (the conservative choice for read-back). */
+export function countCopperTrackRows(items: readonly unknown[]): number {
+  return items.filter((item) => {
+    const layer = isRecord(item) ? item.layer : undefined;
+    return typeof layer !== 'number' || isCopperLayerId(layer);
+  }).length;
+}
+
 /** Clear-routing (scope all) read-back: every non-empty routed class must have shrunk.
- * Remaining locked or non-copper line primitives may legitimately stay, so a non-zero
+ * Track counts are copper-only; remaining locked copper may legitimately stay, so a non-zero
  * remainder is reported by the caller but only an unchanged count is a mismatch. */
 export function checkClearRoutingReadBack(before: RoutingCounts, after: RoutingCounts): string[] {
   const problems: string[] = [];

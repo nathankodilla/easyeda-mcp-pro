@@ -391,6 +391,52 @@ describe('PCB primitive tools', () => {
     });
   });
 
+  describe('registry writeMode control on strict schemas', () => {
+    const cases = [
+      ['easyeda_pcb_add_arc', { layer: 1, startX: 0, startY: 0, endX: 100, endY: 0, arcAngle: 90 }],
+      [
+        'easyeda_pcb_add_dimension',
+        { type: 'length', coordinates: [0, 0, 0, -200, 2000, -200, 2000, 0] },
+      ],
+      [
+        'easyeda_pcb_place_component',
+        { component: { libraryUuid: 'lib-1', uuid: 'dev-1' }, x: 1000, y: 2000 },
+      ],
+    ] as const;
+
+    it.each(cases)(
+      '%s accepts writeMode plan and preview without any bridge call',
+      async (name, input) => {
+        const tool = registry.get(name)!;
+        for (const writeMode of ['plan', 'preview'] as const) {
+          const result = await handleRegisteredToolCall(
+            tool,
+            context,
+            { ...input, writeMode },
+            undefined,
+          );
+          expect(result.isError, `${name} ${writeMode}`).toBeFalsy();
+          expect(result.structuredContent).toMatchObject({
+            success: true,
+            transaction: { phase: writeMode, toolName: name, bridgeCallRequired: false },
+          });
+        }
+        expect(calls).toHaveLength(0);
+      },
+    );
+
+    it('still rejects an invalid writeMode value', async () => {
+      const tool = registry.get('easyeda_pcb_add_arc')!;
+      const result = await handleRegisteredToolCall(
+        tool,
+        context,
+        { ...cases[0][1], writeMode: 'simulate' },
+        undefined,
+      );
+      expect(result.isError).toBe(true);
+    });
+  });
+
   describe('easyeda_pcb_place_component', () => {
     const device = { libraryUuid: 'lib-1', uuid: 'dev-1' };
     const placeInput = { component: device, x: 1000, y: 2000, rotation: 90, layer: 1 };
@@ -646,6 +692,55 @@ describe('PCB primitive tools', () => {
       expect(calls).toHaveLength(0);
       expect(missing).toMatchObject({ success: false, writeOutcome: 'not_attempted' });
       expect(unconfirmed?.error).toContain('CONFIRM_WRITE_REQUIRED');
+    });
+
+    it('does not verify a component read back at the wrong rotation', async () => {
+      native(
+        {
+          'LIB_Device.get': () => ({ uuid: 'dev-1', libraryUuid: 'lib-1' }),
+          'PCB_PrimitiveComponent.create': () => ({ state: { PrimitiveId: 'c-new' } }),
+        },
+        listSequence([], [{ ...placed, rotation: 0 }], [], [{ ...placed, rotation: undefined }]),
+      );
+      const tool = registry.get('easyeda_pcb_place_component');
+      const apply = { ...placeInput, mode: 'apply', confirmWrite: true };
+
+      const wrongAngle = await tool?.handler(context, apply);
+      const missingAngle = await tool?.handler(context, apply);
+
+      expect(wrongAngle).toMatchObject({
+        success: false,
+        writeOutcome: 'unknown',
+        verified: false,
+      });
+      expect(missingAngle).toMatchObject({ success: false, writeOutcome: 'unknown' });
+    });
+
+    it('compares rotation normalised to 0-360 degrees with a small tolerance', async () => {
+      native(
+        {
+          'LIB_Device.get': () => ({ uuid: 'dev-1', libraryUuid: 'lib-1' }),
+          'PCB_PrimitiveComponent.create': () => ({ state: { PrimitiveId: 'c-new' } }),
+        },
+        listSequence([], [{ ...placed, rotation: -269.999 }], [], [{ ...placed, rotation: 0 }]),
+      );
+      const tool = registry.get('easyeda_pcb_place_component');
+
+      const wrapped = await tool?.handler(context, {
+        ...placeInput,
+        rotation: 450,
+        mode: 'apply',
+        confirmWrite: true,
+      });
+      const fullTurn = await tool?.handler(context, {
+        ...placeInput,
+        rotation: 360,
+        mode: 'apply',
+        confirmWrite: true,
+      });
+
+      expect(wrapped).toMatchObject({ writeOutcome: 'applied', verified: true });
+      expect(fullTurn).toMatchObject({ writeOutcome: 'applied', verified: true });
     });
 
     it('returns a schema-valid result through the registry', async () => {

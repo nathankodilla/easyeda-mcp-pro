@@ -45,7 +45,65 @@ export interface PcbReadOperations {
     expectedNet: string,
     includeViaTypeMetadata?: unknown,
   ): Promise<unknown>;
-  deletePrimitives(primitiveIds: string[]): Promise<{ deleted: string[]; notFound: string[] }>;
+  deletePrimitives(primitiveIds: string[]): Promise<PcbDeleteResult>;
+}
+
+/**
+ * deleted: proven gone by a fresh id inventory. failed: deletion attempted (or ownership
+ * unverifiable) but absence not proven; read back before any retry. notFound: absent from
+ * every readable class inventory, reported only when no inventory was unreadable.
+ */
+export interface PcbDeleteResult {
+  deleted: string[];
+  notFound: string[];
+  failed: string[];
+}
+
+interface DeletableClass {
+  getAllPrimitiveId(): Promise<unknown>;
+  delete(ids: string[]): Promise<unknown>;
+}
+
+/** A class id inventory; undefined (never an empty set) when it cannot be read. */
+async function readOwnedIds(
+  primitiveClass: DeletableClass,
+  className: string,
+): Promise<Set<string> | undefined> {
+  try {
+    const ids = await primitiveClass.getAllPrimitiveId();
+    return Array.isArray(ids) ? new Set(ids as string[]) : undefined;
+  } catch (error) {
+    logRecoverableError(`pcb.deleteComponent: ${className}.getAllPrimitiveId failed`, error);
+    return undefined;
+  }
+}
+
+/** Deleted only when native delete returns true AND a readable fresh id list omits the id. */
+async function deleteOwnedIds(
+  primitiveClass: DeletableClass,
+  className: string,
+  matches: string[],
+): Promise<{ deleted: string[]; failed: string[] }> {
+  try {
+    if ((await primitiveClass.delete(matches)) !== true) throw new Error('delete returned false');
+  } catch (error) {
+    logRecoverableError(`pcb.deleteComponent: ${className}.delete failed`, error);
+    return { deleted: [], failed: matches };
+  }
+  const left = await readOwnedIds(primitiveClass, className);
+  if (!left) return { deleted: [], failed: matches };
+  return {
+    deleted: matches.filter((id) => !left.has(id)),
+    failed: matches.filter((id) => left.has(id)),
+  };
+}
+
+function deletableClass(value: unknown): DeletableClass | undefined {
+  const candidate = value as Partial<DeletableClass> | null | undefined;
+  return typeof candidate?.getAllPrimitiveId === 'function' &&
+    typeof candidate.delete === 'function'
+    ? (candidate as DeletableClass)
+    : undefined;
 }
 
 /**
@@ -496,49 +554,33 @@ export function createPcbReadOperations({
     return { total: all.length, items };
   }
 
-  async function deletePrimitives(
-    primitiveIds: string[],
-  ): Promise<{ deleted: string[]; notFound: string[] }> {
+  async function deletePrimitives(primitiveIds: string[]): Promise<PcbDeleteResult> {
     const remaining = new Set(primitiveIds);
     const deleted: string[] = [];
+    const failed: string[] = [];
+    let inventoryUnreadable = false;
 
     for (const className of PCB_DELETABLE_CLASSES) {
       if (remaining.size === 0) break;
-      const primitiveClass = readFirstPath<any>([className]);
-      if (
-        !primitiveClass ||
-        typeof primitiveClass.getAllPrimitiveId !== 'function' ||
-        typeof primitiveClass.delete !== 'function'
-      ) {
+      const primitiveClass = deletableClass(readFirstPath<unknown>([className]));
+      if (!primitiveClass) continue;
+      const owned = await readOwnedIds(primitiveClass, className);
+      if (!owned) {
+        inventoryUnreadable = true;
         continue;
       }
-
-      let ownedIds: Set<string>;
-      try {
-        ownedIds = new Set((await primitiveClass.getAllPrimitiveId()) ?? []);
-      } catch (error) {
-        logRecoverableError(`pcb.deleteComponent: ${className}.getAllPrimitiveId failed`, error);
-        continue;
-      }
-
-      const matches = [...remaining].filter((id) => ownedIds.has(id));
+      const matches = [...remaining].filter((id) => owned.has(id));
       if (matches.length === 0) continue;
-      try {
-        // Deleted only when native delete returns true AND a fresh id list omits the id.
-        if ((await primitiveClass.delete(matches)) !== true)
-          throw new Error('delete returned false');
-        const left = new Set((await primitiveClass.getAllPrimitiveId()) ?? []);
-        for (const id of matches) {
-          if (left.has(id)) continue;
-          remaining.delete(id);
-          deleted.push(id);
-        }
-      } catch (error) {
-        logRecoverableError(`pcb.deleteComponent: ${className}.delete failed`, error);
-      }
+      for (const id of matches) remaining.delete(id);
+      const outcome = await deleteOwnedIds(primitiveClass, className, matches);
+      deleted.push(...outcome.deleted);
+      failed.push(...outcome.failed);
     }
 
-    return { deleted, notFound: [...remaining] };
+    // An unreadable inventory may own an unmatched id, so absence is not proven.
+    return inventoryUnreadable
+      ? { deleted, notFound: [], failed: [...failed, ...remaining] }
+      : { deleted, notFound: [...remaining], failed };
   }
 
   const listComponentPadConnections = createComponentPadConnectionReader({

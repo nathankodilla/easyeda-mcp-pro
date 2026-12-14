@@ -331,6 +331,18 @@ describe('diagnostics API tools', () => {
         expect(params).toMatchObject({ projectId: 'proj-focused' });
       }
       expect(bridgeCall.mock.calls.filter(([method]) => method === 'api.call')).toHaveLength(1);
+      // Native PCB geometry is mil: 0.3 mm drill / 0.6 mm via / 0.2 mm track.
+      const [, viaParams] = bridgeCall.mock.calls.find(([method]) => method === 'pcb.addVia') as [
+        string,
+        Record<string, number>,
+      ];
+      expect(viaParams.holeSize).toBeCloseTo(11.811, 3);
+      expect(viaParams.outerDiameter).toBeCloseTo(23.622, 3);
+      expect(viaParams.outerDiameter).toBeGreaterThan(viaParams.holeSize);
+      const [, trackParams] = bridgeCall.mock.calls.find(
+        ([method]) => method === 'pcb.addTrack',
+      ) as [string, Record<string, number>];
+      expect(trackParams.width).toBeCloseTo(7.874, 3);
     });
 
     it('scopes pcb via read-back to the supplied projectId without resolving focus', async () => {
@@ -412,6 +424,30 @@ describe('diagnostics API tools', () => {
       const byId = Object.fromEntries(result.steps.map((s) => [s.id, s]));
       expect(byId['pcb.delete_and_verify_gone']?.ok).toBe(false);
       expect(byId['pcb.delete_and_verify_gone']?.error).toContain('still present');
+    });
+
+    it('fails the delete_and_verify_gone step when the extension reports an unproven delete', async () => {
+      const registry = createDevRegistry();
+      const tool = registry.get('easyeda_live_write_regression');
+
+      const bridgeCall = vi.fn(async (method: string) => {
+        if (method === 'api.call') return { result: { uuid: 'proj-focused' } };
+        if (method === 'pcb.addVia') return { primitiveId: 'via1' };
+        if (method === 'pcb.addTrack') return { primitiveIds: ['trk1'] };
+        if (method === 'pcb.listVias') return { items: [] };
+        if (method === 'pcb.deleteComponent') return { notFound: [], failed: ['trk1'] };
+        return null;
+      });
+
+      const result = (await tool?.handler(createDevContext(bridgeCall), {
+        testDeviceItem,
+        scope: 'pcb',
+        confirmWrite: true,
+      })) as { steps: Array<{ id: string; ok: boolean; error?: string }> };
+
+      const byId = Object.fromEntries(result.steps.map((s) => [s.id, s]));
+      expect(byId['pcb.delete_and_verify_gone']?.ok).toBe(false);
+      expect(byId['pcb.delete_and_verify_gone']?.error).toContain('trk1');
     });
   });
 });

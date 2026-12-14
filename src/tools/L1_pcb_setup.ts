@@ -22,9 +22,11 @@ import {
   checkDiffPairReadBack,
   checkFanoutReadBack,
   checkNetGroupReadBack,
-  countCopperLayers,
+  copperLayerState,
+  countCopperTrackRows,
   customLayers,
   normalizeDiffPairs,
+  normalizeCopperLayerCount,
   normalizeLayers,
   normalizeNetGroups,
   planDiffPairSteps,
@@ -35,6 +37,7 @@ import {
   preflightFanout,
   preflightNetGroup,
   validateCopperLayerTarget,
+  type CopperLayerState,
   type DiffPairItem,
   type DiffPairRequest,
   type FanoutRequest,
@@ -328,6 +331,21 @@ async function readLayers(ctx: ToolContext): Promise<LayerItem[]> {
   return layers;
 }
 
+/** `getTheNumberOfCopperLayers` is @alpha: any failure or odd shape falls back to counting
+ * enabled SIGNAL/PLANE copper layers from the layer list. */
+async function readNativeCopperCount(ctx: ToolContext): Promise<number | undefined> {
+  try {
+    return normalizeCopperLayerCount(await callNative(ctx, 'PCB_Layer.getTheNumberOfCopperLayers'));
+  } catch {
+    return undefined;
+  }
+}
+
+async function readCopperLayerState(ctx: ToolContext): Promise<CopperLayerState> {
+  const layers = await readLayers(ctx);
+  return copperLayerState(layers, await readNativeCopperCount(ctx));
+}
+
 async function readNetNames(ctx: ToolContext): Promise<string[]> {
   let raw: unknown;
   try {
@@ -362,12 +380,45 @@ function totalOf(value: unknown, method: string): number {
   return total;
 }
 
+const TRACK_PAGE_SIZE = 1_000;
+/** Upper bound on line rows enumerated for a copper count; larger boards fail closed. */
+const MAX_TRACK_ROWS = 50_000;
+
+function trackPage(value: unknown): { total: number; items: unknown[] } {
+  const items = (value as { items?: unknown } | null)?.items;
+  if (!Array.isArray(items)) throw invalidResult('pcb.listTracks');
+  return { total: totalOf(value, 'pcb.listTracks'), items };
+}
+
+/** Copper track segments only: pcb.listTracks lists every PCB_PrimitiveLine, including
+ * silkscreen, board-outline and document lines, so rows are paged and filtered by layer. */
+async function countCopperTracks(ctx: ToolContext, projectId: string): Promise<number> {
+  let copper = 0;
+  let seen = 0;
+  let total: number | undefined;
+  while (total === undefined || seen < total) {
+    const params = { projectId, limit: TRACK_PAGE_SIZE, offset: seen };
+    const page = trackPage(await ctx.bridge.call<typeof params, unknown>('pcb.listTracks', params));
+    if (total !== undefined && page.total !== total) {
+      throw invalidResult('pcb.listTracks (total changed across pages)');
+    }
+    total = page.total;
+    if (total > MAX_TRACK_ROWS) throw invalidResult(`pcb.listTracks (over ${MAX_TRACK_ROWS} rows)`);
+    if (page.items.length === 0 && seen < total) throw invalidResult('pcb.listTracks (short page)');
+    copper += countCopperTrackRows(page.items);
+    seen += page.items.length;
+  }
+  return copper;
+}
+
 /** The extension rejects pcb.list* reads that do not name the focused project. */
 async function readRoutingCounts(ctx: ToolContext, projectId?: string): Promise<RoutingCounts> {
-  const page = { projectId: projectId ?? (await currentPcbProjectId(ctx)), limit: 1, offset: 0 };
-  const tracks = await ctx.bridge.call<typeof page, unknown>('pcb.listTracks', page);
+  const scope = projectId ?? (await currentPcbProjectId(ctx));
+  const page = { projectId: scope, limit: 1, offset: 0 };
+  const tracks = await countCopperTracks(ctx, scope);
+  // Vias are always copper (multi-layer), so the native total is the copper count.
   const vias = await ctx.bridge.call<typeof page, unknown>('pcb.listVias', page);
-  return { tracks: totalOf(tracks, 'pcb.listTracks'), vias: totalOf(vias, 'pcb.listVias') };
+  return { tracks, vias: totalOf(vias, 'pcb.listVias') };
 }
 
 // ── tool 1: copper layer count ──────────────────────────────────────────────
@@ -387,7 +438,7 @@ const copperLayerInput = z.object({
   confirmWrite: confirmField,
 });
 
-function copperLayerOp(input: z.infer<typeof copperLayerInput>): SetupOp<LayerItem[]> {
+function copperLayerOp(input: z.infer<typeof copperLayerInput>): SetupOp<CopperLayerState> {
   const target = input.layerCount;
   return {
     mode: input.mode,
@@ -395,9 +446,9 @@ function copperLayerOp(input: z.infer<typeof copperLayerInput>): SetupOp<LayerIt
       ...validateCopperLayerTarget(target),
       ...applyGate(input.mode, input.confirmWrite),
     ],
-    readState: readLayers,
-    preflight: (layers) =>
-      preflightCopperLayerChange(countCopperLayers(layers), target, input.allowReduction),
+    readState: readCopperLayerState,
+    preflight: (state) =>
+      preflightCopperLayerChange(state.copperLayerCount, target, input.allowReduction),
     steps: [
       {
         path: 'PCB_Layer.setTheNumberOfCopperLayers',
@@ -407,9 +458,10 @@ function copperLayerOp(input: z.infer<typeof copperLayerInput>): SetupOp<LayerIt
       },
     ],
     check: (_before, after) => checkCopperLayerReadBack(target, after),
-    summarize: (layers) => ({
-      copperLayerCount: countCopperLayers(layers),
-      layerCount: layers.length,
+    summarize: (state) => ({
+      copperLayerCount: state.copperLayerCount,
+      copperLayerCountSource: state.source,
+      layerCount: state.layers.length,
     }),
   };
 }
@@ -777,8 +829,8 @@ function registerGroupTools(registry: SetupRegistry): void {
         'Preview or apply create, delete, rename, add_nets or remove_nets on a PCB net class. ' +
         'Net names are checked against the board first. Apply needs confirmWrite and compares ' +
         'the net class list afterwards.',
-      risk: 'medium',
-      destructive: false,
+      risk: 'high',
+      destructive: true,
     },
     netGroupInput,
     (ctx, input) => runSetupOp(ctx, netGroupOp('net_class', input)),
@@ -792,8 +844,8 @@ function registerGroupTools(registry: SetupRegistry): void {
         'Preview or apply create, delete, rename or set_nets on a PCB differential pair. Net ' +
         'names are checked against the board first. Apply needs confirmWrite and compares ' +
         'the pair list afterwards.',
-      risk: 'medium',
-      destructive: false,
+      risk: 'high',
+      destructive: true,
     },
     diffPairInput,
     (ctx, input) => runSetupOp(ctx, diffPairOp(input)),
@@ -807,8 +859,8 @@ function registerGroupTools(registry: SetupRegistry): void {
         'Preview or apply create, delete, rename, add_nets or remove_nets on a PCB equal-length ' +
         'net group. Net names are checked against the board first. Apply needs confirmWrite and ' +
         'compares the group list afterwards.',
-      risk: 'medium',
-      destructive: false,
+      risk: 'high',
+      destructive: true,
     },
     netGroupInput,
     (ctx, input) => runSetupOp(ctx, netGroupOp('equal_length_group', input)),

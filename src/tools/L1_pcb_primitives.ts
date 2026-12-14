@@ -18,6 +18,7 @@ import {
   type NativeWriteMode,
   type WriteOutcome,
 } from './native-call.js';
+import { writeModeSchema } from './transaction.js';
 
 /** Read-back tolerance for native PCB coordinates and widths (mil). */
 const MIL_TOLERANCE = 0.01;
@@ -100,6 +101,8 @@ const confirmWriteField = z
   .literal(true)
   .optional()
   .describe('Must be the literal boolean true when mode is apply.');
+/** Registry write-transaction control (plan/preview/verify); stripped before domain parsing. */
+const registryWriteModeField = writeModeSchema.optional();
 
 /** TPCB_LayersOfLine: copper, inner, custom, silk/mask/paste/assembly, outline, document, mechanical, drill drawing. */
 const LINE_LAYERS = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 56]);
@@ -340,6 +343,7 @@ export const pcbAddArcInputSchema = z
       .describe('Line width in mil; omitted uses the layer default width.'),
     netName: z.string().max(255).default('').describe('Net name; empty string means no net.'),
     confirmWrite: confirmWriteField,
+    writeMode: registryWriteModeField,
   })
   .strict()
   .refine((arc) => arc.startX !== arc.endX || arc.startY !== arc.endY, {
@@ -414,6 +418,7 @@ export const pcbAddDimensionInputSchema = z
     lineWidth: z.number().finite().positive().optional().describe('Line width in mil.'),
     precision: z.number().int().min(0).max(4).optional().describe('Label decimal places, 0-4.'),
     confirmWrite: confirmWriteField,
+    writeMode: registryWriteModeField,
   })
   .strict()
   .refine((dim) => dim.coordinates.length === (dim.type === 'length' ? 8 : 6), {
@@ -503,6 +508,7 @@ export const pcbPlaceComponentInputSchema = z
     y: milCoordinate('Placement Y'),
     rotation: z.number().finite().default(0).describe('Rotation in degrees.'),
     confirmWrite: confirmWriteField,
+    writeMode: registryWriteModeField,
   })
   .strict();
 
@@ -637,11 +643,27 @@ function closeTo(actual: unknown, expected: number): boolean {
   return typeof actual === 'number' && Math.abs(actual - expected) <= MIL_TOLERANCE;
 }
 
+/** Read-back tolerance for component rotation (degrees). */
+const ROTATION_TOLERANCE_DEG = 0.01;
+
+/** Angle in [0, 360). */
+export function normalizeDegrees(angle: number): number {
+  return ((angle % 360) + 360) % 360;
+}
+
+/** Shortest angular distance check, so 360/-270/450 match 0/90/90. Missing rotation never matches. */
+export function rotationMatches(actual: unknown, expected: number): boolean {
+  if (typeof actual !== 'number' || !Number.isFinite(actual)) return false;
+  const delta = Math.abs(normalizeDegrees(actual) - normalizeDegrees(expected));
+  return Math.min(delta, 360 - delta) <= ROTATION_TOLERANCE_DEG;
+}
+
 function placementMatches(component: PlacedComponent, input: PlaceInput): boolean {
   return (
     closeTo(component.x, input.x) &&
     closeTo(component.y, input.y) &&
-    component.layer === input.layer
+    component.layer === input.layer &&
+    rotationMatches(component.rotation, input.rotation)
   );
 }
 
