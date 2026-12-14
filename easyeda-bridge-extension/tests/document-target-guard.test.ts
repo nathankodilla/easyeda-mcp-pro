@@ -689,6 +689,30 @@ describe('document target verification edge cases', () => {
     ).rejects.toMatchObject({ code: 'TARGET_DOCUMENT_MISMATCH' });
   });
 
+  it.each([2, 4, 5])(
+    'names a non-PCB/schematic focused tab (type %i) as a document mismatch, not an unverifiable identity',
+    async (documentType) => {
+      const reader = scopedReaders({
+        uuid: 'expected-board',
+        documentType,
+        parentProjectUuid: 'project-1',
+      });
+      await expect(
+        assertExpectedDocument(
+          'pcb.addTrack',
+          { expectedPcbUuid: 'expected-board' },
+          reader.readFirstPath,
+          errorFactory,
+        ),
+      ).rejects.toMatchObject({
+        code: 'TARGET_DOCUMENT_MISMATCH',
+        data: { focusedDocumentType: documentType },
+      });
+      expect(reader.getCurrentPcbInfo).not.toHaveBeenCalled();
+      expect(reader.getCurrentSchematicPageInfo).not.toHaveBeenCalled();
+    },
+  );
+
   it('rejects absent native identity getters', async () => {
     const getter = <T>(): T | undefined => undefined;
     await expect(

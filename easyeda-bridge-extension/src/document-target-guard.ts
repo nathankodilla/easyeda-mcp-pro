@@ -226,6 +226,18 @@ export async function assertExpectedDocument(
       'Open the expected EasyEDA project and recheck its focused document.',
     );
   }
+  if (current.documentType !== 1 && current.documentType !== 3) {
+    throw createBridgeError(
+      'TARGET_DOCUMENT_MISMATCH',
+      `Refusing ${method}: the focused tab is not a PCB or schematic page (document type ${String(current.documentType)}).`,
+      'Focus the intended PCB or schematic page; footprint, symbol and 3D preview tabs cannot be targeted.',
+      {
+        expectedUuid: expected.uuid,
+        focusedUuid: current.uuid,
+        focusedDocumentType: current.documentType,
+      },
+    );
+  }
   const type = expected.documentType === 'pcb' ? 3 : 1;
   const name = await verifiedFocusedName(
     current,
