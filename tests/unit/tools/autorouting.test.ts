@@ -149,6 +149,45 @@ describe('Autorouting Tools', () => {
       );
       expect(bridgeCall).not.toHaveBeenCalled();
     });
+    it('applies through the verified transform path and reports a transport failure as unknown', async () => {
+      const tool = registry.get('easyeda_pcb_floorplan');
+      const board = new Map([
+        ['pcb-u1', { primitiveId: 'pcb-u1', x: 0, y: 0, rotation: 0, layer: 1, locked: false }],
+      ]);
+      let failModify = false;
+      bridgeCall.mockImplementation(async (method: string, params: any) => {
+        if (method === 'api.call' && params?.path === 'DMT_Project.getCurrentProjectInfo') {
+          return { result: { uuid: 'project-1' } };
+        }
+        if (method === 'pcb.listComponents') return { total: 1, items: [...board.values()] };
+        if (method === 'pcb.modifyComponent') {
+          if (failModify) throw new Error('Bridge request timed out');
+          const current = board.get(params.primitiveId)!;
+          board.set(params.primitiveId, { ...current, ...params.property });
+          return { primitiveId: params.primitiveId };
+        }
+        throw new Error(`unexpected ${method}`);
+      });
+      const input = {
+        circuitIR: validCircuitIR,
+        devices: [
+          { deviceId: 'dev-u1', ref: 'U1', primitiveId: 'pcb-u1', widthMm: 5, heightMm: 5 },
+        ],
+        board: { widthMm: 100, heightMm: 80 },
+        anchor: { x: 10, y: 10 },
+        mode: 'apply',
+        confirmWrite: true,
+      };
+
+      const applied = (await tool?.handler(context, input)) as any;
+      expect(applied).toMatchObject({ success: true, applied: true, write_outcome: 'applied' });
+      expect(bridgeCall).toHaveBeenCalledWith('pcb.listComponents', { projectId: 'project-1' });
+
+      board.set('pcb-u1', { ...board.get('pcb-u1')!, x: 0, y: 0 });
+      failModify = true;
+      const unknown = (await tool?.handler(context, input)) as any;
+      expect(unknown).toMatchObject({ success: false, applied: false, write_outcome: 'unknown' });
+    });
   });
 
   describe('easyeda_pcb_autoroute', () => {

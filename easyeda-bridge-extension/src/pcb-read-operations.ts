@@ -524,8 +524,12 @@ export function createPcbReadOperations({
       const matches = [...remaining].filter((id) => ownedIds.has(id));
       if (matches.length === 0) continue;
       try {
-        await primitiveClass.delete(matches);
+        // Deleted only when native delete returns true AND a fresh id list omits the id.
+        if ((await primitiveClass.delete(matches)) !== true)
+          throw new Error('delete returned false');
+        const left = new Set((await primitiveClass.getAllPrimitiveId()) ?? []);
         for (const id of matches) {
+          if (left.has(id)) continue;
           remaining.delete(id);
           deleted.push(id);
         }

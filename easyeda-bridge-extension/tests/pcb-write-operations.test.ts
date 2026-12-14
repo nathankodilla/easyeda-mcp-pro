@@ -60,7 +60,7 @@ describe('PCB write operations', () => {
 
     expect(callFirst).toHaveBeenNthCalledWith(
       1,
-      ['PCB_PrimitiveLine.create', 'pcb_PrimitiveLine.create'],
+      ['PCB_PrimitiveLine.create'],
       'GND',
       1,
       1,
@@ -72,7 +72,7 @@ describe('PCB write operations', () => {
     );
     expect(callFirst).toHaveBeenNthCalledWith(
       2,
-      ['PCB_PrimitiveLine.create', 'pcb_PrimitiveLine.create'],
+      ['PCB_PrimitiveLine.create'],
       'GND',
       1,
       3,
@@ -91,7 +91,7 @@ describe('PCB write operations', () => {
     await operations.addText({ layer: 3, x: 10, y: 20, text: 'REF' });
 
     expect(callFirst).toHaveBeenCalledWith(
-      ['PCB_PrimitiveString.create', 'pcb_PrimitiveString.create'],
+      ['PCB_PrimitiveString.create'],
       3,
       10,
       20,
@@ -114,7 +114,7 @@ describe('PCB write operations', () => {
       const { callFirst, operations } = makeOperations();
       await operations.addText({ layer: 3, x: 2000, y: 2000, text: 'WEB' });
       expect(callFirst).toHaveBeenCalledWith(
-        ['PCB_PrimitiveString.create', 'pcb_PrimitiveString.create'],
+        ['PCB_PrimitiveString.create'],
         3,
         2000,
         2000,
@@ -155,7 +155,7 @@ describe('PCB write operations', () => {
     await operations.addText(params);
 
     expect(callFirst).toHaveBeenCalledWith(
-      ['PCB_PrimitiveString.create', 'pcb_PrimitiveString.create'],
+      ['PCB_PrimitiveString.create'],
       4,
       1,
       2,
@@ -172,7 +172,7 @@ describe('PCB write operations', () => {
     );
   });
 
-  it('creates silkscreen lines with an empty net and preserves width fallback', async () => {
+  it('creates silkscreen lines with an empty net and an 8 mil default width', async () => {
     const { callFirst, operations } = makeOperations();
 
     await operations.addSilkscreenLine({
@@ -193,19 +193,19 @@ describe('PCB write operations', () => {
 
     expect(callFirst).toHaveBeenNthCalledWith(
       1,
-      ['PCB_PrimitiveLine.create', 'pcb_PrimitiveLine.create'],
+      ['PCB_PrimitiveLine.create'],
       '',
       3,
       1,
       2,
       3,
       4,
-      0.2,
+      8,
       false,
     );
     expect(callFirst).toHaveBeenNthCalledWith(
       2,
-      ['PCB_PrimitiveLine.create', 'pcb_PrimitiveLine.create'],
+      ['PCB_PrimitiveLine.create'],
       '',
       3,
       5,
@@ -229,14 +229,14 @@ describe('PCB write operations', () => {
         endY: 2100,
       });
       expect(callFirst).toHaveBeenCalledWith(
-        ['PCB_PrimitiveLine.create', 'pcb_PrimitiveLine.create'],
+        ['PCB_PrimitiveLine.create'],
         '',
         3,
         2000,
         2100,
         2600,
         2100,
-        0.2,
+        8,
         false,
       );
     } finally {
@@ -244,28 +244,189 @@ describe('PCB write operations', () => {
     }
   });
 
-  it('creates vias with the live-verified native argument order', async () => {
+  it('creates vias with the pro-api-types argument order and returns the primitive id', async () => {
     const { callFirst, operations } = makeOperations();
 
-    await operations.addVia({
-      netName: 'VCC',
-      x: 100,
-      y: 200,
-      holeSize: 30,
-      outerDiameter: 60,
-    });
+    await expect(
+      operations.addVia({
+        netName: 'VCC',
+        x: 100,
+        y: 200,
+        holeSize: 30,
+        outerDiameter: 60,
+      }),
+    ).resolves.toEqual({ primitiveId: 'id-1' });
 
+    // create(net, x, y, holeDiameter, diameter, viaType, designRuleBlindViaName,
+    // solderMaskExpansion, primitiveLock): lock must not land in solderMaskExpansion.
     expect(callFirst).toHaveBeenCalledWith(
-      ['PCB_PrimitiveVia.create', 'pcb_PrimitiveVia.create'],
+      ['PCB_PrimitiveVia.create'],
       'VCC',
       100,
       200,
       30,
       60,
       0,
-      '',
+      null,
+      null,
       false,
-      undefined,
     );
+  });
+
+  it('passes blind/buried via type and rule name through and defaults the net to empty', async () => {
+    const { callFirst, operations } = makeOperations();
+
+    await operations.addVia({
+      x: 1,
+      y: 2,
+      holeSize: 8,
+      outerDiameter: 16,
+      viaType: 1,
+      blindViaRuleName: 'L1-L2',
+    });
+
+    expect(callFirst).toHaveBeenCalledWith(
+      ['PCB_PrimitiveVia.create'],
+      '',
+      1,
+      2,
+      8,
+      16,
+      1,
+      'L1-L2',
+      null,
+      false,
+    );
+  });
+
+  it('throws instead of reporting success when a native create returns undefined', async () => {
+    const callFirst = vi.fn(async () => undefined);
+    const operations = createPcbWriteOperations({
+      callFirst,
+      extractPrimitiveId: () => '',
+      createBridgeError: bridgeError,
+    });
+
+    for (const run of [
+      () => operations.addVia({ x: 1, y: 2, holeSize: 8, outerDiameter: 16 }),
+      () => operations.addText({ layer: 3, x: 1, y: 2, text: 'T' }),
+      () => operations.addSilkscreenLine({ layer: 3, startX: 0, startY: 0, endX: 1, endY: 1 }),
+      () =>
+        operations.addTrack({
+          points: [
+            { x: 0, y: 0 },
+            { x: 1, y: 1 },
+          ],
+          layer: 1,
+          width: 10,
+        }),
+    ]) {
+      await expect(run()).rejects.toMatchObject({ code: 'NATIVE_CREATE_UNVERIFIED' });
+    }
+  });
+
+  it('returns text and silkscreen primitive ids instead of raw native objects', async () => {
+    const { operations } = makeOperations();
+
+    await expect(operations.addText({ layer: 3, x: 1, y: 2, text: 'T' })).resolves.toEqual({
+      primitiveId: 'id-1',
+    });
+    await expect(
+      operations.addSilkscreenLine({ layer: 3, startX: 0, startY: 0, endX: 1, endY: 1 }),
+    ).resolves.toEqual({ primitiveId: 'id-2' });
+  });
+
+  it('deletes already-created segments and reports them when a later track segment fails', async () => {
+    const deleteCalls: unknown[][] = [];
+    let creates = 0;
+    const callFirst = vi.fn(async (paths: readonly string[], ...args: unknown[]) => {
+      if (paths[0] === 'PCB_PrimitiveLine.delete') {
+        deleteCalls.push(args);
+        return true;
+      }
+      creates += 1;
+      if (creates === 3) throw new Error('segment 3 rejected');
+      return { primitiveId: `seg-${creates}` };
+    });
+    const operations = createPcbWriteOperations({
+      callFirst,
+      extractPrimitiveId: (value) =>
+        String((value as { primitiveId?: unknown })?.primitiveId ?? ''),
+      createBridgeError: bridgeError,
+    });
+
+    await expect(
+      operations.addTrack({
+        points: [
+          { x: 0, y: 0 },
+          { x: 1, y: 0 },
+          { x: 2, y: 0 },
+          { x: 3, y: 0 },
+        ],
+        layer: 1,
+        width: 10,
+      }),
+    ).rejects.toMatchObject({
+      code: 'TRACK_PARTIAL',
+      message: 'segment 3 rejected',
+      data: { createdIds: ['seg-1', 'seg-2'], rolledBack: true },
+    });
+    expect(deleteCalls).toEqual([[['seg-1', 'seg-2']]]);
+    expect(callFirst.mock.calls[0]?.[1]).toBe('');
+  });
+
+  it('reports an unverified rollback when deleting partial track segments fails', async () => {
+    let creates = 0;
+    const callFirst = vi.fn(async (paths: readonly string[]) => {
+      if (paths[0] === 'PCB_PrimitiveLine.delete') throw new Error('delete failed');
+      creates += 1;
+      return creates === 2 ? undefined : { primitiveId: `seg-${creates}` };
+    });
+    const operations = createPcbWriteOperations({
+      callFirst,
+      extractPrimitiveId: (value) =>
+        String((value as { primitiveId?: unknown })?.primitiveId ?? ''),
+      createBridgeError: bridgeError,
+    });
+
+    await expect(
+      operations.addTrack({
+        points: [
+          { x: 0, y: 0 },
+          { x: 1, y: 0 },
+          { x: 2, y: 0 },
+        ],
+        layer: 1,
+        width: 10,
+        netName: 'GND',
+      }),
+    ).rejects.toMatchObject({
+      code: 'TRACK_PARTIAL',
+      data: { createdIds: ['seg-1'], rolledBack: false },
+    });
+  });
+
+  it('rethrows a first-segment failure unchanged without attempting a delete', async () => {
+    const failure = new Error('first failed');
+    const callFirst = vi.fn(async () => {
+      throw failure;
+    });
+    const operations = createPcbWriteOperations({
+      callFirst,
+      extractPrimitiveId: () => 'unused',
+      createBridgeError: bridgeError,
+    });
+
+    await expect(
+      operations.addTrack({
+        points: [
+          { x: 0, y: 0 },
+          { x: 1, y: 0 },
+        ],
+        layer: 1,
+        width: 10,
+      }),
+    ).rejects.toBe(failure);
+    expect(callFirst).toHaveBeenCalledTimes(1);
   });
 });

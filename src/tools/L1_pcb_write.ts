@@ -21,6 +21,12 @@ import {
   zonePreviewTargetDocumentSchema,
   type ZoneLiveReadiness,
 } from './pcb-zone-preview.js';
+import {
+  currentPcbProjectId,
+  handlePcbPlaceComponent,
+  pcbPlaceComponentInputSchema,
+  pcbPlaceComponentOutputSchema,
+} from './L1_pcb_primitives.js';
 
 const layoutPointSchema = z.object({
   x: z.number().describe('X coordinate in millimetres in the layout-planning coordinate space.'),
@@ -359,16 +365,27 @@ function primitiveIdFromApiCall(value: unknown): string | undefined {
   return parsed.success ? parsed.data.result.state.PrimitiveId : undefined;
 }
 
+const REGION_PAGE_SIZE = 200;
+const REGION_MAX_PAGES = 100;
+
+/** Read every Region page: create/rollback checks must not miss ids beyond the first page. */
 async function listRegionsForWrite(ctx: ToolContext): Promise<PcbRegionListItem[]> {
-  const result = await ctx.bridge.call<Record<string, unknown>, { items?: unknown[] }>(
-    'pcb.listRegions',
-    { limit: 200, offset: 0 },
-  );
-  const parsed = z.array(pcbRegionReadBackSchema).safeParse(result.items ?? []);
-  if (!parsed.success) {
-    throw new Error('PCB region read-back returned an unexpected shape.');
+  const projectId = await currentPcbProjectId(ctx);
+  const items: PcbRegionListItem[] = [];
+  for (let page = 0; page < REGION_MAX_PAGES; page += 1) {
+    const result = await ctx.bridge.call<
+      Record<string, unknown>,
+      { items?: unknown[]; total?: unknown }
+    >('pcb.listRegions', { projectId, limit: REGION_PAGE_SIZE, offset: items.length });
+    const parsed = z.array(pcbRegionReadBackSchema).safeParse(result.items ?? []);
+    if (!parsed.success) {
+      throw new Error('PCB region read-back returned an unexpected shape.');
+    }
+    items.push(...parsed.data);
+    const total = typeof result.total === 'number' ? result.total : items.length;
+    if (parsed.data.length === 0 || items.length >= total) return items;
   }
-  return parsed.data;
+  throw new Error('PCB region read-back exceeded the page limit; refusing a partial list.');
 }
 
 async function rollbackCreatedRegion(ctx: ToolContext, primitiveId: string): Promise<boolean> {
@@ -891,6 +908,156 @@ async function handlePcbComponentTransform(
   }
 }
 
+type LayoutApplyResult = z.infer<typeof layoutApplyResultSchema>;
+type LayoutCompensation = { primitiveId: string; restored: boolean; error?: string };
+type LayoutWriteOutcome = 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+export type LayoutPlacementOutcome = {
+  writeOutcome: LayoutWriteOutcome;
+  results: LayoutApplyResult[];
+  compensation: LayoutCompensation[];
+};
+
+/** Output fields shared by grouped placement tools that apply through the transform path. */
+export const layoutPlacementApplyShape = {
+  write_outcome: z.enum(['not_attempted', 'applied', 'not_applied', 'unknown']).optional(),
+  compensation: z
+    .array(
+      z.object({ primitiveId: z.string(), restored: z.boolean(), error: z.string().optional() }),
+    )
+    .optional(),
+};
+
+const LAYOUT_TRANSPORT_FAILURE = /timed?\s*out|timeout|disconnect|not connected|socket/i;
+
+function finiteLayoutNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/** A planner pcb.modifyComponent operation as a typed transform request (native mil). */
+function layoutTransformRequest(operation: {
+  method: string;
+  params: Record<string, unknown>;
+}): PcbComponentTransformToolRequest | undefined {
+  const { primitiveId, property } = operation.params;
+  if (operation.method !== 'pcb.modifyComponent' || typeof primitiveId !== 'string')
+    return undefined;
+  if (!primitiveId || !isPlainRecord(property)) return undefined;
+  const fields: Array<[keyof PcbComponentTransformRequest, number | undefined]> = [
+    ['xMil', finiteLayoutNumber(property.x)],
+    ['yMil', finiteLayoutNumber(property.y)],
+    ['rotationDeg', finiteLayoutNumber(property.rotation)],
+  ];
+  const side = property.layer === 1 ? 'top' : property.layer === 2 ? 'bottom' : undefined;
+  return {
+    primitiveId,
+    mode: 'apply',
+    confirmWrite: true,
+    ...Object.fromEntries(fields.filter(([, value]) => value !== undefined)),
+    ...(side ? { side } : {}),
+  };
+}
+
+/** Restore earlier group moves (newest first) through the same verified transform path. */
+async function compensateLayoutMoves(
+  ctx: ToolContext,
+  applied: PcbComponentTransformState[],
+): Promise<LayoutCompensation[]> {
+  const compensation: LayoutCompensation[] = [];
+  for (const before of [...applied].reverse()) {
+    const restore = await handlePcbComponentTransform(ctx, {
+      primitiveId: before.primitiveId,
+      mode: 'apply',
+      confirmWrite: true,
+      side: before.side,
+      xMil: before.xMil,
+      yMil: before.yMil,
+      rotationDeg: before.rotationDeg,
+    });
+    const error = 'error' in restore ? restore.error : undefined;
+    compensation.push({
+      primitiveId: before.primitiveId,
+      restored: restore.success,
+      ...(error ? { error } : {}),
+    });
+  }
+  return compensation;
+}
+
+function failedLayoutOutcome(
+  transform: Awaited<ReturnType<typeof handlePcbComponentTransform>>,
+  compensation: LayoutCompensation[],
+): LayoutWriteOutcome {
+  const error = 'error' in transform ? (transform.error ?? '') : '';
+  const rolledBack = 'rolled_back' in transform ? transform.rolled_back : undefined;
+  // A transport failure mid-group, or an unverified restore, leaves the board state unknown.
+  if (LAYOUT_TRANSPORT_FAILURE.test(error) || rolledBack === false) return 'unknown';
+  return compensation.every((item) => item.restored) ? 'not_applied' : 'unknown';
+}
+
+/**
+ * Apply planner placement operations one component at a time through the transactional
+ * modify_component path (snapshot, native read-back, restore on mismatch). On the first
+ * failure every earlier move is compensated; never retried.
+ */
+export async function applyLayoutPlacementOperations(
+  ctx: ToolContext,
+  operations: Array<{ method: string; params: Record<string, unknown> }>,
+): Promise<LayoutPlacementOutcome> {
+  const requests = operations.map(layoutTransformRequest);
+  const invalid = requests.findIndex((request) => request === undefined);
+  if (invalid !== -1) {
+    const error =
+      'Unsupported layout operation: only pcb.modifyComponent with a primitiveId applies.';
+    const results = [{ method: operations[invalid]?.method ?? '', success: false, error }];
+    return { writeOutcome: 'not_attempted', results, compensation: [] };
+  }
+  const results: LayoutApplyResult[] = [];
+  const applied: PcbComponentTransformState[] = [];
+  for (const request of requests as PcbComponentTransformToolRequest[]) {
+    const transform = await handlePcbComponentTransform(ctx, request);
+    const error = 'error' in transform ? transform.error : undefined;
+    results.push({
+      method: 'pcb.modifyComponent',
+      success: transform.success,
+      primitiveId: request.primitiveId,
+      ...(error ? { error } : {}),
+    });
+    if (!transform.success) {
+      const compensation = await compensateLayoutMoves(ctx, applied);
+      return { writeOutcome: failedLayoutOutcome(transform, compensation), results, compensation };
+    }
+    if (!transform.no_op && 'before' in transform && transform.before)
+      applied.push(transform.before);
+  }
+  return { writeOutcome: 'applied', results, compensation: [] };
+}
+
+const LAYOUT_OUTCOME_SUMMARY: Record<Exclude<LayoutWriteOutcome, 'applied'>, string> = {
+  not_attempted: 'No placement was applied: the plan contained an unsupported operation.',
+  not_applied: 'Placement failed; earlier moves in this group were restored and verified.',
+  unknown:
+    'Placement outcome unknown: a move or its restore could not be verified. Read back component positions before any retry.',
+};
+
+/** Response fields for a grouped placement apply. */
+export function layoutPlacementApplyFields(outcome: LayoutPlacementOutcome) {
+  const applied = outcome.writeOutcome === 'applied';
+  const error = outcome.results.find((result) => !result.success)?.error;
+  return {
+    success: applied,
+    applied,
+    blocked: false,
+    apply_results: outcome.results,
+    write_outcome: outcome.writeOutcome,
+    ...(outcome.compensation.length > 0 ? { compensation: outcome.compensation } : {}),
+    summary:
+      outcome.writeOutcome === 'applied'
+        ? `Applied ${outcome.results.length} placement operation(s) with native read-back.`
+        : LAYOUT_OUTCOME_SUMMARY[outcome.writeOutcome],
+    ...(error ? { error } : {}),
+  };
+}
+
 type PcbBatchRequest = {
   mode: 'preview' | 'apply';
   placements: Array<{ primitiveId: string; x: number; y: number; rotation?: number }>;
@@ -980,6 +1147,262 @@ async function handlePcbBatch(ctx: ToolContext, parsed: PcbBatchRequest) {
   return summarizePcbBatch(parsed, results);
 }
 
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '';
+}
+
+/** Primitive id from a pcb.add* bridge reply ({primitiveId} or legacy string/result). */
+function bridgePrimitiveId(result: unknown): string | undefined {
+  const candidate = isPlainRecord(result) ? (result.primitiveId ?? result.result) : result;
+  return nonEmptyString(candidate) ? candidate : undefined;
+}
+
+/** A create without a primitive id is never success (native undefined/false). */
+function createdPrimitiveResult(method: string, result: unknown) {
+  const primitiveId = bridgePrimitiveId(result);
+  return primitiveId
+    ? { success: true, primitiveId }
+    : {
+        success: false,
+        error: `${method} returned no primitive id; the native create is unconfirmed. Inspect the PCB before any retry.`,
+      };
+}
+
+const writeConfirmField = z
+  .literal(true)
+  .describe('Must be the literal boolean true (not the string "true") to allow this write.');
+
+const pcbAddTrackInputSchema = z.object({
+  points: z
+    .array(z.object({ x: z.number().finite(), y: z.number().finite() }))
+    .min(2)
+    .describe('Track vertices in native PCB mil; one line segment per consecutive pair.'),
+  layer: z.number().int().describe('Copper layer id: TOP=1, BOTTOM=2, INNER_1..30=15..44.'),
+  width: z.number().finite().positive().describe('Track width in native PCB mil.'),
+  netName: z.string().default('').describe('Net name; empty string means no net.'),
+  confirmWrite: writeConfirmField,
+});
+
+const pcbAddTrackOutputSchema = z.object({
+  success: z.boolean(),
+  primitiveId: z.string().optional(),
+  primitiveIds: z.array(z.string()).optional(),
+  createdPrimitiveIds: z.array(z.string()).optional(),
+  rolledBack: z.boolean().optional(),
+  error: z.string().optional(),
+});
+
+/** Partial-path failure: the extension reports the segments it created and its rollback. */
+function trackFailure(err: unknown) {
+  const data = isPlainRecord(err) && isPlainRecord(err.data) ? err.data : {};
+  const created = Array.isArray(data.createdIds) ? data.createdIds.filter(nonEmptyString) : [];
+  return {
+    success: false,
+    error: errorMessage(err),
+    ...(created.length > 0 ? { createdPrimitiveIds: created } : {}),
+    ...(typeof data.rolledBack === 'boolean' ? { rolledBack: data.rolledBack } : {}),
+  };
+}
+
+async function handlePcbAddTrack(ctx: ToolContext, params: unknown) {
+  const parsed = pcbAddTrackInputSchema.safeParse(params);
+  if (!parsed.success) return { success: false, error: parsed.error.message };
+  const p = parsed.data;
+  let result: unknown;
+  try {
+    result = await ctx.bridge.call<Record<string, unknown>, unknown>('pcb.addTrack', {
+      points: p.points,
+      layer: p.layer,
+      width: p.width,
+      netName: p.netName,
+    });
+  } catch (err) {
+    return trackFailure(err);
+  }
+  const ids =
+    isPlainRecord(result) && Array.isArray(result.primitiveIds) ? result.primitiveIds : [];
+  const valid = ids.filter(nonEmptyString);
+  if (valid.length !== p.points.length - 1 || valid.length !== ids.length) {
+    return {
+      success: false,
+      primitiveIds: valid,
+      error:
+        'pcb.addTrack did not return one primitive id per segment; inspect the PCB before any retry.',
+    };
+  }
+  return { success: true, primitiveId: valid[0], primitiveIds: valid };
+}
+
+const VIA_TYPE_VALUES = { through: 0, blind_buried: 1, stitching: 2 } as const;
+const VIA_TOLERANCE_MIL = 0.01;
+
+const pcbAddViaInputSchema = z
+  .object({
+    x: z.number().finite().describe('Via centre X in native PCB mil.'),
+    y: z.number().finite().describe('Via centre Y in native PCB mil.'),
+    outerDiameter: z
+      .number()
+      .finite()
+      .positive()
+      .describe('Via outer diameter in native PCB mil; must exceed holeSize.'),
+    holeSize: z.number().finite().positive().describe('Drill hole diameter in native PCB mil.'),
+    netName: z.string().default('').describe('Net name; empty string means no net.'),
+    viaType: z
+      .enum(['through', 'blind_buried', 'stitching'])
+      .default('through')
+      .describe('EPCB_PrimitiveViaType: through=0, blind_buried=1, stitching=2.'),
+    blindViaRuleName: z
+      .string()
+      .trim()
+      .min(1)
+      .optional()
+      .describe('Blind/buried via design rule name (start and end layers); only for blind_buried.'),
+    confirmWrite: writeConfirmField,
+  })
+  .refine((via) => via.outerDiameter > via.holeSize, {
+    message: 'outerDiameter must be greater than holeSize.',
+    path: ['outerDiameter'],
+  })
+  .refine((via) => (via.viaType === 'blind_buried') === (via.blindViaRuleName !== undefined), {
+    message: 'blindViaRuleName is required for blind_buried vias and not allowed otherwise.',
+    path: ['blindViaRuleName'],
+  });
+type PcbAddViaInput = z.infer<typeof pcbAddViaInputSchema>;
+
+const pcbViaReadBackSchema = z.object({
+  primitiveId: z.string(),
+  net: z.unknown().optional(),
+  x: z.unknown().optional(),
+  y: z.unknown().optional(),
+  holeDiameter: z.unknown().optional(),
+  diameter: z.unknown().optional(),
+});
+type PcbViaReadBack = z.infer<typeof pcbViaReadBackSchema>;
+
+const pcbAddViaOutputSchema = z.object({
+  success: z.boolean(),
+  primitiveId: z.string().optional(),
+  verified: z.boolean().optional(),
+  readBack: pcbViaReadBackSchema.optional(),
+  error: z.string().optional(),
+});
+
+function viaMismatches(via: PcbViaReadBack, expected: PcbAddViaInput): string[] {
+  const numeric: Array<[string, unknown, number]> = [
+    ['x', via.x, expected.x],
+    ['y', via.y, expected.y],
+    ['holeDiameter', via.holeDiameter, expected.holeSize],
+    ['diameter', via.diameter, expected.outerDiameter],
+  ];
+  const mismatches = numeric
+    .filter(
+      ([, actual, wanted]) =>
+        typeof actual !== 'number' || Math.abs(actual - wanted) > VIA_TOLERANCE_MIL,
+    )
+    .map(([field]) => field);
+  return (via.net ?? '') === expected.netName ? mismatches : [...mismatches, 'net'];
+}
+
+async function verifyCreatedVia(ctx: ToolContext, expected: PcbAddViaInput, primitiveId: string) {
+  try {
+    const projectId = await currentPcbProjectId(ctx);
+    const listed = await ctx.bridge.call<Record<string, unknown>, unknown>('pcb.listVias', {
+      projectId,
+    });
+    const items = z
+      .array(pcbViaReadBackSchema)
+      .safeParse(isPlainRecord(listed) ? listed.items : undefined);
+    if (!items.success) throw new Error('pcb.listVias returned an unexpected shape.');
+    const readBack = items.data.find((item) => item.primitiveId === primitiveId);
+    if (!readBack) {
+      return {
+        success: false,
+        primitiveId,
+        verified: false,
+        error: 'The created via was not found by pcb.listVias read-back.',
+      };
+    }
+    const mismatches = viaMismatches(readBack, expected);
+    return {
+      success: mismatches.length === 0,
+      primitiveId,
+      verified: mismatches.length === 0,
+      readBack,
+      ...(mismatches.length > 0
+        ? { error: `Via read-back mismatch: ${mismatches.join(', ')}.` }
+        : {}),
+    };
+  } catch (err) {
+    return {
+      success: false,
+      primitiveId,
+      verified: false,
+      error: `Via created but read-back failed: ${errorMessage(err)}`,
+    };
+  }
+}
+
+function viaCreateError(err: unknown): string {
+  const message = errorMessage(err);
+  return /timed?\s*out|timeout/i.test(message)
+    ? `${message}. The via write outcome is unknown; inspect easyeda_get_pcb_vias before any retry.`
+    : message;
+}
+
+async function handlePcbAddVia(ctx: ToolContext, params: unknown) {
+  const parsed = pcbAddViaInputSchema.safeParse(params);
+  if (!parsed.success) return { success: false, error: parsed.error.message };
+  const p = parsed.data;
+  let result: unknown;
+  try {
+    result = await ctx.bridge.call<Record<string, unknown>, unknown>('pcb.addVia', {
+      x: p.x,
+      y: p.y,
+      outerDiameter: p.outerDiameter,
+      holeSize: p.holeSize,
+      netName: p.netName,
+      viaType: VIA_TYPE_VALUES[p.viaType],
+      ...(p.blindViaRuleName !== undefined ? { blindViaRuleName: p.blindViaRuleName } : {}),
+    });
+  } catch (err) {
+    return { success: false, error: viaCreateError(err) };
+  }
+  const primitiveId = bridgePrimitiveId(result);
+  if (!primitiveId) return { ...createdPrimitiveResult('pcb.addVia', result), verified: false };
+  return verifyCreatedVia(ctx, p, primitiveId);
+}
+
+async function handlePcbDeletePrimitives(ctx: ToolContext, params: unknown) {
+  const p = params as { primitiveIds: string[] };
+  try {
+    const result = await ctx.bridge.call<
+      Record<string, unknown>,
+      { success?: boolean; deletedCount?: number; deleted?: string[]; notFound?: string[] }
+    >('pcb.deleteComponent', {
+      primitiveIds: p.primitiveIds,
+    });
+    const deleted = result?.deleted ?? [];
+    const allDeleted =
+      p.primitiveIds.every((id) => deleted.includes(id)) && (result?.notFound?.length ?? 0) === 0;
+    return {
+      success: result?.success === true && allDeleted,
+      deletedCount: result?.deletedCount,
+      deleted: result?.deleted,
+      notFound: result?.notFound,
+    };
+  } catch (err) {
+    return { success: false, error: errorMessage(err) };
+  }
+}
+
 function registerPcbWriteTools(
   registry: { register: (def: ToolDefinition) => void },
   _config: EnvConfig,
@@ -1046,6 +1469,7 @@ function registerPcbWriteTools(
       ),
       operations: z.array(layoutOperationSchema),
       apply_results: z.array(layoutApplyResultSchema).optional(),
+      ...layoutPlacementApplyShape,
       issues: z.array(layoutIssueSchema),
       summary: z.string(),
       error: z.string().optional(),
@@ -1097,23 +1521,15 @@ function registerPcbWriteTools(
           error: 'confirmWrite=true is required to apply grouped component placement.',
         };
       }
-      const applyResults = await applyLayoutOperations(ctx, plan.operations);
-      const failed = applyResults.some((result) => !result.success);
+      const outcome = await applyLayoutPlacementOperations(ctx, plan.operations);
       return {
-        success: !failed,
         project_id: plan.projectId,
         transaction_id: plan.transactionId,
         mode: plan.mode,
-        applied: !failed,
-        blocked: false,
         placements: plan.placements,
         operations: plan.operations,
-        apply_results: applyResults,
         issues: plan.issues,
-        summary: failed
-          ? 'Placement apply failed before all operations completed.'
-          : `Applied ${applyResults.length} placement operation(s).`,
-        error: applyResults.find((result) => !result.success)?.error,
+        ...layoutPlacementApplyFields(outcome),
       };
     },
   });
@@ -1218,47 +1634,28 @@ function registerPcbWriteTools(
 
   registry.register({
     name: 'easyeda_pcb_place_component',
-    title: 'Place component on PCB (unavailable)',
+    title: 'Place a library device or footprint on the PCB',
     description:
-      'Direct PCB component creation is unavailable because the verified EasyEDA runtime does ' +
-      'not complete PCB_PrimitiveComponent.create(). This tool fails closed. Place the part in ' +
-      'the schematic, sync to PCB, confirm the native dialog, then reposition it with ' +
-      'easyeda_pcb_modify_component.',
+      'Preview or place a library device or footprint on the active PCB (native mil, beta create ' +
+      'API). Apply needs confirmWrite, lists parts before and after, and succeeds only for one new ' +
+      'part at the requested x, y and layer. Create has hung on earlier runtimes: a timeout gets ' +
+      'one read-back and an honest outcome.',
     profile: 'full',
-    evidence: ['runtime-probe'],
+    evidence: ['pro-api-types', 'runtime-probe'],
     risk: 'high',
     confirmWrite: true,
+    confirmationPolicy: 'apply-mode',
+    sideEffect: 'design-mutation',
     group: 'pcb-write',
-    version: '2.0.0',
+    version: '3.0.0',
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
+      idempotentHint: false,
     },
-    inputSchema: z.object({
-      footprint: z.string(),
-      x: z.number(),
-      y: z.number(),
-      rotation: z.number().default(0),
-      layer: z.number().default(1),
-      confirmWrite: z
-        .literal(true)
-        .describe('Must be the literal boolean true (not the string "true") to allow this write.'),
-    }),
-    outputSchema: z.object({
-      success: z.boolean(),
-      not_available: z.boolean().optional(),
-      error: z.string().optional(),
-      remediation: z.string().optional(),
-    }),
-    handler: async () => ({
-      success: false,
-      not_available: true,
-      error: 'Direct PCB component creation is not supported by the verified EasyEDA Pro runtime.',
-      remediation:
-        'Place the component in the schematic with addIntoPcb enabled, run ' +
-        'easyeda_schematic_sync_to_pcb, confirm the native import dialog, then reposition it with ' +
-        'easyeda_pcb_modify_component.',
-    }),
+    inputSchema: pcbPlaceComponentInputSchema,
+    outputSchema: pcbPlaceComponentOutputSchema,
+    handler: (ctx: ToolContext, params: unknown) => handlePcbPlaceComponent(ctx, params),
   });
 
   registry.register({
@@ -1301,117 +1698,32 @@ function registerPcbWriteTools(
       readOnlyHint: false,
       destructiveHint: false,
     },
-    inputSchema: z.object({
-      points: z.array(z.object({ x: z.number(), y: z.number() })).min(2),
-      layer: z.number(),
-      width: z.number(),
-      netName: z.string().optional(),
-      confirmWrite: z
-        .literal(true)
-        .describe('Must be the literal boolean true (not the string "true") to allow this write.'),
-    }),
-    outputSchema: z.object({
-      success: z.boolean(),
-      primitiveId: z.string().optional(),
-      primitiveIds: z.array(z.string()).optional(),
-      error: z.string().optional(),
-    }),
-    handler: async (ctx: ToolContext, params: unknown) => {
-      const p = params as {
-        points: Array<{ x: number; y: number }>;
-        layer: number;
-        width: number;
-        netName?: string;
-      };
-      try {
-        const result = await ctx.bridge.call<
-          Record<string, unknown>,
-          { primitiveId?: string; primitiveIds?: string[] }
-        >('pcb.addTrack', {
-          points: p.points,
-          layer: p.layer,
-          width: p.width,
-          netName: p.netName,
-        });
-        return {
-          success: true,
-          primitiveId: result?.primitiveId,
-          primitiveIds: result?.primitiveIds,
-        };
-      } catch (err) {
-        return {
-          success: false,
-          error: err instanceof Error ? err.message : String(err),
-        };
-      }
-    },
+    inputSchema: pcbAddTrackInputSchema,
+    outputSchema: pcbAddTrackOutputSchema,
+    handler: (ctx: ToolContext, params: unknown) => handlePcbAddTrack(ctx, params),
   });
 
   registry.register({
     name: 'easyeda_pcb_add_via',
     title: 'Add PCB via',
     description:
-      'Place a via to connect different copper layers on the PCB board. outerDiameter/holeSize ' +
-      'are passed through to the native API unconverted (same native unit as x/y) — their ' +
-      'real-world scale was not independently verified against a known physical dimension, so ' +
-      'confirm the resulting via size visually before trusting it.',
+      'Place a through, blind/buried or stitching via to connect PCB copper layers. x, y, ' +
+      'outerDiameter and holeSize are native mil and outerDiameter must exceed holeSize. ' +
+      'blindViaRuleName is required only for blind_buried. Success requires the new via in ' +
+      'pcb.listVias read-back.',
     profile: 'full',
-    evidence: ['runtime-probe'],
+    evidence: ['pro-api-types', 'runtime-probe'],
     risk: 'high',
     confirmWrite: true,
     group: 'pcb-write',
-    version: '1.0.0',
+    version: '1.1.0',
     annotations: {
       readOnlyHint: false,
       destructiveHint: false,
     },
-    inputSchema: z.object({
-      x: z.number(),
-      y: z.number(),
-      outerDiameter: z.number(),
-      holeSize: z.number(),
-      netName: z.string().optional(),
-      confirmWrite: z
-        .literal(true)
-        .describe('Must be the literal boolean true (not the string "true") to allow this write.'),
-    }),
-    outputSchema: z.object({
-      success: z.boolean(),
-      primitiveId: z.string().optional(),
-      error: z.string().optional(),
-    }),
-    handler: async (ctx: ToolContext, params: unknown) => {
-      const p = params as {
-        x: number;
-        y: number;
-        outerDiameter: number;
-        holeSize: number;
-        netName?: string;
-      };
-      try {
-        const result = await ctx.bridge.call<
-          Record<string, unknown>,
-          { primitiveId?: string; result?: string }
-        >('pcb.addVia', {
-          x: p.x,
-          y: p.y,
-          outerDiameter: p.outerDiameter,
-          holeSize: p.holeSize,
-          netName: p.netName,
-        });
-        const data = result as { primitiveId?: string; result?: string } | string;
-        return {
-          success: true,
-          primitiveId:
-            typeof data === 'string' ? data : (data?.primitiveId ?? data?.result ?? undefined),
-        };
-      } catch (err) {
-        return {
-          success: false,
-          error: err instanceof Error ? err.message : String(err),
-        };
-      }
-    },
+    inputSchema: pcbAddViaInputSchema,
+    outputSchema: pcbAddViaOutputSchema,
+    handler: (ctx: ToolContext, params: unknown) => handlePcbAddVia(ctx, params),
   });
 
   registry.register({
@@ -1498,12 +1810,20 @@ function registerPcbWriteTools(
     },
     inputSchema: z.object({
       layer: z.number().int().describe('Layer id, e.g. 3 = Top Silkscreen, 4 = Bottom Silkscreen'),
-      x: z.number(),
-      y: z.number(),
+      x: z.number().describe('Text anchor X in native PCB mil.'),
+      y: z.number().describe('Text anchor Y in native PCB mil.'),
       text: z.string().min(1),
       fontFamily: z.string().optional(),
-      fontSize: z.number().positive().optional(),
-      lineWidth: z.number().positive().optional(),
+      fontSize: z
+        .number()
+        .positive()
+        .optional()
+        .describe('Font height in native PCB mil; defaults to 45 mil.'),
+      lineWidth: z
+        .number()
+        .positive()
+        .optional()
+        .describe('Stroke width in native PCB mil; defaults to 6 mil.'),
       alignMode: z.number().int().optional(),
       rotation: z.number().optional(),
       reverse: z.boolean().optional(),
@@ -1536,10 +1856,7 @@ function registerPcbWriteTools(
         locked?: boolean;
       };
       try {
-        const result = await ctx.bridge.call<
-          Record<string, unknown>,
-          { primitiveId?: string; result?: string }
-        >('pcb.addText', {
+        const result = await ctx.bridge.call<Record<string, unknown>, unknown>('pcb.addText', {
           layer: p.layer,
           x: p.x,
           y: p.y,
@@ -1554,17 +1871,9 @@ function registerPcbWriteTools(
           mirror: p.mirror,
           locked: p.locked,
         });
-        const data = result as { primitiveId?: string; result?: string } | string;
-        return {
-          success: true,
-          primitiveId:
-            typeof data === 'string' ? data : (data?.primitiveId ?? data?.result ?? undefined),
-        };
+        return createdPrimitiveResult('pcb.addText', result);
       } catch (err) {
-        return {
-          success: false,
-          error: err instanceof Error ? err.message : String(err),
-        };
+        return { success: false, error: errorMessage(err) };
       }
     },
   });
@@ -1588,11 +1897,15 @@ function registerPcbWriteTools(
     },
     inputSchema: z.object({
       layer: z.number().int().describe('Layer id, e.g. 3 = Top Silkscreen, 4 = Bottom Silkscreen'),
-      startX: z.number(),
-      startY: z.number(),
-      endX: z.number(),
-      endY: z.number(),
-      lineWidth: z.number().positive().optional(),
+      startX: z.number().describe('Line start X in native PCB mil.'),
+      startY: z.number().describe('Line start Y in native PCB mil.'),
+      endX: z.number().describe('Line end X in native PCB mil.'),
+      endY: z.number().describe('Line end Y in native PCB mil.'),
+      lineWidth: z
+        .number()
+        .positive()
+        .optional()
+        .describe('Line width in native PCB mil; defaults to 8 mil (about 0.2 mm).'),
       confirmWrite: z
         .literal(true)
         .describe('Must be the literal boolean true (not the string "true") to allow this write.'),
@@ -1612,28 +1925,20 @@ function registerPcbWriteTools(
         lineWidth?: number;
       };
       try {
-        const result = await ctx.bridge.call<
-          Record<string, unknown>,
-          { primitiveId?: string; result?: string }
-        >('pcb.addSilkscreenLine', {
-          layer: p.layer,
-          startX: p.startX,
-          startY: p.startY,
-          endX: p.endX,
-          endY: p.endY,
-          lineWidth: p.lineWidth,
-        });
-        const data = result as { primitiveId?: string; result?: string } | string;
-        return {
-          success: true,
-          primitiveId:
-            typeof data === 'string' ? data : (data?.primitiveId ?? data?.result ?? undefined),
-        };
+        const result = await ctx.bridge.call<Record<string, unknown>, unknown>(
+          'pcb.addSilkscreenLine',
+          {
+            layer: p.layer,
+            startX: p.startX,
+            startY: p.startY,
+            endX: p.endX,
+            endY: p.endY,
+            lineWidth: p.lineWidth,
+          },
+        );
+        return createdPrimitiveResult('pcb.addSilkscreenLine', result);
       } catch (err) {
-        return {
-          success: false,
-          error: err instanceof Error ? err.message : String(err),
-        };
+        return { success: false, error: errorMessage(err) };
       }
     },
   });
@@ -1642,9 +1947,9 @@ function registerPcbWriteTools(
     name: 'easyeda_pcb_delete_component',
     title: 'Delete PCB primitives',
     description:
-      'Delete components, tracks, vias, or other PCB primitives by ID. Checks each id against ' +
-      'every deletable PCB class instead of assuming component, since PCB_PrimitiveComponent.' +
-      'delete() reports success for ids it does not own without deleting them.',
+      'Delete components, tracks, vias, or other PCB primitives by ID. Each id is routed to the ' +
+      'PCB class that owns it and counts as deleted only when the native delete returns true and ' +
+      'a fresh id list no longer contains it.',
     profile: 'full',
     evidence: ['runtime-probe'],
     risk: 'high',
@@ -1668,28 +1973,7 @@ function registerPcbWriteTools(
       notFound: z.array(z.string()).optional(),
       error: z.string().optional(),
     }),
-    handler: async (ctx: ToolContext, params: unknown) => {
-      const p = params as { primitiveIds: string[] };
-      try {
-        const result = await ctx.bridge.call<
-          Record<string, unknown>,
-          { success?: boolean; deletedCount?: number; deleted?: string[]; notFound?: string[] }
-        >('pcb.deleteComponent', {
-          primitiveIds: p.primitiveIds,
-        });
-        return {
-          success: result?.success ?? false,
-          deletedCount: result?.deletedCount,
-          deleted: result?.deleted,
-          notFound: result?.notFound,
-        };
-      } catch (err) {
-        return {
-          success: false,
-          error: err instanceof Error ? err.message : String(err),
-        };
-      }
-    },
+    handler: (ctx: ToolContext, params: unknown) => handlePcbDeletePrimitives(ctx, params),
   });
 
   const pcbComponentStateSchema = z.object({

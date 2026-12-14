@@ -716,19 +716,23 @@ describe('PCB read operations', () => {
   });
 });
 
+/** Native class double whose id list really shrinks when delete reports success. */
+function nativeClass(ids: string[], deleteResult: unknown = true) {
+  const owned = new Set(ids);
+  const remove = vi.fn(async (targets: string[]) => {
+    if (deleteResult === true) for (const id of targets) owned.delete(id);
+    return deleteResult;
+  });
+  return { getAllPrimitiveId: vi.fn(async () => [...owned]), delete: remove };
+}
+
 describe('PCB primitive deletion routing', () => {
   it('routes each id only to the class that reports ownership and deduplicates input', async () => {
-    const componentDelete = vi.fn(async () => true);
-    const viaDelete = vi.fn(async () => true);
+    const component = nativeClass(['component-1']);
+    const via = nativeClass(['via-1']);
     const { operations } = makeOperations({
-      PCB_PrimitiveComponent: {
-        getAllPrimitiveId: async () => ['component-1'],
-        delete: componentDelete,
-      },
-      PCB_PrimitiveVia: {
-        getAllPrimitiveId: async () => ['via-1'],
-        delete: viaDelete,
-      },
+      PCB_PrimitiveComponent: component,
+      PCB_PrimitiveVia: via,
     });
 
     await expect(
@@ -737,8 +741,8 @@ describe('PCB primitive deletion routing', () => {
       deleted: ['component-1', 'via-1'],
       notFound: [],
     });
-    expect(componentDelete).toHaveBeenCalledWith(['component-1']);
-    expect(viaDelete).toHaveBeenCalledWith(['via-1']);
+    expect(component.delete).toHaveBeenCalledWith(['component-1']);
+    expect(via.delete).toHaveBeenCalledWith(['via-1']);
   });
 
   it('treats null or non-matching ownership results as not found', async () => {
@@ -805,13 +809,36 @@ describe('PCB primitive deletion routing', () => {
     );
   });
 
+  it('does not report a delete when the native delete returns false', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const via = nativeClass(['via-1'], false);
+    const { operations } = makeOperations({ PCB_PrimitiveVia: via });
+
+    await expect(operations.deletePrimitives(['via-1'])).resolves.toEqual({
+      deleted: [],
+      notFound: ['via-1'],
+    });
+    expect(via.delete).toHaveBeenCalledWith(['via-1']);
+  });
+
+  it('does not report a delete when the id still exists after native delete returns true', async () => {
+    const { operations } = makeOperations({
+      PCB_PrimitiveLine: {
+        getAllPrimitiveId: async () => ['line-1', 'line-2'],
+        delete: async () => true,
+      },
+    });
+
+    await expect(operations.deletePrimitives(['line-1', 'line-2'])).resolves.toEqual({
+      deleted: [],
+      notFound: ['line-1', 'line-2'],
+    });
+  });
+
   it('skips incomplete classes and stops checking once every id is deleted', async () => {
     const laterMembership = vi.fn(async () => ['component-1']);
     const { operations } = makeOperations({
-      PCB_PrimitiveComponent: {
-        getAllPrimitiveId: async () => ['component-1'],
-        delete: async () => true,
-      },
+      PCB_PrimitiveComponent: nativeClass(['component-1']),
       PCB_PrimitiveVia: { getAllPrimitiveId: async () => ['component-1'] },
       PCB_PrimitiveLine: {
         getAllPrimitiveId: laterMembership,

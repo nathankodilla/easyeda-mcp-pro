@@ -5,7 +5,9 @@ import { type ToolDefinition, type ToolContext } from './types.js';
 import { type EnvConfig } from '../config/env.js';
 import { planFloorplan, type FloorplanInput } from '../pcb-layout/floorplan.js';
 import {
-  applyLayoutOperations,
+  applyLayoutPlacementOperations,
+  layoutPlacementApplyFields,
+  layoutPlacementApplyShape,
   layoutIssueSchema,
   layoutOperationSchema,
   layoutApplyResultSchema,
@@ -97,6 +99,7 @@ function registerFloorplanTool(registry: { register: (def: ToolDefinition) => vo
       ),
       operations: z.array(layoutOperationSchema),
       apply_results: z.array(layoutApplyResultSchema).optional(),
+      ...layoutPlacementApplyShape,
       issues: z.array(layoutIssueSchema),
       floorplan_notes: z.array(z.string()),
       summary: z.string(),
@@ -174,19 +177,8 @@ function registerFloorplanTool(registry: { register: (def: ToolDefinition) => vo
         };
       }
 
-      const applyResults = await applyLayoutOperations(ctx, plan.operations);
-      const failed = applyResults.some((result) => !result.success);
-      return {
-        ...base,
-        success: !failed,
-        applied: !failed,
-        blocked: false,
-        apply_results: applyResults,
-        summary: failed
-          ? 'Floorplan apply failed before all operations completed.'
-          : `Applied ${applyResults.length} placement operation(s).`,
-        error: applyResults.find((result) => !result.success)?.error,
-      };
+      const outcome = await applyLayoutPlacementOperations(ctx, plan.operations);
+      return { ...base, ...layoutPlacementApplyFields(outcome) };
     },
   });
 }
