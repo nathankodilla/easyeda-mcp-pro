@@ -219,6 +219,38 @@ async function beginGroup(
   return { mechanism: 'command-group', groupId };
 }
 
+/**
+ * Reserve the PCB synchronously (before the first await) as an internal open group, so a
+ * concurrent writer that checked after this point gets COMMAND_GROUP_BUSY instead of racing
+ * to a second native begin. beginGroup replaces the reservation (recordBegin/markDangling);
+ * a refusal or a missing begin API releases it.
+ */
+async function beginReserved(
+  ctx: ToolContext,
+  name: string,
+  opts: PcbCommandGroupOptions,
+): Promise<BeginResult> {
+  const reservation: TrackedCommandGroup = {
+    pcbUuid: opts.pcbUuid,
+    name,
+    owner: 'internal',
+    state: 'open',
+    openedAt: Date.now(),
+  };
+  groups.set(opts.pcbUuid, reservation);
+  const release = () => {
+    if (groups.get(opts.pcbUuid) === reservation) groups.delete(opts.pcbUuid);
+  };
+  try {
+    const begin = await beginGroup(ctx, name, opts);
+    if (begin.mechanism === 'none') release();
+    return begin;
+  } catch (err) {
+    release();
+    throw err;
+  }
+}
+
 function beginStateUnknown(
   name: string,
   opts: PcbCommandGroupOptions,
@@ -456,7 +488,7 @@ export async function runInPcbCommandGroup<T>(
     );
   }
   if (tracked) return runInExternalGroup(opts.pcbUuid, tracked, fn);
-  const begin = await beginGroup(ctx, name, opts);
+  const begin = await beginReserved(ctx, name, opts);
   if (begin.mechanism === 'none') return runUngrouped(fn);
   const { handle, rollbackReason } = makeHandle(begin);
   let result: T;

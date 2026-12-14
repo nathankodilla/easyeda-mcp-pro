@@ -3,7 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { ToolRegistry, handleRegisteredToolCall } from '../../../src/tools/registry.js';
+import {
+  ToolRegistry,
+  handleRegisteredToolCall,
+  remoteRiskForTool,
+} from '../../../src/tools/registry.js';
 import { registerPcbEditTools } from '../../../src/tools/L1_pcb_edit.js';
 import { registerPcbCommandGroupTools } from '../../../src/tools/L1_pcb_command_group.js';
 import {
@@ -49,7 +53,7 @@ describe('PCB edit tools', () => {
         easyeda_pcb_add_fill: { risk: 'medium', destructive: false },
         easyeda_pcb_manage_pad_pair_group: { risk: 'medium', destructive: true },
         easyeda_pcb_import_netlist: { risk: 'high', destructive: true },
-        easyeda_pcb_command_group: { risk: 'medium', destructive: true },
+        easyeda_pcb_command_group: { risk: 'high', destructive: true },
       };
       for (const [name, meta] of Object.entries(expected)) {
         const tool = registry.get(name);
@@ -68,6 +72,15 @@ describe('PCB edit tools', () => {
           'expectedPcbUuid',
         );
       }
+    });
+
+    it('classifies easyeda_pcb_command_group as remote destructive (rollback/undo discard edits)', () => {
+      const tool = registry.get('easyeda_pcb_command_group')!;
+      expect(tool.risk).toBe('high');
+      expect(tool.annotations.destructiveHint).toBe(true);
+      expect(tool.group).not.toBe('export');
+      expect(tool.sideEffect).not.toBe('artifact-write');
+      expect(remoteRiskForTool(tool)).toBe('destructive');
     });
 
     it('gates apply on confirmWrite through the registry and lets preview run', async () => {
@@ -362,6 +375,14 @@ describe('PCB edit tools', () => {
       expect(out).toMatchObject({ writeOutcome: 'unknown' });
       expect(pcb.paths().filter((p) => p === 'PCB_PrimitiveLine.delete')).toHaveLength(1);
     });
+
+    it('reads back exactly one inventory call after a delete timeout (F8)', async () => {
+      pcb.faults.set('PCB_PrimitiveLine.delete', 'timeout');
+      await run(name, { ...APPLY, ...del(['line-1']) });
+      const paths = pcb.paths();
+      const afterWrite = paths.slice(paths.indexOf('PCB_PrimitiveLine.delete') + 1);
+      expect(afterWrite).toEqual(['PCB_PrimitiveLine.getAllPrimitiveId']);
+    });
   });
 
   describe('easyeda_pcb_add_pad', () => {
@@ -512,6 +533,15 @@ describe('PCB edit tools', () => {
       ]);
     });
 
+    it('rejects a nested multi-contour polygon at the schema (IPCB_Polygon only, F7)', () => {
+      const schema = registry.get('easyeda_pcb_add_fill')!.inputSchema;
+      const nested = [
+        ['R', 0, 0, 10, 10, 0, 0],
+        ['R', 2, -2, 2, 2, 0, 0],
+      ];
+      expect(schema.safeParse({ layer: 1, polygon: nested }).success).toBe(false);
+    });
+
     it('rejects a non-fill layer at the schema', () => {
       const schema = registry.get('easyeda_pcb_add_fill')!.inputSchema;
       expect(schema.safeParse({ layer: 11, polygon: ['R', 0, 0, 1, 1, 0, 0] }).success).toBe(false);
@@ -637,6 +667,15 @@ describe('PCB edit tools', () => {
       pcb.faults.set('PCB_Net.setNetlist', 'timeout');
       const out = await run(name, { ...APPLY, netlist: 'GND: R1.1\n' });
       expect(out).toMatchObject({ writeOutcome: 'unknown' });
+    });
+
+    it('reads back exactly one call after a setNetlist timeout (F8)', async () => {
+      pcb.faults.set('PCB_Net.setNetlist', 'timeout');
+      const out = await run(name, { ...APPLY, netlist: 'GND: R1.1\n' });
+      const paths = pcb.paths();
+      const afterWrite = paths.slice(paths.indexOf('PCB_Net.setNetlist') + 1);
+      expect(afterWrite).toEqual(['PCB_Net.getAllNetsName']);
+      expect(out.readBack).toMatchObject({ afterNetCount: expect.any(Number) });
     });
   });
 

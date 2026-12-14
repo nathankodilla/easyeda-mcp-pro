@@ -44,6 +44,7 @@ import { createLibraryEditorOperations } from './library-editor-operations.js';
 import { createModel3dUploadOperations } from './model3d-upload-operations.js';
 import { createPcbImageOperations } from './pcb-image-operations.js';
 import { createPcbPourOperations } from './pcb-pour-operations.js';
+import { createCopperWriteLatch } from './copper-write-latch.js';
 import { createStagedFileStore } from './staged-file-store.js';
 import { createSysCompareOperations } from './sys-compare-operations.js';
 import { createSysFileOperations } from './sys-file-operations.js';
@@ -2108,11 +2109,15 @@ export function createDispatcher(toolkit: DispatcherToolkit): Dispatcher {
     createBridgeError: newBridgeError,
     readProjectScoped: pcbReadOperations.readProjectScoped,
   });
+  // One copper-write latch for this dispatcher: legacy pcb.rebuildCopper, pcb.rebuildPours
+  // and pcb.addPour must never interleave or retry after an unverified native copper write.
+  const copperWriteLatch = createCopperWriteLatch();
   pcbMutationOperations = createPcbMutationOperations({
     callFirst,
     readFirstPath,
     requireActivePcbContext: () => boardInspection.requireActivePcbContext(),
     deletePrimitives: (ids) => pcbReadOperations.deletePrimitives(ids),
+    copperWriteLatch,
   });
   pcbWriteOperations = createPcbWriteOperations({
     callFirst,
@@ -2219,6 +2224,7 @@ export function createDispatcher(toolkit: DispatcherToolkit): Dispatcher {
       extractPrimitiveId,
       requireActivePcbContext: () => boardInspection.requireActivePcbContext(),
       isRecord,
+      copperWriteLatch,
     }),
     pcbImageOperations: createPcbImageOperations({
       callFirst,

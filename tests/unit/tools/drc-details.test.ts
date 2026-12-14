@@ -122,7 +122,7 @@ describe('easyeda_drc_details', () => {
       totalCount: 3,
       returned: 2,
       hasMore: true,
-      units: 'mil',
+      units: { position: 'mil', minDistance: 'unspecified', clearance: 'unspecified' },
       groups: [{ name: 'Spacing', count: 3 }],
     });
     expect((out.violations as Json[])[0]).toMatchObject({

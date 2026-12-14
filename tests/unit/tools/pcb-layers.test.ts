@@ -405,6 +405,21 @@ describe('PCB layer tools (stream F)', () => {
       expect(out).toMatchObject({ writeOutcome: 'applied', verified: true });
       expect(pcb.layers.some((l) => l.id === 71)).toBe(false);
     });
+
+    it('reads back with one layer-list call, never re-running the primitive inventory (F8)', async () => {
+      const out = await layerTool({
+        action: 'remove_custom',
+        layer: 71,
+        acknowledgeLayerLoss: true,
+        ...apply,
+      });
+      const methods = pcb.calls.map((c) => (c.params?.path as string | undefined) ?? c.method);
+      const afterWrite = methods.slice(methods.indexOf('PCB_Layer.removeLayer') + 1);
+      expect(afterWrite).toEqual(['PCB_Layer.getAllLayers']);
+      expect((out.readBack as Json).after).toMatchObject({
+        primitivesOnLayer: { notReRead: expect.any(String) },
+      });
+    });
   });
 
   describe('set_net_color', () => {

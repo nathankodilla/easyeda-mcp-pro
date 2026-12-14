@@ -124,6 +124,14 @@ export const polygonInputSchema = z
   .union([polygonSourceSchema, z.array(polygonSourceSchema).min(1).max(64)])
   .describe('One polygon source array, or an array of source arrays for a multi-contour polygon.');
 export type PolygonInput = z.infer<typeof polygonInputSchema>;
+/**
+ * Region/pour/fill create and modify accept only IPCB_Polygon (d.ts 26861/29715/30211 and
+ * the complexPolygon modify fields 26813/29654/30163): one contour, never a nested source.
+ */
+export const singlePolygonInputSchema = polygonSourceSchema.describe(
+  'One polygon source array in mil (single contour; IPCB_Polygon). Multi-contour sources ' +
+    'are rejected: the native API accepts only IPCB_Polygon here.',
+);
 
 const corner = z
   .number()
@@ -297,7 +305,7 @@ export const PRIMITIVE_PROPERTY_SCHEMAS = {
   region: z
     .strictObject({
       layer: layerField(isRegionLayer, 'TOP 1, BOTTOM 2, INNER 15-44 or MULTI 12').optional(),
-      complexPolygon: polygonInputSchema.optional(),
+      complexPolygon: singlePolygonInputSchema.optional(),
       ruleType: z
         .array(
           z.union([
@@ -322,7 +330,7 @@ export const PRIMITIVE_PROPERTY_SCHEMAS = {
     .strictObject({
       net: netField.optional(),
       layer: layerField(isCopperLayer, 'a copper layer id').optional(),
-      complexPolygon: polygonInputSchema.optional(),
+      complexPolygon: singlePolygonInputSchema.optional(),
       pourFillMethod: z.enum(['45grid', '90grid', 'solid']).optional(),
       preserveSilos: z.boolean().optional(),
       pourName: z.string().max(200).optional(),
@@ -334,7 +342,7 @@ export const PRIMITIVE_PROPERTY_SCHEMAS = {
   fill: z
     .strictObject({
       layer: layerField(isFillLayer, 'a TPCB_LayersOfFill id').optional(),
-      complexPolygon: polygonInputSchema.optional(),
+      complexPolygon: singlePolygonInputSchema.optional(),
       net: netField.optional(),
       fillMode: z
         .literal(0)
@@ -418,9 +426,16 @@ function isNestedSource(source: PolygonInput | readonly unknown[]): boolean {
   return Array.isArray(source[0]);
 }
 
-/** api.call tagged polygon argument: the extension builds the IPCB_Polygon natively. */
+/**
+ * api.call tagged polygon argument: the extension builds the IPCB_Polygon natively. Every
+ * caller (region/pour/fill/polyline) takes IPCB_Polygon only, so a nested multi-contour
+ * source is refused rather than sent as IPCB_ComplexPolygon.
+ */
 export function taggedPolygon(source: PolygonInput | readonly unknown[]): Record<string, unknown> {
-  return isNestedSource(source) ? { $complexPolygon: source } : { $polygon: source };
+  if (isNestedSource(source)) {
+    throw new Error('Multi-contour polygon sources are not accepted: native expects IPCB_Polygon.');
+  }
+  return { $polygon: source };
 }
 
 const PAD_SHAPE_TUPLES: {
@@ -643,13 +658,20 @@ const EMPTY_STRING_KEYS = new Set(['net', 'regionName', 'pourName']);
 
 type RestoreValue = { ok: true; value: unknown } | { ok: false };
 
+/** A flat source, or the only contour of a one-element nested source; else undefined. */
+function singleContour(source: unknown[] | undefined): unknown[] | undefined {
+  if (!source || !isNestedSource(source)) return source;
+  return source.length === 1 && Array.isArray(source[0]) ? (source[0] as unknown[]) : undefined;
+}
+
 function isUnreadableMarker(value: unknown): boolean {
   return typeof value === 'string' && (value.startsWith('ERROR:') || value === '[MaxDepth]');
 }
 
 function restoreValue(key: string, value: unknown): RestoreValue {
   if (POLYGON_KEYS.has(key)) {
-    const source = polygonSourceOf(value);
+    const source = singleContour(polygonSourceOf(value));
+    // A multi-contour before-state cannot be restored through an IPCB_Polygon argument.
     return source ? { ok: true, value: taggedPolygon(source) } : { ok: false };
   }
   if (value === null || value === undefined) {

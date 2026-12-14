@@ -1,4 +1,5 @@
 import type { ApiRuntime } from './api-runtime.js';
+import { createCopperWriteLatch, type CopperWriteLatch } from './copper-write-latch.js';
 import { snapshotNativeZoneSources, type ZoneInventory } from './zone-create-evidence.js';
 
 export interface PcbMutationOperationDependencies {
@@ -10,6 +11,8 @@ export interface PcbMutationOperationDependencies {
     notFound: string[];
     failed: string[];
   }>;
+  /** Dispatcher-shared copper-write latch (also held by pcb.rebuildPours / pcb.addPour). */
+  copperWriteLatch?: CopperWriteLatch;
 }
 
 const PCB_COMPONENT_TRANSFORM_FIELDS = new Set(['layer', 'x', 'y', 'rotation', 'primitiveLock']);
@@ -983,27 +986,28 @@ export function createPcbMutationOperations({
   readFirstPath,
   requireActivePcbContext,
   deletePrimitives,
+  copperWriteLatch,
 }: PcbMutationOperationDependencies): PcbMutationOperations {
-  // The dispatcher owns one operation instance. Do not interleave multiple
-  // asynchronous native rebuilds; timeouts may leave the first invocation running.
-  let rebuildInProgress = false;
-  // A failed/ambiguous native write may still be active after a bridge timeout.
-  // Never retry against the same dispatcher without independent reconciliation.
-  let rebuildRequiresReconciliation = false;
+  // The dispatcher owns one latch shared by every copper write (this legacy rebuild,
+  // pcb.rebuildPours, pcb.addPour). Do not interleave asynchronous native copper writes;
+  // timeouts may leave the first invocation running. A failed/ambiguous native write may
+  // still be active after a bridge timeout: never retry against the same dispatcher
+  // without independent reconciliation.
+  const latch = copperWriteLatch ?? createCopperWriteLatch();
   async function rebuildCopper(params: Record<string, unknown>): Promise<CopperRebuildResult> {
-    if (rebuildInProgress) {
+    if (latch.inProgress) {
       throw new Error(
         'A PCB copper rebuild is already in progress. Inspect its result before retrying.',
       );
     }
-    if (rebuildRequiresReconciliation) {
+    if (latch.requiresReconciliation) {
       throw new Error(
         'A previous native PCB copper rebuild ended without complete verification. ' +
           'Inspect and reconcile the PCB independently before reconnecting; ' +
           'reconnecting alone does not prove rollback. No copper was rebuilt.',
       );
     }
-    rebuildInProgress = true;
+    latch.inProgress = true;
     try {
       await requireActivePcbContext();
 
@@ -1026,7 +1030,7 @@ export function createPcbMutationOperations({
       const attempts = await executeCopperRebuilds(targets, initialFocus, readFirstPath);
       // Fail closed after any native invocation until its post-write evidence is
       // fully verified. A timeout/error is not evidence the native write stopped.
-      rebuildRequiresReconciliation = nativeAttemptCount(attempts) > 0;
+      latch.requiresReconciliation = nativeAttemptCount(attempts) > 0;
 
       let postReadback: unknown[];
       try {
@@ -1050,11 +1054,11 @@ export function createPcbMutationOperations({
           (item) => item.verified && (item.status === 'rebuilt' || item.status === 'no-copper'),
         )
       ) {
-        rebuildRequiresReconciliation = false;
+        latch.requiresReconciliation = false;
       }
       return result;
     } finally {
-      rebuildInProgress = false;
+      latch.inProgress = false;
     }
   }
 

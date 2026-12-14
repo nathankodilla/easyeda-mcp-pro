@@ -339,6 +339,29 @@ describe('runInPcbCommandGroup', () => {
     expect(getOpenGroup(PCB)).toMatchObject({ state: 'dangling' });
   });
 
+  it('reserves the PCB before awaiting begin so a concurrent writer is refused (F9)', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const begin = vi.fn(async () => {
+      await gate;
+      return { groupId: 'g1' };
+    });
+    const { ctx } = fakeContext({
+      [PCB_COMMAND_GROUP_PATHS.begin]: begin,
+      [PCB_COMMAND_GROUP_PATHS.commit]: () => true,
+    });
+    const first = runInPcbCommandGroup(ctx, 'first', OPTS, async () => 'one');
+    const second = await caught(runInPcbCommandGroup(ctx, 'second', OPTS, vi.fn()));
+    expect(second.code).toBe('COMMAND_GROUP_BUSY');
+    expect(second.writeOutcome).toBe('not_attempted');
+    release();
+    await expect(first).resolves.toMatchObject({ result: 'one', groupId: 'g1' });
+    expect(begin).toHaveBeenCalledTimes(1);
+    expect(getOpenGroup(PCB)).toBeUndefined();
+  });
+
   it('refuses to run while a dangling group exists or another writer owns the group', async () => {
     const { ctx, call } = fakeContext({});
     markDangling(PCB, 'earlier timeout', { name: 'pour', owner: 'internal' });

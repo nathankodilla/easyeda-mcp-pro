@@ -324,3 +324,31 @@ export function proposeRuleDocument(request: RuleEditRequest): unknown {
     ? applyMergePatch(request.baseline, request.patch)
     : cloneJson(request.replace);
 }
+
+/** Upper bounds for a caller-supplied patch/replace document. */
+export const MAX_RULE_EDIT_BYTES = 1024 * 1024;
+export const MAX_RULE_EDIT_DEPTH = 32;
+
+/** True when `value` nests deeper than `maxDepth` containers (stops early, no full walk). */
+function exceedsDepth(value: unknown, maxDepth: number, depth = 0): boolean {
+  if (typeof value !== 'object' || value === null) return false;
+  if (depth >= maxDepth) return true;
+  const children = Array.isArray(value) ? value : Object.values(value);
+  return children.some((child) => exceedsDepth(child, maxDepth, depth + 1));
+}
+
+/**
+ * Size bound for a caller-supplied rule edit document: at most MAX_RULE_EDIT_DEPTH nested
+ * containers and MAX_RULE_EDIT_BYTES of serialised UTF-8 JSON. Depth is checked first so
+ * an adversarially deep value never reaches JSON.stringify.
+ */
+export function ruleEditSizeProblem(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (exceedsDepth(value, MAX_RULE_EDIT_DEPTH)) {
+    return `EDIT_TOO_DEEP: nesting exceeds ${MAX_RULE_EDIT_DEPTH} levels.`;
+  }
+  const bytes = Buffer.byteLength(JSON.stringify(value) ?? '', 'utf8');
+  return bytes > MAX_RULE_EDIT_BYTES
+    ? `EDIT_TOO_LARGE: ${bytes} bytes exceeds ${MAX_RULE_EDIT_BYTES} bytes serialised.`
+    : undefined;
+}

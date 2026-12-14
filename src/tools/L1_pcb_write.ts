@@ -209,14 +209,21 @@ async function rebuildCopperByInstance(
   }
 }
 
-function classRebuildItem(item: Record<string, unknown>, complete: boolean): PcbRebuildCopperItem {
-  const status = item.status === 'rebuilt' || item.status === 'no-copper' ? item.status : null;
+function classRebuildStatus(item: Record<string, unknown>): PcbRebuildCopperItem['status'] {
+  if (item.status === 'rebuilt' || item.status === 'no-copper' || item.status === 'error') {
+    return item.status;
+  }
+  return 'readback-missing';
+}
+
+function classRebuildItem(item: Record<string, unknown>, verified: boolean): PcbRebuildCopperItem {
+  const status = classRebuildStatus(item);
   const pouredIds = Array.isArray(item.pouredIds) ? item.pouredIds : [];
   return {
     pourId: typeof item.pourId === 'string' ? item.pourId : '',
     pouredId: typeof pouredIds[0] === 'string' ? pouredIds[0] : null,
-    status: status ?? 'readback-missing',
-    verified: complete && status !== null,
+    status,
+    verified: verified && (status === 'rebuilt' || status === 'no-copper'),
   };
 }
 
@@ -225,7 +232,8 @@ function fromClassRebuild(
   out: PcbRebuildPoursOutput,
   strategy: 'ids' | 'layer',
 ): PcbRebuildCopperOutput {
-  const results = (out.results ?? []).map((item) => classRebuildItem(item, out.complete === true));
+  // Items are verified only when the class rebuild itself was applied and verified.
+  const results = (out.results ?? []).map((item) => classRebuildItem(item, out.verified));
   const count = (status: PcbRebuildCopperItem['status']) =>
     results.filter((item) => item.status === status).length;
   return {

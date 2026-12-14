@@ -28,6 +28,7 @@ import {
   diffJson,
   findTruncationMarkers,
   proposeRuleDocument,
+  ruleEditSizeProblem,
   sha256Json,
   unwrapRuleConfiguration,
   type RuleDocumentKind,
@@ -37,6 +38,8 @@ import {
 
 /** api.call result depth for rule documents (extension maximum). */
 const RULE_READ_DEPTH = 16;
+/** getAllRuleConfigurations is read for names only: array → configuration → name. */
+const RULE_NAMES_DEPTH = 3;
 const RULE_WRITE_TIMEOUT_MS = 30_000;
 /** Proposed documents up to this size are echoed in full in the result. */
 const MAX_ECHO_BYTES = 64 * 1024;
@@ -88,6 +91,12 @@ const RULE_TARGETS: Record<RuleTarget, TargetSpec> = {
 
 // ── schemas ─────────────────────────────────────────────────────────────────
 
+/** patch/replace are caller JSON: bound depth and serialised size before any processing. */
+function boundedEditDocument(value: unknown, ctx: z.RefinementCtx): void {
+  const problem = ruleEditSizeProblem(value);
+  if (problem) ctx.addIssue({ code: 'custom', message: problem });
+}
+
 const inputSchema = z.object({
   mode: z
     .enum(['preview', 'apply'])
@@ -101,12 +110,14 @@ const inputSchema = z.object({
   patch: z
     .unknown()
     .optional()
+    .superRefine(boundedEditDocument)
     .describe(
       'RFC 7396 JSON merge patch applied to the current document (null deletes a key, arrays are replaced whole). Exactly one of patch or replace.',
     ),
   replace: z
     .unknown()
     .optional()
+    .superRefine(boundedEditDocument)
     .describe(
       'Complete replacement document of the same JSON type. Exactly one of patch or replace.',
     ),
@@ -193,6 +204,8 @@ interface WriteLocation {
   read: (ctx: ToolContext) => Promise<unknown>;
   write: (ctx: ToolContext, doc: unknown) => Promise<unknown>;
   restore: (ctx: ToolContext) => Promise<unknown>;
+  /** Why compensation must not run (undefined = allowed); `acknowledged` = write returned true. */
+  restoreRefusal: (acknowledged: boolean) => string | undefined;
 }
 
 interface EditContext {
@@ -204,6 +217,8 @@ interface EditContext {
   proposed: unknown;
   location: WriteLocation;
   saveAs?: { name: string; existed: boolean; allowOverwrite: boolean };
+  /** Problem proving the saveAs name absent (getAllRuleConfigurations), if any. */
+  saveAsAbsenceProblem?: string;
 }
 
 function opts(pinned: PinnedTargetDocument, timeoutMs?: number) {
@@ -245,7 +260,28 @@ function targetLocation(
     read: async (ctx) => (await readTargetDocument(ctx, spec, pinned)).document,
     write: (ctx, doc) => callNative(ctx, spec.setter, [doc], opts(pinned, RULE_WRITE_TIMEOUT_MS)),
     restore: (ctx) => callNative(ctx, spec.setter, [baseline], opts(pinned, RULE_WRITE_TIMEOUT_MS)),
+    restoreRefusal: () => undefined,
   };
+}
+
+/**
+ * Restoring a named configuration is only safe after OUR save was acknowledged: a rejected
+ * save may have left someone else's configuration under the name. Deleting is only safe
+ * when the name was proven absent from the full configuration list beforehand.
+ */
+function namedRestoreRefusal(
+  name: string,
+  before: unknown,
+  absenceProven: boolean,
+  acknowledged: boolean,
+): string | undefined {
+  if (!acknowledged) {
+    return `RESTORE_SKIPPED: the save of "${name}" was not acknowledged; a named configuration is never compensated after a rejected write.`;
+  }
+  if (before === undefined && !absenceProven) {
+    return `RESTORE_SKIPPED: "${name}" was not proven absent before the save; it is never deleted.`;
+  }
+  return undefined;
 }
 
 function namedLocation(
@@ -253,6 +289,7 @@ function namedLocation(
   allowOverwrite: boolean,
   pinned: PinnedTargetDocument,
   before: unknown,
+  absenceProven: boolean,
 ): WriteLocation {
   const save = (ctx: ToolContext, doc: unknown, overwrite: boolean) =>
     callNative(
@@ -275,6 +312,8 @@ function namedLocation(
             opts(pinned, RULE_WRITE_TIMEOUT_MS),
           )
         : save(ctx, before, true),
+    restoreRefusal: (acknowledged) =>
+      namedRestoreRefusal(name, before, absenceProven, acknowledged),
   };
 }
 
@@ -373,6 +412,7 @@ function documentProblems(edit: EditContext): string[] {
 
 function saveAsProblems(edit: EditContext): string[] {
   const saveAs = edit.saveAs;
+  if (edit.saveAsAbsenceProblem) return [edit.saveAsAbsenceProblem];
   if (!saveAs?.existed) return [];
   if (!saveAs.allowOverwrite) {
     return [
@@ -418,12 +458,57 @@ async function attachSaveAs(
   saveAs: NonNullable<RulesEditInput['saveAs']>,
 ): Promise<void> {
   const before = await readNamedConfiguration(ctx, saveAs.name, edit.pinned);
+  // getRuleConfiguration(name) === undefined alone is no proof of absence (d.ts 12536):
+  // confirm against the full name list (system configurations included) before saving.
+  const absenceProblem =
+    before === undefined ? await absenceProblemFor(ctx, saveAs.name, edit.pinned) : undefined;
   edit.saveAs = {
     name: saveAs.name,
     existed: before !== undefined,
     allowOverwrite: saveAs.allowOverwrite,
   };
-  edit.location = namedLocation(saveAs.name, saveAs.allowOverwrite, edit.pinned, before);
+  if (absenceProblem) edit.saveAsAbsenceProblem = absenceProblem;
+  edit.location = namedLocation(
+    saveAs.name,
+    saveAs.allowOverwrite,
+    edit.pinned,
+    before,
+    before === undefined && absenceProblem === undefined,
+  );
+}
+
+/** Names from getAllRuleConfigurations(true); undefined when the list is unreadable. */
+function configurationNames(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const names = raw.map((entry: unknown) =>
+    entry !== null && typeof entry === 'object' ? (entry as { name?: unknown }).name : undefined,
+  );
+  return names.every((name) => typeof name === 'string') ? (names as string[]) : undefined;
+}
+
+async function absenceProblemFor(
+  ctx: ToolContext,
+  name: string,
+  pinned: PinnedTargetDocument,
+): Promise<string | undefined> {
+  let raw: unknown;
+  try {
+    raw = await callNative(
+      ctx,
+      'PCB_Drc.getAllRuleConfigurations',
+      [true],
+      pinnedNativeOptions(pinned, { maxDepth: RULE_NAMES_DEPTH }),
+    );
+  } catch (err) {
+    return `ABSENCE_UNPROVEN: ${describeError(err, 'PCB_Drc.getAllRuleConfigurations')}`;
+  }
+  const names = configurationNames(raw);
+  if (!names) {
+    return `ABSENCE_UNPROVEN: the rule configuration list is unreadable; "${name}" may exist.`;
+  }
+  return names.includes(name)
+    ? `NAME_UNREADABLE: "${name}" is listed but its configuration could not be read; nothing written.`
+    : undefined;
 }
 
 // ── backup ──────────────────────────────────────────────────────────────────
@@ -568,7 +653,21 @@ async function finishWithRestore(
   backup: BackupInfo,
   after: ReadBack,
   leadErrors: string[],
+  acknowledged: boolean,
 ): Promise<RulesEditOutput> {
+  const skipped = edit.location.restoreRefusal(acknowledged);
+  if (skipped) {
+    return withEnvelope(
+      edit,
+      {
+        mode: 'apply',
+        writeOutcome: 'unknown',
+        readBack: { mismatch: readBackSummary(edit, after) },
+        errors: [...leadErrors, skipped, `BACKUP: pre-write rules saved at ${backup.path}.`],
+      },
+      { backup },
+    );
+  }
   const restore = await restoreOnce(ctx, edit, after);
   return withEnvelope(
     edit,
@@ -666,10 +765,14 @@ async function onWriteRejected(
       { backup },
     );
   }
-  return finishWithRestore(ctx, edit, backup, after, [
-    lead,
-    'READ_BACK_MISMATCH: rules changed but not as requested.',
-  ]);
+  return finishWithRestore(
+    ctx,
+    edit,
+    backup,
+    after,
+    [lead, 'READ_BACK_MISMATCH: rules changed but not as requested.'],
+    false,
+  );
 }
 
 async function onWriteAcknowledged(
@@ -704,9 +807,14 @@ async function onWriteAcknowledged(
       { backup },
     );
   }
-  return finishWithRestore(ctx, edit, backup, after, [
-    'READ_BACK_MISMATCH: the rules read back differ from the proposed document.',
-  ]);
+  return finishWithRestore(
+    ctx,
+    edit,
+    backup,
+    after,
+    ['READ_BACK_MISMATCH: the rules read back differ from the proposed document.'],
+    true,
+  );
 }
 
 async function applyEdit(ctx: ToolContext, edit: EditContext): Promise<RulesEditOutput> {

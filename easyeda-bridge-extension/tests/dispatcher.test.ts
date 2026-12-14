@@ -488,6 +488,28 @@ describe('createDispatcher', () => {
     ).rejects.toMatchObject({ code: 'PIN_NO_CONNECT_VERIFY_FAILED' });
   });
 
+  it('shares one copper-write latch between pcb.rebuildPours and legacy pcb.rebuildCopper', async () => {
+    const rebuildCopperRegions = vi.fn(async () => {
+      throw new Error('native rebuild failed');
+    });
+    const dispatcher = createDispatcher(
+      makeToolkit({
+        PCB_PrimitivePour: { getAllPrimitiveId: async () => ['p1'], rebuildCopperRegions },
+        PCB_PrimitivePoured: { getAll: async () => [] },
+      }),
+    );
+    await expect(
+      dispatcher.dispatch('pcb.rebuildPours', { strategy: 'ids', pourIds: ['p1'] }),
+    ).resolves.toMatchObject({ nativeStatus: 'error' });
+    await expect(dispatcher.dispatch('pcb.rebuildCopper', { pourIds: ['p1'] })).rejects.toThrow(
+      'ended without complete verification',
+    );
+    await expect(
+      dispatcher.dispatch('pcb.rebuildPours', { strategy: 'ids', pourIds: ['p1'] }),
+    ).rejects.toMatchObject({ code: 'RECONCILIATION_REQUIRED' });
+    expect(rebuildCopperRegions).toHaveBeenCalledTimes(1);
+  });
+
   it('rejects unknown methods with METHOD_NOT_ALLOWED', async () => {
     const dispatcher = createDispatcher(makeToolkit({}));
     await expect(dispatcher.dispatch('nope.nothing')).rejects.toMatchObject({

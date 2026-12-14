@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createCopperWriteLatch, type CopperWriteLatch } from '../src/copper-write-latch.js';
+import { createPcbMutationOperations } from '../src/pcb-mutation-operations.js';
 import { createPcbPourOperations } from '../src/pcb-pour-operations.js';
 
 function bridgeError(code: string, message: string, suggestion: string, data?: unknown): Error {
@@ -47,6 +49,7 @@ interface WorldOptions {
   rollbackResult?: boolean;
   netOverride?: string;
   effectivePriority?: number;
+  latch?: CopperWriteLatch;
 }
 
 function makeWorld(options: WorldOptions = {}) {
@@ -184,8 +187,17 @@ function makeWorld(options: WorldOptions = {}) {
     requireActivePcbContext: vi.fn(async () => undefined),
     isRecord: (v): v is Record<string, unknown> =>
       typeof v === 'object' && v !== null && !Array.isArray(v),
+    ...(options.latch ? { copperWriteLatch: options.latch } : {}),
   });
-  return { operations, pour, document, pours, instanceRebuild, getPoured: () => poured };
+  return {
+    operations,
+    pour,
+    document,
+    pours,
+    instanceRebuild,
+    classes,
+    getPoured: () => poured,
+  };
 }
 
 const PARAMS = {
@@ -431,5 +443,162 @@ describe('pcb.rebuildPours', () => {
     ).rejects.toMatchObject({
       code: 'NATIVE_API_UNAVAILABLE',
     });
+  });
+});
+
+describe('shared copper-write latch (F1)', () => {
+  const legacyOperations = (latch: CopperWriteLatch) =>
+    createPcbMutationOperations({
+      callFirst: vi.fn(),
+      readFirstPath: (() => undefined) as never,
+      requireActivePcbContext: vi.fn(async () => undefined),
+      deletePrimitives: vi.fn(),
+      copperWriteLatch: latch,
+    });
+
+  it('refuses pcb.rebuildPours and pcb.addPour after an unverified legacy rebuild', async () => {
+    const latch = createCopperWriteLatch();
+    latch.requiresReconciliation = true; // what a timed-out legacy rebuildCopper leaves
+    const world = makeWorld({ latch });
+    await expect(
+      world.operations.rebuildPours({ strategy: 'ids', pourIds: ['p-old'] }),
+    ).rejects.toMatchObject({ code: 'RECONCILIATION_REQUIRED' });
+    await expect(world.operations.addPour(PARAMS)).rejects.toMatchObject({
+      code: 'RECONCILIATION_REQUIRED',
+    });
+    expect(world.pour.rebuildCopperRegions).not.toHaveBeenCalled();
+    expect(world.pour.create).not.toHaveBeenCalled();
+  });
+
+  it('refuses pcb.rebuildPours while a legacy rebuild is running', async () => {
+    const latch = createCopperWriteLatch();
+    latch.inProgress = true;
+    const world = makeWorld({ latch });
+    await expect(
+      world.operations.rebuildPours({ strategy: 'ids', pourIds: ['p-old'] }),
+    ).rejects.toMatchObject({ code: 'POUR_BUSY' });
+    expect(world.pour.rebuildCopperRegions).not.toHaveBeenCalled();
+  });
+
+  it('blocks the legacy rebuild while a class rebuild runs and after it ends unverified', async () => {
+    const latch = createCopperWriteLatch();
+    const world = makeWorld({ latch });
+    const legacy = legacyOperations(latch);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    (world.pour.rebuildCopperRegions as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      async () => {
+        await gate;
+        throw new Error('native timeout');
+      },
+    );
+    const running = world.operations.rebuildPours({ strategy: 'ids', pourIds: ['p-old'] });
+    await vi.waitFor(() => expect(world.pour.rebuildCopperRegions).toHaveBeenCalled());
+    await expect(legacy.rebuildCopper({})).rejects.toThrow('already in progress');
+    release();
+    const result = (await running) as PourResult;
+    expect(result.nativeStatus).toBe('error');
+    expect(latch).toEqual({ inProgress: false, requiresReconciliation: true });
+    await expect(legacy.rebuildCopper({})).rejects.toThrow('ended without complete verification');
+  });
+
+  it('latches on unreadable read-back and on a non-array native return', async () => {
+    const unreadable = makeWorld();
+    const poured = unreadable.classes.PCB_PrimitivePoured as { getAll: ReturnType<typeof vi.fn> };
+    poured.getAll.mockImplementationOnce(async () => unreadable.getPoured());
+    poured.getAll.mockImplementationOnce(async () => {
+      throw new Error('poured busy');
+    });
+    const first = (await unreadable.operations.rebuildPours({
+      strategy: 'ids',
+      pourIds: ['p-old'],
+    })) as PourResult;
+    expect(first.complete).toBe(false);
+    await expect(
+      unreadable.operations.rebuildPours({ strategy: 'ids', pourIds: ['p-old'] }),
+    ).rejects.toMatchObject({ code: 'RECONCILIATION_REQUIRED' });
+
+    const nonArray = makeWorld({ fill: 'never' });
+    (nonArray.pour.rebuildCopperRegions as ReturnType<typeof vi.fn>).mockResolvedValueOnce(
+      undefined,
+    );
+    const second = (await nonArray.operations.rebuildPours({
+      strategy: 'ids',
+      pourIds: ['p-old'],
+    })) as PourResult;
+    expect(second).toMatchObject({ nativeStatus: 'non-array', nativeReturnedCount: null });
+    expect(second.results[0].status).toBe('error');
+    await expect(nonArray.operations.addPour(PARAMS)).rejects.toMatchObject({
+      code: 'RECONCILIATION_REQUIRED',
+    });
+  });
+
+  it('releases the latch after an accepted native rebuild with readable post-state', async () => {
+    const latch = createCopperWriteLatch();
+    const world = makeWorld({ latch });
+    await world.operations.rebuildPours({ strategy: 'ids', pourIds: ['p-old'] });
+    expect(latch).toEqual({ inProgress: false, requiresReconciliation: false });
+  });
+});
+
+describe('pcb.rebuildPours native failure evidence (F2)', () => {
+  it('reports existing copper as error, not rebuilt, when the native rebuild throws', async () => {
+    const world = makeWorld();
+    (world.pour.rebuildCopperRegions as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      new Error('native failed'),
+    );
+    const result = (await world.operations.rebuildPours({
+      strategy: 'ids',
+      pourIds: ['p-old'],
+    })) as PourResult;
+    expect(result).toMatchObject({
+      complete: true,
+      nativeStatus: 'error',
+      error: 'native failed',
+      copperChanged: false,
+      collateralPourIds: [],
+    });
+    expect(result.results).toEqual([
+      { pourId: 'p-old', status: 'error', pouredIds: ['f-old'], fillCount: 1, changed: false },
+    ]);
+  });
+});
+
+describe('pcb.addPour attribution by pourName nonce (F6)', () => {
+  function createWithoutId(world: ReturnType<typeof makeWorld>, renameTo?: string) {
+    const create = world.pour.create as ReturnType<typeof vi.fn>;
+    const original = create.getMockImplementation()!;
+    create.mockImplementationOnce(async (...args: unknown[]) => {
+      const created = (await original(...args)) as { getState_PrimitiveId: () => string };
+      const state = world.pours.get(created.getState_PrimitiveId())!;
+      if (renameTo !== undefined) state.name = renameTo;
+      return undefined;
+    });
+  }
+
+  it('never deletes or rolls back an adopted pour whose pourName does not read back', async () => {
+    const latch = createCopperWriteLatch();
+    const world = makeWorld({ latch, fill: 'never' });
+    createWithoutId(world, 'someone else');
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.outcome).toBe('unknown');
+    expect(result.pourId).toBeUndefined();
+    expect(result.errors.join(' ')).toContain('cannot be attributed');
+    expect(world.pour.delete).not.toHaveBeenCalled();
+    expect(world.document.rollbackCommandGroup).not.toHaveBeenCalled();
+    expect(world.pour.rebuildCopperRegions).not.toHaveBeenCalled();
+    expect(result.commandGroup.state).toBe('committed');
+    expect(world.pours.has('p-new1')).toBe(true);
+    expect(latch.requiresReconciliation).toBe(true);
+  });
+
+  it('adopts the single new pour when its pourName nonce reads back exactly', async () => {
+    const world = makeWorld();
+    createWithoutId(world);
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.outcome).toBe('created_filled');
+    expect(result.pourId).toBe('p-new1');
   });
 });

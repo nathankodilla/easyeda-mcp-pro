@@ -1,4 +1,5 @@
 import type { ApiRuntime, BridgeErrorFactory } from './api-runtime.js';
+import { createCopperWriteLatch, type CopperWriteLatch } from './copper-write-latch.js';
 import {
   attributeFill,
   changedSources,
@@ -24,6 +25,8 @@ export interface PcbPourOperationDependencies {
   extractPrimitiveId: (result: unknown) => string;
   requireActivePcbContext: () => Promise<void>;
   isRecord: (value: unknown) => value is Record<string, unknown>;
+  /** Dispatcher-shared copper-write latch (also held by legacy pcb.rebuildCopper). */
+  copperWriteLatch?: CopperWriteLatch;
 }
 
 export interface PcbPourOperations {
@@ -79,6 +82,12 @@ interface RebuildAttempt {
   fillCount?: number;
   error?: string;
   readBack?: 'unreadable';
+}
+
+interface NativeRebuild {
+  status: 'ok' | 'error' | 'non-array';
+  returnedCount: number | null;
+  error?: string;
 }
 
 interface PourRun {
@@ -178,6 +187,15 @@ function validPolygon(points: ReadonlyArray<[number, number]>): boolean {
   return nativeClosedPolyline(closedPolylineSource(points)) !== undefined;
 }
 
+/** Existing fill is no proof of a rebuild when native rejected or returned no array. */
+function rebuildStatus(
+  nativeStatus: NativeRebuild['status'],
+  fillCount: number,
+): 'error' | 'rebuilt' | 'no-copper' {
+  if (nativeStatus !== 'ok') return 'error';
+  return fillCount > 0 ? 'rebuilt' : 'no-copper';
+}
+
 export function boundingRectangle(points: ReadonlyArray<[number, number]>): ZoneRectangle {
   const xs = points.map(([x]) => x);
   const ys = points.map(([, y]) => y);
@@ -191,10 +209,10 @@ export function createPcbPourOperations(
   dependencies: PcbPourOperationDependencies,
 ): PcbPourOperations {
   const { readFirstPath, readState, extractPrimitiveId } = dependencies;
-  // One dispatcher instance owns these latches. A server timeout does not stop a running
-  // native write; never start another, and never retry after an unverified end state.
-  let inProgress = false;
-  let requiresReconciliation = false;
+  // The dispatcher owns one latch shared with the legacy pcb.rebuildCopper. A server
+  // timeout does not stop a running native write; never start another copper write, and
+  // never retry after an unverified end state.
+  const latch = dependencies.copperWriteLatch ?? createCopperWriteLatch();
 
   const fail = (code: string, text: string, data?: unknown): Error =>
     dependencies.createBridgeError(code, text, SUGGESTION, data);
@@ -480,7 +498,7 @@ export function createPcbPourOperations(
   async function createPour(
     run: PourRun,
     polygon: unknown,
-  ): Promise<{ newId: string } | { outcome: Outcome }> {
+  ): Promise<{ newId: string; adopted: boolean } | { outcome: Outcome }> {
     const r = run.request;
     let created: unknown;
     let createError: string | undefined;
@@ -509,7 +527,9 @@ export function createPcbPourOperations(
     if (newIds.length === 0) return { outcome: await noPourCreated(run, createError) };
     const [only] = newIds;
     if (newIds.length === 1 && only && !createError && (!returnedId || returnedId === only)) {
-      return { newId: only };
+      // Without a returned id the single new id is only adopted from the inventory diff;
+      // executePour must then prove it by the pourName nonce before treating it as ours.
+      return { newId: only, adopted: !returnedId };
     }
     const ours = returnedId && newIds.includes(returnedId) ? own : [];
     const why = createError ?? `Cannot attribute new pour ids (${newIds.length}).`;
@@ -613,12 +633,33 @@ export function createPcbPourOperations(
     return false;
   }
 
+  /**
+   * A pour adopted from the inventory diff whose pourName nonce does not read back exactly
+   * may belong to someone else: never delete or roll it back. Close our own group by commit
+   * (non-destructive) and leave the PCB for the user to reconcile.
+   */
+  async function attributionFailure(run: PourRun, id: string): Promise<Outcome> {
+    run.errors.push(
+      `Pour.create returned no id and new pour ${id} does not carry the requested pourName ` +
+        `(read back ${JSON.stringify(run.effective?.pourName ?? null)}); it cannot be ` +
+        'attributed to this request and was not deleted.',
+    );
+    if (run.group.mechanism === 'command-group') {
+      run.warnings.push('Command group committed without rollback: the new pour is unattributed.');
+      await closeGroup(run, 'commit');
+    }
+    return 'unknown';
+  }
+
   async function executePour(run: PourRun, polygon: unknown): Promise<Outcome> {
     const created = await createPour(run, polygon);
     if ('outcome' in created) return created.outcome;
     const id = created.newId;
-    run.pourId = id;
     const mismatches = await verifyPour(run, id);
+    if (created.adopted && run.effective?.pourName !== run.request.pourName) {
+      return attributionFailure(run, id);
+    }
+    run.pourId = id;
     if (mismatches.length > 0) return undo(run, [id], [id], mismatches.join(' '));
     if (await rebuildAndAttribute(run, id)) return commit(run, 'created_filled');
     if (run.request.allowUnfilled) {
@@ -683,29 +724,32 @@ export function createPcbPourOperations(
       collateral: [],
       rollback: 'not_needed',
     };
-    requiresReconciliation = true;
+    latch.requiresReconciliation = true;
     const outcome = await guardedExecute(run, polygon);
     const settled = outcome !== 'unknown' && run.group.state !== 'dangling';
-    if (settled) requiresReconciliation = false;
+    if (settled) latch.requiresReconciliation = false;
     return pourResult(run, outcome, boardGeometry);
   }
 
-  function assertIdle(checkReconciliation: boolean): void {
-    if (inProgress) throw fail('POUR_BUSY', 'A pour operation is already running.');
-    if (checkReconciliation && requiresReconciliation) {
+  /** Every copper write (pour create, class or legacy rebuild) refuses on the shared latch. */
+  function assertIdle(): void {
+    if (latch.inProgress) {
+      throw fail('POUR_BUSY', 'A copper write (pour create or rebuild) is already running.');
+    }
+    if (latch.requiresReconciliation) {
       throw fail(
         'RECONCILIATION_REQUIRED',
-        'A previous pour write ended unverified. Inspect the PCB and reload the extension; nothing written.',
+        'A previous copper write ended unverified. Inspect the PCB and reload the extension; nothing written.',
       );
     }
   }
 
   async function exclusive<T>(run: () => Promise<T>): Promise<T> {
-    inProgress = true;
+    latch.inProgress = true;
     try {
       return await run();
     } finally {
-      inProgress = false;
+      latch.inProgress = false;
     }
   }
 
@@ -757,22 +801,31 @@ export function createPcbPourOperations(
     const before = await readPouredRecords(classes.poured, readState);
     if (!before)
       throw fail('INVENTORY_UNREADABLE', 'Poured inventory unreadable; nothing rebuilt.');
-    let returnedCount: number | null = null;
-    let error: string | undefined;
+    // Latch before the native call; release only after an accepted native return and a
+    // readable post-state. Native error, non-array return or unreadable read-back keep it.
+    latch.requiresReconciliation = true;
+    const native = await invokeRebuild(classes.pour, request, targets);
+    const after = await readPouredRecords(classes.poured, readState);
+    if (native.status === 'ok' && after) latch.requiresReconciliation = false;
+    return rebuildResult(request.strategy, capabilitiesOf(classes), targets, before, after, native);
+  }
+
+  async function invokeRebuild(
+    pour: unknown,
+    request: ReturnType<typeof parseRebuild>,
+    targets: string[],
+  ): Promise<NativeRebuild> {
     try {
       const returned =
         request.strategy === 'ids'
-          ? await invoke(classes.pour, 'rebuildCopperRegions', targets)
-          : await invoke(classes.pour, 'rebuildCopperRegionsByLayer', request.layer);
-      returnedCount = Array.isArray(returned) ? returned.length : null;
+          ? await invoke(pour, 'rebuildCopperRegions', targets)
+          : await invoke(pour, 'rebuildCopperRegionsByLayer', request.layer);
+      return Array.isArray(returned)
+        ? { status: 'ok', returnedCount: returned.length }
+        : { status: 'non-array', returnedCount: null };
     } catch (caught) {
-      error = message(caught);
+      return { status: 'error', returnedCount: null, error: message(caught) };
     }
-    const after = await readPouredRecords(classes.poured, readState);
-    return rebuildResult(request.strategy, capabilitiesOf(classes), targets, before, after, {
-      returnedCount,
-      error,
-    });
   }
 
   function rebuildResult(
@@ -781,12 +834,13 @@ export function createPcbPourOperations(
     targets: string[],
     before: PouredRecord[],
     after: PouredRecord[] | undefined,
-    native: { returnedCount: number | null; error?: string },
+    native: NativeRebuild,
   ) {
     const base = {
       strategy,
       capabilities,
       persisted: false,
+      nativeStatus: native.status,
       nativeReturnedCount: native.returnedCount,
     };
     const extra = native.error !== undefined ? { error: native.error } : {};
@@ -794,24 +848,31 @@ export function createPcbPourOperations(
       const results = targets.map((pourId) => ({ pourId, status: 'unverified' as const }));
       return { ...base, ...extra, complete: false, results, collateralPourIds: [] };
     }
-    const changed = new Set(changedSources(before, after));
+    const changed = changedSources(before, after);
     const results = targets.map((pourId) => {
       const fill = attributeFill(after, pourId);
-      const status = fill.fillCount > 0 ? ('rebuilt' as const) : ('no-copper' as const);
-      return { pourId, status, ...fill, changed: changed.has(pourId) };
+      const status = rebuildStatus(native.status, fill.fillCount);
+      return { pourId, status, ...fill, changed: changed.includes(pourId) };
     });
-    const collateralPourIds = [...changed].filter((key) => !targets.includes(key));
-    return { ...base, ...extra, complete: true, results, collateralPourIds };
+    const collateralPourIds = changed.filter((key) => !targets.includes(key));
+    return {
+      ...base,
+      ...extra,
+      complete: true,
+      copperChanged: changed.length > 0,
+      results,
+      collateralPourIds,
+    };
   }
 
   return {
     async addPour(params) {
-      assertIdle(true);
+      assertIdle();
       const request = parsePourRequest(params);
       return exclusive(() => runAddPour(request));
     },
     async rebuildPours(params) {
-      assertIdle(false);
+      assertIdle();
       const request = parseRebuild(params);
       return exclusive(() => runRebuild(request));
     },

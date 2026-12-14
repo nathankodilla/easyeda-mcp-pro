@@ -313,7 +313,12 @@ describe('PCB auto job and schematic auto-arrange tools (stream F)', () => {
     it('backs the page up, routes and returns the wire diff', async () => {
       const out = await arrange({ action: 'route', ...apply });
       expect(out).toMatchObject({ writeOutcome: 'applied', verified: true });
-      expect(out.backup).toEqual({ requested: true, pageUuid: 'page-copy', verified: true });
+      expect(out.backup).toEqual({
+        requested: true,
+        pageUuid: 'page-copy',
+        verified: true,
+        warning: expect.stringMatching(/^BACKUP_DUPLICATES_DESIGNATORS/),
+      });
       expect((out.diff as Json).wires).toMatchObject({ before: 1, after: 2, added: ['w2'] });
       const paths = eda.nativePaths();
       expect(paths.indexOf('DMT_Schematic.copySchematicPage')).toBeLessThan(
@@ -340,17 +345,25 @@ describe('PCB auto job and schematic auto-arrange tools (stream F)', () => {
       expect(eda.nativePaths()).not.toContain('SCH_Document.autoRouting');
     });
 
-    it('reports not_applied when native returns false and nothing changed', async () => {
+    it('reports unknown, not not_applied, when native returns false and the partial inventory is unchanged', async () => {
       eda.faults.set('SCH_Document.autoRouting', 'false');
       const out = await arrange({ action: 'route', backupPage: false, ...apply });
-      expect(out.writeOutcome).toBe('not_applied');
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect(out.errors).toEqual([
+        expect.stringMatching(/NATIVE_REJECTED/),
+        expect.stringMatching(/NO_CHANGE_OBSERVED/),
+        expect.stringMatching(/PARTIAL_INVENTORY/),
+      ]);
     });
 
-    it('flags an acknowledged arrange that changed nothing as unverified', async () => {
+    it('reports an acknowledged arrange that changed nothing observable as unknown', async () => {
       eda.arrangeEffect = () => undefined;
       const out = await arrange({ action: 'route', backupPage: false, ...apply });
-      expect(out).toMatchObject({ writeOutcome: 'applied', verified: false });
-      expect(out.errors).toEqual([expect.stringMatching(/NO_CHANGE_OBSERVED/)]);
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect(out.errors).toEqual([
+        expect.stringMatching(/NO_CHANGE_OBSERVED/),
+        expect.stringMatching(/PARTIAL_INVENTORY/),
+      ]);
     });
 
     it('reports unknown on timeout after one read-back', async () => {
