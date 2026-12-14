@@ -27,15 +27,49 @@ function makeOperations() {
 }
 
 describe('export operations', () => {
-  it('exports Gerbers with the projectId string as the native file-name argument', async () => {
-    const { callFirst, normalizeBinaryResult, operations } = makeOperations();
+  it('exports Gerbers for the verified focused PCB of the requested project', async () => {
+    const { callFirst, normalizeBinaryResult, readProjectScoped, operations } = makeOperations();
 
     await expect(operations.exportGerbers({ projectId: 'proj-123' })).resolves.toEqual({
       value: 'native-result',
       fileName: 'gerbers.zip',
     });
-    expect(callFirst).toHaveBeenCalledWith(['PCB_ManufactureData.getGerberFile'], 'proj-123');
+    expect(readProjectScoped).toHaveBeenCalledWith('proj-123', expect.any(Function), 3);
+    expect(callFirst).toHaveBeenCalledWith(
+      ['PCB_ManufactureData.getGerberFile'],
+      'proj-123',
+      undefined,
+      undefined,
+    );
     expect(normalizeBinaryResult).toHaveBeenCalledWith('native-result', 'gerbers.zip');
+  });
+
+  it.each([
+    ['millimeter', 'mm'],
+    ['inch', 'inch'],
+  ])('passes drillFormat %s through as the native output unit', async (drillFormat, unit) => {
+    const { callFirst, operations } = makeOperations();
+    await operations.exportGerbers({ projectId: 'proj-123', drillFormat, excludeLayer: [] });
+    expect(callFirst).toHaveBeenCalledWith(
+      ['PCB_ManufactureData.getGerberFile'],
+      'proj-123',
+      undefined,
+      unit,
+    );
+  });
+
+  it.each([
+    { drillFormat: 'excellon' },
+    { drillFormat: 'gerber' },
+    { excludeLayer: ['TopSilk'] },
+    { ledPanel: true },
+  ])('rejects a Gerber option the native export cannot honour: %j', async (option) => {
+    const { callFirst, readProjectScoped, operations } = makeOperations();
+    await expect(operations.exportGerbers({ projectId: 'proj-123', ...option })).rejects.toThrow(
+      /Unsupported Gerber option/,
+    );
+    expect(readProjectScoped).not.toHaveBeenCalled();
+    expect(callFirst).not.toHaveBeenCalled();
   });
 
   it.each([{}, { projectId: '' }, { projectId: '   ' }])(
@@ -184,30 +218,38 @@ describe('export operations', () => {
     },
   );
 
-  it('routes board and existing combined requests to the PCB PDF API with its native signature', async () => {
+  it('routes a board PDF to the PCB PDF API for the verified focused PCB', async () => {
+    const { callFirst, readProjectScoped, operations } = makeOperations();
+    await operations.exportPdf({ projectId: 'proj-123', what: 'board', fileName: 'board' });
+    expect(readProjectScoped).toHaveBeenCalledWith('proj-123', expect.any(Function), 3);
+    expect(callFirst).toHaveBeenCalledWith(['PCB_ManufactureData.getPdfFile'], 'board', undefined);
+  });
+
+  it.each([{ what: 'both' }, {}])(
+    'rejects a PDF scope no single native export covers: %j',
+    async (scope) => {
+      const { callFirst, readProjectScoped, operations } = makeOperations();
+      await expect(operations.exportPdf({ projectId: 'proj-123', ...scope })).rejects.toThrow(
+        /what=schematic or what=board/,
+      );
+      expect(readProjectScoped).not.toHaveBeenCalled();
+      expect(callFirst).not.toHaveBeenCalled();
+    },
+  );
+
+  it('rejects PDF export without a projectId before the native call', async () => {
     const { callFirst, operations } = makeOperations();
-    await operations.exportPdf({ what: 'board', fileName: 'board' });
-    await operations.exportPdf({ what: 'both' });
-    expect(callFirst).toHaveBeenNthCalledWith(
-      1,
-      ['PCB_ManufactureData.getPdfFile'],
-      'board',
-      undefined,
-    );
-    expect(callFirst).toHaveBeenNthCalledWith(
-      2,
-      ['PCB_ManufactureData.getPdfFile'],
-      undefined,
-      undefined,
-    );
+    await expect(operations.exportPdf({ what: 'board' })).rejects.toThrow(/non-empty projectId/i);
+    expect(callFirst).not.toHaveBeenCalled();
   });
 
   it('exports a schematic PDF through the schematic API, never the PCB export', async () => {
-    const { callFirst, normalizeBinaryResult, operations } = makeOperations();
+    const { callFirst, normalizeBinaryResult, readProjectScoped, operations } = makeOperations();
 
-    await operations.exportPdf({ what: 'schematic' });
-    await operations.exportPdf({ what: 'schematic', fileName: 'main' });
+    await operations.exportPdf({ projectId: 'proj-123', what: 'schematic' });
+    await operations.exportPdf({ projectId: 'proj-123', what: 'schematic', fileName: 'main' });
 
+    expect(readProjectScoped).toHaveBeenCalledWith('proj-123', expect.any(Function), 1);
     expect(callFirst).toHaveBeenNthCalledWith(
       1,
       ['SCH_ManufactureData.getExportDocumentFile'],

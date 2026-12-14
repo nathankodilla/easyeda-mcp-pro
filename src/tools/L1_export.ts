@@ -95,6 +95,39 @@ function odbArchiveFormat(data: unknown): 'tgz' | 'zip' | undefined {
 }
 
 /**
+ * PCB_ManufactureData.getGerberFile exports the focused PCB with only a shared output
+ * unit for Gerber and drill files: it has no drill-format selector, layer exclusion
+ * (only an inclusion list whose default is not exposed) or LED-panel option.
+ */
+function unsupportedGerberOption(options: {
+  drillFormat?: string;
+  excludeLayer?: string[];
+  ledPanel?: boolean;
+}): string | undefined {
+  if (options.drillFormat === 'excellon') {
+    return 'drillFormat "excellon" is not supported: the native Gerber export has no drill-format selector. Use millimeter or inch to choose the output unit, or omit drillFormat.';
+  }
+  if (options.excludeLayer?.length) {
+    return 'excludeLayer is not supported: the native Gerber export cannot exclude layers from its default set. Omit excludeLayer.';
+  }
+  if (options.ledPanel) {
+    return 'ledPanel is not supported by the native Gerber export. Omit ledPanel.';
+  }
+  return undefined;
+}
+
+/** Native PDF exports cover only the focused schematic or PCB and take no orientation. */
+function unsupportedPdfOption(scope: string, orientation: string | undefined): string | undefined {
+  if (scope === 'both') {
+    return 'scope "both" is not supported: each native PDF export covers only the focused schematic or PCB. Export scope "schematic" and scope "board" separately.';
+  }
+  if (orientation !== undefined) {
+    return 'orientation is not supported: the native PDF export follows the document/sheet layout. Omit orientation.';
+  }
+  return undefined;
+}
+
+/**
  * Write a bridge export result to disk under `ctx.config.artifactDir`.
  *
  * The EasyEDA manufacturing-data APIs (Gerbers/PDF/netlist/pick-place) return
@@ -657,7 +690,7 @@ function registerExportTools(
   registry.register({
     name: 'easyeda_export_gerbers',
     title: 'Export Gerber files',
-    description: 'Export PCB design to Gerber files for PCB fabrication.',
+    description: 'Export the focused PCB of the project to Gerber files for PCB fabrication.',
     profile: 'core',
     evidence: ['official-docs'],
     risk: 'medium',
@@ -673,9 +706,20 @@ function registerExportTools(
     inputSchema: z.object({
       projectId: z.string().trim().min(1),
       filePath: z.string().optional(),
-      drillFormat: z.enum(['excellon', 'millimeter', 'inch']).optional(),
-      excludeLayer: z.array(z.string()).optional(),
-      ledPanel: z.boolean().optional(),
+      drillFormat: z
+        .enum(['excellon', 'millimeter', 'inch'])
+        .optional()
+        .describe(
+          'millimeter or inch sets the native output unit of the Gerber and drill files together. excellon is rejected: there is no native drill-format selector.',
+        ),
+      excludeLayer: z
+        .array(z.string())
+        .optional()
+        .describe('Not supported by the native export; a non-empty list is rejected.'),
+      ledPanel: z
+        .boolean()
+        .optional()
+        .describe('Not supported by the native export; true is rejected.'),
       productionReview: z
         .object({
           mode: z.enum(['off', 'warn', 'block']).default('warn'),
@@ -717,6 +761,8 @@ function registerExportTools(
             boardData?: Partial<PcbConstraintInput>;
           };
         };
+      const unsupported = unsupportedGerberOption({ drillFormat, excludeLayer, ledPanel });
+      if (unsupported) return { project_id: projectId, exported: false, error: unsupported };
       try {
         const productionReviewResult = runProductionReview(
           productionReview?.boardData,
@@ -850,7 +896,8 @@ function registerExportTools(
   registry.register({
     name: 'easyeda_export_pdf',
     title: 'Export to PDF',
-    description: 'Export the schematic and/or board layout to PDF.',
+    description:
+      'Export the focused schematic or PCB of the project to PDF. Each native PDF export covers one focused document.',
     profile: 'pro',
     evidence: ['official-docs'],
     risk: 'low',
@@ -864,15 +911,23 @@ function registerExportTools(
       idempotentHint: true,
     },
     inputSchema: z.object({
-      projectId: z.string(),
-      scope: z.enum(['schematic', 'board', 'both']).default('both'),
-      orientation: z.enum(['portrait', 'landscape']).default('landscape'),
+      projectId: z.string().trim().min(1),
+      scope: z
+        .enum(['schematic', 'board', 'both'])
+        .default('board')
+        .describe(
+          'Focused document to export. both is rejected: each native PDF export covers one focused schematic or PCB.',
+        ),
+      orientation: z
+        .enum(['portrait', 'landscape'])
+        .optional()
+        .describe('Not supported by the native PDF export; supplying it is rejected.'),
       filePath: z.string().optional(),
     }),
     outputSchema: z.object({
       project_id: z.string(),
       scope: z.string(),
-      orientation: z.string(),
+      orientation: z.string().optional(),
       file_path: z.string().optional(),
       byte_length: z.number().int().nonnegative().optional(),
       pages: z.number().int().nonnegative().optional(),
@@ -884,16 +939,15 @@ function registerExportTools(
       const { projectId, scope, orientation, filePath } = params as {
         projectId: string;
         scope: string;
-        orientation: string;
+        orientation?: string;
         filePath?: string;
       };
+      const unsupported = unsupportedPdfOption(scope, orientation);
+      if (unsupported) {
+        return { project_id: projectId, scope, orientation, exported: false, error: unsupported };
+      }
       try {
-        const result = await ctx.bridge.call('export.pdf', {
-          projectId,
-          scope,
-          orientation,
-          what: scope,
-        });
+        const result = await ctx.bridge.call('export.pdf', { projectId, scope, what: scope });
         const pdfError = validatePdfPayload(result);
         if (pdfError) {
           return {

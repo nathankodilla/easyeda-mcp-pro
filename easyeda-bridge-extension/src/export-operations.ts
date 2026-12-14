@@ -119,11 +119,27 @@ export function createExportOperations({
     return normalizeBinaryResult(await callFirst(paths, ...args), fileName);
   }
 
+  // getGerberFile(fileName, colorSilkscreen, unit, ...) exports the focused PCB. Its only
+  // drill-related knob is the shared output unit; reject what it cannot honour.
   async function exportGerbers(params: Record<string, unknown>): Promise<unknown> {
-    return exportFile(
-      [p + 'getGerberFile'],
-      'gerbers.zip',
-      requireProjectId(params, 'Gerber export'),
+    const projectId = requireProjectId(params, 'Gerber export');
+    const { drillFormat, excludeLayer } = params;
+    const unit = drillFormat === 'inch' ? 'inch' : drillFormat === 'millimeter' ? 'mm' : undefined;
+    if (
+      (drillFormat !== undefined && !unit) ||
+      params.ledPanel === true ||
+      (Array.isArray(excludeLayer) && excludeLayer.length > 0)
+    ) {
+      throw createBridgeError(
+        'INVALID_PARAMS',
+        'Unsupported Gerber option.',
+        'Omit excludeLayer/ledPanel; drillFormat sets only the unit (millimeter/inch).',
+      );
+    }
+    return readProjectScoped(
+      projectId,
+      () => exportFile([p + 'getGerberFile'], 'gerbers.zip', projectId, undefined, unit),
+      PCB_DOCUMENT,
     );
   }
 
@@ -211,16 +227,27 @@ export function createExportOperations({
     );
   }
 
+  // Each native PDF export covers only the focused schematic or PCB document.
   async function exportPdf(params: Record<string, unknown>): Promise<unknown> {
-    return exportFile(
-      [
-        params.what === 'schematic'
-          ? 'SCH_ManufactureData.getExportDocumentFile'
-          : p + 'getPdfFile',
-      ],
-      'export.pdf',
-      params.fileName,
-      params.what === 'schematic' ? 'PDF' : undefined,
+    const projectId = requireProjectId(params, 'PDF export');
+    const schematic = params.what === 'schematic';
+    if (!schematic && params.what !== 'board') {
+      throw createBridgeError(
+        'INVALID_PARAMS',
+        'PDF export requires what=schematic or what=board.',
+        'Export each document separately.',
+      );
+    }
+    return readProjectScoped(
+      projectId,
+      () =>
+        exportFile(
+          [schematic ? 'SCH_ManufactureData.getExportDocumentFile' : p + 'getPdfFile'],
+          'export.pdf',
+          params.fileName,
+          schematic ? 'PDF' : undefined,
+        ),
+      schematic ? SCHEMATIC_DOCUMENT : PCB_DOCUMENT,
     );
   }
 
