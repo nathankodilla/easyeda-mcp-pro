@@ -504,7 +504,7 @@ describe('easyeda_library_link_3d_model', () => {
       LIB,
       'FP',
       [],
-      null,
+      '',
       {},
       { name: 'Model', uuid: 'm', libraryUuid: 'mlib' },
     ]);

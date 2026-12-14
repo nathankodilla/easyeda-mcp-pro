@@ -171,6 +171,22 @@ const STATIC_GROUP_SCOPES: Partial<Record<ToolDefinition['group'], string[]>> = 
   simulation: ['simulation:read'],
 };
 
+const NAMED_TOOL_SCOPES: Readonly<Record<string, string[]>> = {
+  // Beginning a transaction reserves an exclusive document lock even before
+  // the first native write. A read-only client must not be able to hold it.
+  easyeda_project_begin_transaction: ['project:write'],
+  // Opening an editor tab changes persistent editor state without confirmWrite;
+  // a read-only library client must not be able to do that.
+  easyeda_library_open_in_editor: ['library:write'],
+  easyeda_execute: ['bridge:execute'],
+  easyeda_dev_hot_swap: ['bridge:execute'],
+  easyeda_live_write_regression: ['diagnostics:write'],
+  easyeda_api_call: ['api:write'],
+  easyeda_api_read: ['api:read'],
+  easyeda_api_inventory: ['api:read'],
+  easyeda_component_probe: ['api:read'],
+};
+
 function specialToolScopes(tool: ToolDefinition): string[] | undefined {
   // These reviewed schematic inspections use read-only native RPCs without
   // reserving a transaction. Preserve existing writer clients, but keep other
@@ -186,18 +202,7 @@ function specialToolScopes(tool: ToolDefinition): string[] | undefined {
     return ['schematic:read', READ_ALL_SCOPE, 'schematic:write'];
   }
 
-  // Beginning a transaction reserves an exclusive document lock even before
-  // the first native write. A read-only client must not be able to hold it.
-  if (tool.name === 'easyeda_project_begin_transaction') return ['project:write'];
-  if (tool.name === 'easyeda_execute') return ['bridge:execute'];
-  if (tool.name === 'easyeda_dev_hot_swap') return ['bridge:execute'];
-  if (tool.name === 'easyeda_live_write_regression') return ['diagnostics:write'];
-  if (tool.name === 'easyeda_api_call') return ['api:write'];
-  if (tool.name === 'easyeda_api_read') return ['api:read'];
-  if (tool.name === 'easyeda_api_inventory' || tool.name === 'easyeda_component_probe') {
-    return ['api:read'];
-  }
-  return undefined;
+  return Object.hasOwn(NAMED_TOOL_SCOPES, tool.name) ? NAMED_TOOL_SCOPES[tool.name] : undefined;
 }
 
 export function getRequiredToolScopes(tool: ToolDefinition): string[] {

@@ -104,8 +104,20 @@ export const createFootprintInputSchema = z
   .strictObject(createBase)
   .refine(requireConfirmedApply, CONFIRM_MESSAGE);
 
+/** ELIB_SymbolType members (pro-api-types): COMPONENT 2, CBB_SYMBOL 17, NET_FLAG 18, NET_PORT 19,
+ * DRAWING 20, NON_ELECTRICAL 21, SHORT_CIRCUIT_FLAG 22, OFF_PAGE_CONNECTOR 25,
+ * DIFFERENTIAL_PAIRS_FLAG 31. */
+export const SYMBOL_TYPES = [2, 17, 18, 19, 20, 21, 22, 25, 31] as const;
+const symbolTypeSchema = z
+  .number()
+  .int()
+  .refine((value) => (SYMBOL_TYPES as readonly number[]).includes(value), {
+    message: `symbolType must be one of ${SYMBOL_TYPES.join(', ')} (ELIB_SymbolType).`,
+  })
+  .default(2);
+
 export const createSymbolInputSchema = z
-  .strictObject({ ...createBase, symbolType: z.number().int().min(1).max(64).default(2) })
+  .strictObject({ ...createBase, symbolType: symbolTypeSchema })
   .refine(requireConfirmedApply, CONFIRM_MESSAGE);
 
 export const createDeviceInputSchema = z
@@ -201,20 +213,32 @@ export function mergeLibraries(
 
 // ── Native argument builders ─────────────────────────────────────────────────
 // Positional optional arguments in the middle of a list would become JSON null (which many
-// native setters read as "clear"), so classification always defaults to [] (= unchanged/none).
+// native setters read as "clear"), so interior optionals get explicit neutral defaults
+// ([] classification, '' description) and trailing undefined values are dropped entirely.
+
+function trimTrailingUndefined(args: unknown[]): unknown[] {
+  let end = args.length;
+  while (end > 0 && args[end - 1] === undefined) end -= 1;
+  return args.slice(0, end);
+}
 
 export function buildCreateFootprintArgs(input: CreateFootprintInput): unknown[] {
-  return [input.libraryUuid, input.name, input.classification ?? [], input.description];
+  return trimTrailingUndefined([
+    input.libraryUuid,
+    input.name,
+    input.classification ?? [],
+    input.description,
+  ]);
 }
 
 export function buildCreateSymbolArgs(input: CreateSymbolInput): unknown[] {
-  return [
+  return trimTrailingUndefined([
     input.libraryUuid,
     input.name,
     input.classification ?? [],
     input.symbolType,
     input.description,
-  ];
+  ]);
 }
 
 export function buildDeviceAssociation(input: CreateDeviceInput): Record<string, unknown> {
@@ -240,14 +264,16 @@ export function buildDeviceProperty(input: CreateDeviceInput): Record<string, un
 }
 
 export function buildCreateDeviceArgs(input: CreateDeviceInput): unknown[] {
-  return [
+  const property = buildDeviceProperty(input);
+  return trimTrailingUndefined([
     input.libraryUuid,
     input.name,
     input.classification ?? [],
     buildDeviceAssociation(input),
-    input.description,
-    buildDeviceProperty(input),
-  ];
+    // A property object after an omitted description would leave an interior null.
+    input.description ?? (property === undefined ? undefined : ''),
+    property,
+  ]);
 }
 
 export interface ResolvedModelRef {
@@ -268,7 +294,7 @@ export function buildFootprintLinkArgs(
     input.libraryUuid,
     current.name,
     current.classification ?? [],
-    current.description ?? null,
+    typeof current.description === 'string' ? current.description : '',
     isRecord(current.otherProperty) ? current.otherProperty : {},
     { name: model.name, uuid: model.uuid, libraryUuid: model.libraryUuid },
   ];
@@ -280,6 +306,7 @@ export function buildDeviceLinkArgs(
   model: ResolvedModelRef | null,
 ): unknown[] {
   const model3D = model ? { uuid: model.uuid, libraryUuid: model.libraryUuid } : null;
+  // modify() overwrites classification, so the device's actual classification is re-sent.
   return [input.uuid, input.libraryUuid, current.name, current.classification ?? [], { model3D }];
 }
 
@@ -422,6 +449,7 @@ function canonical(value: unknown): string {
 const DEVICE_PRESERVED_FIELDS: ReadonlyArray<[string, (item: unknown) => unknown]> = [
   ['name', (item) => (isRecord(item) ? item.name : undefined)],
   ['description', (item) => (isRecord(item) ? item.description : undefined)],
+  ['classification', (item) => (isRecord(item) ? (item.classification ?? []) : undefined)],
   ['symbol', deviceSymbolUuid],
   ['footprint', deviceFootprintUuid],
   ['thumbnail', (item) => associationOf(item).images],

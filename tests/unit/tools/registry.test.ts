@@ -2443,3 +2443,14 @@ describe('stale extension guard compatibility #946', () => {
     expect(bridgeCall).toHaveBeenCalledWith('system.getStatus', {});
   });
 });
+
+describe('easyeda_library_open_in_editor scope', () => {
+  it('requires library:write although it needs no confirmWrite', () => {
+    const tool = createMockTool('easyeda_library_open_in_editor', 'core', {
+      group: 'library',
+      confirmWrite: false,
+      risk: 'low',
+    });
+    expect(getRequiredToolScopes(tool)).toEqual(['library:write']);
+  });
+});

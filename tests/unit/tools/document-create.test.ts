@@ -124,13 +124,42 @@ describe('easyeda_project_create_document', () => {
     expect(paths).not.toContain('DMT_Schematic.createSchematicPage');
   });
 
-  it('treats an undefined native create as not applied', async () => {
+  it('reports unknown (not not_applied) when undefined shows no new item and includes the project uuid', async () => {
     const { run } = setup({
       'DMT_Pcb.getAllPcbsInfo': () => [],
       'DMT_Pcb.createPcb': () => undefined,
+      'DMT_Project.getCurrentProjectInfo': () => ({ uuid: 'proj-1' }),
     });
     const out = await run(CREATE, { kind: 'pcb', mode: 'apply' });
-    expect(out).toMatchObject({ success: false, writeOutcome: 'not_applied', verified: false });
+    expect(out).toMatchObject({
+      success: false,
+      status: 'unknown',
+      writeOutcome: 'unknown',
+      verified: false,
+      projectUuid: 'proj-1',
+    });
+  });
+
+  it('sends no JSON null in create args and refuses a PCB-only board link', async () => {
+    const { run, call, registry } = setup({
+      'DMT_Pcb.getAllPcbsInfo': () => [],
+      'DMT_Pcb.createPcb': () => 'p1',
+      'DMT_Board.getAllBoardsInfo': () => [],
+      'DMT_Board.createBoard': () => undefined,
+    });
+    await run(CREATE, { kind: 'pcb', mode: 'apply' });
+    await run(CREATE, { kind: 'board', mode: 'apply' });
+    const created = call.mock.calls
+      .map(([, params]) => params as { path: string; args: unknown[] })
+      .filter((params) => /create(Pcb|Board)$/.test(params.path));
+    expect(created).toHaveLength(2);
+    for (const params of created) {
+      const sent = JSON.parse(JSON.stringify(params.args)) as unknown[];
+      expect(sent).toEqual([]);
+    }
+    expect(
+      registry.get(CREATE)!.inputSchema.safeParse({ kind: 'board', pcbUuid: 'p' }).success,
+    ).toBe(false);
   });
 
   it('reports unknown when undefined was returned but a document appeared', async () => {
