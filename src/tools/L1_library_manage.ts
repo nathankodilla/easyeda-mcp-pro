@@ -19,6 +19,7 @@ import {
   type SourceComparison,
   type SourceKind,
 } from '../library-authoring/source-edit.js';
+import { isFileRefusal, writeArtifactFile } from './bridge-file-transfer.js';
 import {
   NATIVE_API_CONTRACT,
   bridgeErrorCode,
@@ -968,36 +969,29 @@ interface WrittenFile {
   relativePath: string;
 }
 
-/** Write a new (never overwritten) file under ARTIFACT_DIR/library-source. */
+/**
+ * Write a new (never overwritten) file under ARTIFACT_DIR/library-source via the hardened
+ * writeArtifactFile: ARTIFACT_DIR is realpath-verified first, the library-source folder is
+ * created only directly beneath that verified real path and re-verified, and the file is
+ * created exclusively (O_EXCL + O_NOFOLLOW, identity re-checked) so a link/junction can never
+ * redirect directory creation or the write outside ARTIFACT_DIR.
+ */
 function writeSourceArtifact(
   ctx: ToolContext,
   fileName: string,
   text: string,
 ): WrittenFile | Refusal {
-  try {
-    const artifactDir = path.resolve(ctx.config.artifactDir);
-    const dir = path.join(artifactDir, SOURCE_DIR);
-    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Fixed library-source subfolder of ARTIFACT_DIR; realpath checked below.
-    fs.mkdirSync(dir, { recursive: true });
-    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Configured local artifact directory.
-    const root = fs.realpathSync(artifactDir);
-    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Fixed subfolder of ARTIFACT_DIR; canonical result checked below.
-    const realDir = fs.realpathSync(dir);
-    if (!isInside(root, realDir))
-      return {
-        code: 'PATH_NOT_ALLOWED',
-        message: 'The library-source folder resolves outside ARTIFACT_DIR.',
-      };
-    const filePath = path.join(realDir, path.basename(fileName));
-    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Basename inside the realpath-verified folder; exclusive create.
-    fs.writeFileSync(filePath, text, { encoding: 'utf8', flag: 'wx' });
-    return { filePath, relativePath: path.relative(root, filePath) };
-  } catch (error) {
-    return {
-      code: 'ARTIFACT_WRITE_FAILED',
-      message: `Could not write the artifact: ${errorText(error)}`,
-    };
-  }
+  // writeArtifactFile never throws: failures come back as FileRefusal codes.
+  const written = writeArtifactFile(
+    ctx,
+    path.join(SOURCE_DIR, path.basename(fileName)),
+    Buffer.from(text, 'utf8'),
+  );
+  if (isFileRefusal(written)) return { code: written.code, message: written.message };
+  return {
+    filePath: written.filePath,
+    relativePath: path.relative(path.resolve(ctx.config.artifactDir), written.filePath),
+  };
 }
 
 /**

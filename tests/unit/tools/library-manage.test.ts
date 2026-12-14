@@ -492,6 +492,60 @@ describe('easyeda_library_get_source', () => {
     expect(out.relativePath).toMatch(/^library-source[\\/]footprint-f1-source-/);
   });
 
+  it('never writes through a library-source junction/symlink that leaves ARTIFACT_DIR', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'libsrc-root-'));
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'libsrc-outside-'));
+    try {
+      try {
+        // 'junction' needs no privilege on Windows; POSIX ignores the type and makes a symlink.
+        fs.symlinkSync(outside, path.join(root, 'library-source'), 'junction');
+      } catch {
+        // Only when the OS refuses to create the link at all.
+        t.skip();
+      }
+      const { run } = setup(
+        { 'LIB_Footprint.getDocumentSource': () => BASE },
+        { artifactDir: root },
+      );
+      const out = await run(GET, { kind: 'footprint', uuid: 'f1', libraryUuid: 'lib' });
+      expect(out).toMatchObject({ success: false, errorCode: 'PATH_NOT_ALLOWED' });
+      expect(out).not.toHaveProperty('filePath');
+      expect(fs.readdirSync(outside)).toEqual([]);
+
+      // A dangling link must not make the server create the missing target outside either.
+      fs.rmSync(path.join(root, 'library-source'), { recursive: true, force: true });
+      fs.symlinkSync(
+        path.join(outside, 'missing', 'deep'),
+        path.join(root, 'library-source'),
+        'junction',
+      );
+      const dangling = await run(GET, { kind: 'footprint', uuid: 'f1', libraryUuid: 'lib' });
+      expect(dangling.success).toBe(false);
+      expect(['PATH_NOT_ALLOWED', 'FILE_WRITE_FAILED']).toContain(dangling.errorCode);
+      expect(fs.readdirSync(outside)).toEqual([]);
+    } finally {
+      fs.rmSync(path.join(root, 'library-source'), { recursive: true, force: true });
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('creates the library-source folder beneath a fresh ARTIFACT_DIR', async () => {
+    const root = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'libsrc-new-')), 'artifacts');
+    try {
+      const { run } = setup(
+        { 'LIB_Footprint.getDocumentSource': () => BASE },
+        { artifactDir: root },
+      );
+      const out = await run(GET, { kind: 'footprint', uuid: 'f1', libraryUuid: 'lib' });
+      expect(out).toMatchObject({ success: true });
+      expect(path.dirname(out.filePath)).toBe(path.join(root, 'library-source'));
+      expect(fs.readFileSync(out.filePath, 'utf8')).toBe(BASE);
+    } finally {
+      fs.rmSync(path.dirname(root), { recursive: true, force: true });
+    }
+  });
+
   it('returns inline text up to 256 KiB and refuses larger inline sources', async () => {
     const small = setup({ 'LIB_Symbol.getDocumentSource': () => BASE });
     const a = await small.run(GET, {
