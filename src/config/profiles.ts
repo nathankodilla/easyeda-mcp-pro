@@ -30,7 +30,7 @@ export const PROFILE_DEFINITIONS: Record<ToolProfile, ProfileDefinition> = {
     label: 'Full',
     description:
       'Adds audited read-only EasyEDA API getters, controlled writable API calls, and CircuitIR-driven floorplanning without raw JavaScript execution',
-    approxToolCount: '161',
+    approxToolCount: '190',
     isDefault: false,
   },
   dev: {
@@ -38,14 +38,14 @@ export const PROFILE_DEFINITIONS: Record<ToolProfile, ProfileDefinition> = {
     label: 'Dev',
     description:
       'Adds diagnostics probes for bridge methods and live component runtime shape inspection',
-    approxToolCount: '166',
+    approxToolCount: '195',
     isDefault: false,
   },
   experimental: {
     name: 'experimental',
     label: 'Experimental',
     description: 'MCP Apps, Tasks, AI action plans',
-    approxToolCount: '169',
+    approxToolCount: '197',
     isDefault: false,
   },
 };

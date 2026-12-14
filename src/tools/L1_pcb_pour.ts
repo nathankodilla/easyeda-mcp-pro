@@ -865,6 +865,7 @@ const IMAGE_EXTENSIONS: Record<ImageHeader['mimeType'], readonly string[]> = {
 
 /** Open the canonical path once (no symlink follow) and read at most MAX_IMAGE_BYTES. */
 function readBoundedImage(target: string): Buffer | Refusal {
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Caller passes a realpath already verified inside ARTIFACT_DIR; O_NOFOLLOW.
   const fd = fs.openSync(
     target,
     fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0),
@@ -906,7 +907,9 @@ function loadImageFile(ctx: ToolContext, filePath: string): Buffer | Refusal {
     return { code: 'PATH_NOT_ALLOWED', message: 'filePath must stay inside ARTIFACT_DIR.' };
   }
   try {
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Configured local artifact directory.
     const root = fs.realpathSync(artifactDir);
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Lexically confined to ARTIFACT_DIR above; canonical result checked below.
     const resolved = fs.realpathSync(target);
     if (!isInside(root, resolved)) {
       return { code: 'PATH_NOT_ALLOWED', message: 'filePath resolves outside ARTIFACT_DIR.' };

@@ -170,6 +170,7 @@ function tooLarge(size: number, limit: number): FileRefusal {
 
 /** Open the canonical path once (no symlink follow) and read a regular file within maxBytes. */
 function readBounded(target: string, maxBytes: number): Buffer | FileRefusal {
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Callers pass a realpath already verified inside ARTIFACT_DIR; O_NOFOLLOW.
   const fd = fs.openSync(
     target,
     fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0),
@@ -214,7 +215,9 @@ export function readArtifactFile(
     return { code: 'PATH_NOT_ALLOWED', message: 'filePath must stay inside ARTIFACT_DIR.' };
   }
   try {
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Configured local artifact directory.
     const root = fs.realpathSync(artifactDir);
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Lexically confined to ARTIFACT_DIR above; canonical result checked below.
     const resolved = fs.realpathSync(target);
     if (!isInside(root, resolved)) {
       return { code: 'PATH_NOT_ALLOWED', message: 'filePath resolves outside ARTIFACT_DIR.' };
@@ -330,8 +333,11 @@ export function writeArtifactFile(
     return { code: 'PATH_NOT_ALLOWED', message: 'File path must be inside ARTIFACT_DIR.' };
   }
   try {
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Parent lexically confined to ARTIFACT_DIR above; realpath checked below.
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Configured local artifact directory.
     const root = fs.realpathSync(artifactDir);
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Lexically confined parent; canonical result checked below.
     const parent = fs.realpathSync(path.dirname(filePath));
     if (parent !== root && !isInside(root, parent)) {
       return { code: 'PATH_NOT_ALLOWED', message: 'File path resolves outside ARTIFACT_DIR.' };
@@ -341,6 +347,7 @@ export function writeArtifactFile(
       fs.constants.O_CREAT |
       fs.constants.O_TRUNC |
       (fs.constants.O_NOFOLLOW ?? 0);
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Parent realpath verified inside ARTIFACT_DIR; O_NOFOLLOW refuses a symlinked leaf.
     const fd = fs.openSync(filePath, flags, 0o644);
     try {
       fs.writeSync(fd, bytes);

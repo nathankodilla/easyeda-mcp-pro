@@ -212,7 +212,7 @@ describe('easyeda_pcb_edit_design_rules', () => {
     expect(fake.writes[0].path).toBe('PCB_Drc.overwriteCurrentRuleConfiguration');
     expect(fake.writes[0].args[0]).toMatchObject({ Track: { Default: { min: 8, max: 100 } } });
     const backup = out.backup as { path: string; sha256: string };
-    expect(path.relative(artifactDir, backup.path).startsWith('..')).toBe(false);
+    expect(path.relative(fs.realpathSync(artifactDir), backup.path).startsWith('..')).toBe(false);
     const saved = JSON.parse(fs.readFileSync(backup.path, 'utf8')) as Json;
     expect(saved).toMatchObject({ pcbUuid: PCB, target: 'current' });
     expect((saved.before as Json).Track).toEqual({ Default: { min: 6, max: 100 } });
@@ -339,6 +339,20 @@ describe('easyeda_pcb_edit_design_rules', () => {
     expect(out.writeOutcome).toBe('not_attempted');
     expect((out.errors as string[])[0]).toMatch(/^BACKUP_FAILED/);
     expect(fake.writes).toHaveLength(0);
+  });
+
+  it('refuses to back up into a backup folder that links outside ARTIFACT_DIR', async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-outside-'));
+    try {
+      fs.symlinkSync(outside, path.join(artifactDir, 'design-rule-backups'), 'junction');
+      const out = await run({ ...apply, target: 'current', patch: trackPatch });
+      expect(out.writeOutcome).toBe('not_attempted');
+      expect((out.errors as string[])[0]).toMatch(/^BACKUP_FAILED/);
+      expect(fs.readdirSync(outside)).toEqual([]);
+      expect(fake.writes).toHaveLength(0);
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
   });
 
   it('refuses a focused non-PCB document before reading rules', async () => {

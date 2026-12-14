@@ -1515,14 +1515,25 @@ export function writeNetlistBackup(
   text: string,
   now: Date = new Date(),
 ): NonNullable<PcbEditOutput['backup']> {
-  const dir = path.resolve(ctx.config.artifactDir, 'netlist-backups');
+  const artifactDir = path.resolve(ctx.config.artifactDir);
+  const dir = path.join(artifactDir, 'netlist-backups');
   const stamp = now.toISOString().replace(/[:.]/g, '-');
+  const buffer = Buffer.from(text, 'utf8');
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Fixed netlist-backups subfolder of ARTIFACT_DIR; realpath checked below.
+  fs.mkdirSync(dir, { recursive: true });
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Configured local artifact directory.
+  const root = fs.realpathSync(artifactDir);
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Fixed subfolder of ARTIFACT_DIR; canonical result checked below.
+  const realDir = fs.realpathSync(dir);
+  const relative = path.relative(root, realDir);
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    throw new Error('The netlist-backups folder resolves outside ARTIFACT_DIR.');
+  }
   const filePath = path.join(
-    dir,
+    realDir,
     `pcb-netlist-${safeName(pcbUuid)}-${safeName(type)}-${stamp}.txt`,
   );
-  const buffer = Buffer.from(text, 'utf8');
-  fs.mkdirSync(dir, { recursive: true });
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Server-chosen name inside the realpath-verified folder; exclusive create.
   fs.writeFileSync(filePath, buffer, { flag: 'wx' });
   return {
     filePath,

@@ -907,6 +907,7 @@ function isInside(parent: string, child: string): boolean {
 
 /** Open the canonical path once (no symlink follow) and read a bounded UTF-8 regular file. */
 function readBoundedText(target: string, maxBytes: number): string | Refusal {
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Caller passes a realpath already verified inside ARTIFACT_DIR; O_NOFOLLOW.
   const fd = fs.openSync(
     target,
     fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0),
@@ -950,7 +951,9 @@ function readSourceFile(ctx: ToolContext, relative: string, maxBytes: number): s
   if (!isInside(artifactDir, target))
     return { code: 'PATH_NOT_ALLOWED', message: 'sourcePath must stay inside ARTIFACT_DIR.' };
   try {
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Configured local artifact directory.
     const root = fs.realpathSync(artifactDir);
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Lexically confined to ARTIFACT_DIR above; canonical result checked below.
     const resolved = fs.realpathSync(target);
     if (!isInside(root, resolved))
       return { code: 'PATH_NOT_ALLOWED', message: 'sourcePath resolves outside ARTIFACT_DIR.' };
@@ -974,8 +977,11 @@ function writeSourceArtifact(
   try {
     const artifactDir = path.resolve(ctx.config.artifactDir);
     const dir = path.join(artifactDir, SOURCE_DIR);
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Fixed library-source subfolder of ARTIFACT_DIR; realpath checked below.
     fs.mkdirSync(dir, { recursive: true });
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Configured local artifact directory.
     const root = fs.realpathSync(artifactDir);
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Fixed subfolder of ARTIFACT_DIR; canonical result checked below.
     const realDir = fs.realpathSync(dir);
     if (!isInside(root, realDir))
       return {
@@ -983,6 +989,7 @@ function writeSourceArtifact(
         message: 'The library-source folder resolves outside ARTIFACT_DIR.',
       };
     const filePath = path.join(realDir, path.basename(fileName));
+    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Basename inside the realpath-verified folder; exclusive create.
     fs.writeFileSync(filePath, text, { encoding: 'utf8', flag: 'wx' });
     return { filePath, relativePath: path.relative(root, filePath) };
   } catch (error) {

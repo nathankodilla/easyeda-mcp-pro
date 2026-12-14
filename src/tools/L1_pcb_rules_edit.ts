@@ -440,11 +440,17 @@ function safeToken(value: string): string {
 
 /** Exclusive-create a JSON backup under ARTIFACT_DIR; server-chosen name, never a caller path. */
 export function writeRuleBackup(ctx: ToolContext, edit: EditContext): BackupInfo {
-  const root = path.resolve(ctx.config.artifactDir);
-  const dir = path.resolve(root, BACKUP_SUBDIR);
+  const artifactDir = path.resolve(ctx.config.artifactDir);
+  const dir = path.resolve(artifactDir, BACKUP_SUBDIR);
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const file = path.resolve(
-    dir,
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Fixed backup subfolder of ARTIFACT_DIR; realpath checked below.
+  fs.mkdirSync(dir, { recursive: true });
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Configured local artifact directory.
+  const root = fs.realpathSync(artifactDir);
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Fixed subfolder of ARTIFACT_DIR; canonical result checked below.
+  const realDir = fs.realpathSync(dir);
+  const file = path.join(
+    realDir,
     `${edit.input.target}-${safeToken(edit.pinned.uuid)}-${stamp}-${randomBytes(4).toString('hex')}.json`,
   );
   const relative = path.relative(root, file);
@@ -465,7 +471,7 @@ export function writeRuleBackup(ctx: ToolContext, edit: EditContext): BackupInfo
     proposedSha256: sha256Json(edit.proposed),
   };
   const text = `${JSON.stringify(payload, null, 2)}\n`;
-  fs.mkdirSync(dir, { recursive: true });
+  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Server-chosen name inside the realpath-verified folder; exclusive create.
   fs.writeFileSync(file, text, { flag: 'wx', mode: 0o600 });
   return {
     path: file,

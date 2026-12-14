@@ -603,6 +603,20 @@ describe('PCB edit tools', () => {
       expect(pcb.calls.find((c) => c.path === 'PCB_Net.setNetlist')?.args[0]).toBe('EasyEDA');
     });
 
+    it('refuses to import when the backup folder links outside ARTIFACT_DIR', async () => {
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'pcb-edit-outside-'));
+      try {
+        fs.symlinkSync(outside, path.join(dir, 'netlist-backups'), 'junction');
+        const out = await run(name, { ...APPLY, netlist: 'GND: R1.1\n' });
+        expect(out.writeOutcome).toBe('not_attempted');
+        expect((out.errors as string[])[0]).toMatch(/^BACKUP_FAILED/);
+        expect(fs.readdirSync(outside)).toEqual([]);
+        expect(pcb.writes()).toEqual([]);
+      } finally {
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
     it('reports a net-name mismatch against expectedNetNames as unverified', async () => {
       const out = await run(name, {
         ...APPLY,
