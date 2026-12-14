@@ -1,6 +1,849 @@
+import { z } from 'zod';
+import {
+  NATIVE_API_CONTRACT,
+  bridgeErrorCode,
+  callNative,
+  isBridgeNotSent,
+  isBridgeTimeout,
+  isNativeUnavailable,
+  nativeWriteEnvelope,
+  nativeWriteEnvelopeShape,
+  type WriteOutcome,
+} from './native-call.js';
 import { type ToolRegistry } from './registry.js';
+import { type ToolContext, type ToolDefinition } from './types.js';
+import {
+  NET_GROUP_PATHS,
+  buildFanoutOptions,
+  checkClearRoutingReadBack,
+  checkCopperLayerReadBack,
+  checkCustomLayerReadBack,
+  checkDiffPairReadBack,
+  checkFanoutReadBack,
+  checkNetGroupReadBack,
+  countCopperLayers,
+  customLayers,
+  normalizeDiffPairs,
+  normalizeLayers,
+  normalizeNetGroups,
+  planDiffPairSteps,
+  planNetGroupSteps,
+  preflightCopperLayerChange,
+  preflightCustomLayer,
+  preflightDiffPair,
+  preflightFanout,
+  preflightNetGroup,
+  validateCopperLayerTarget,
+  type DiffPairItem,
+  type DiffPairRequest,
+  type FanoutRequest,
+  type LayerItem,
+  type NativeStepPlan,
+  type NetGroupItem,
+  type NetGroupKind,
+  type NetGroupRequest,
+  type RoutingCounts,
+} from '../pcb-layout/net-group-plan.js';
+
+/** Bridge timeout for native calls that can be slow (layer rebuild, fanout, clear routing). */
+const SLOW_NATIVE_TIMEOUT_MS = 60_000;
+
+// ── shared output contract ──────────────────────────────────────────────────
+
+const plannedStepSchema = z.object({ path: z.string(), args: z.array(z.unknown()) });
+
+const setupOutputSchema = z.object({
+  ...nativeWriteEnvelopeShape,
+  plan: z
+    .array(plannedStepSchema)
+    .describe('Ordered native calls this request maps to (placeholders for dependent values).'),
+  preflight: z.object({ ok: z.boolean(), problems: z.array(z.string()) }),
+});
+type SetupOutput = z.infer<typeof setupOutputSchema>;
+
+const modeField = z
+  .enum(['preview', 'apply'])
+  .default('preview')
+  .describe('preview reads state and validates only; apply writes and needs confirmWrite=true.');
+const confirmField = z
+  .literal(true)
+  .optional()
+  .describe('Must be the literal boolean true to allow mode=apply.');
+
+// ── shared write runner ─────────────────────────────────────────────────────
+
+interface SetupStep {
+  path: string;
+  args: (previous: unknown[]) => unknown[];
+  /** True when the native return value counts as acknowledged (false/undefined never does). */
+  accept: (result: unknown) => boolean;
+  timeoutMs?: number;
+}
+
+interface SetupOp<S> {
+  mode: 'preview' | 'apply';
+  /** Problems detectable without any bridge call; checked first. */
+  staticProblems: string[];
+  readState: (ctx: ToolContext) => Promise<S>;
+  /** Problems detectable from the before-state. */
+  preflight: (before: S) => string[];
+  steps: SetupStep[];
+  /** Read-back mismatches between the request and the after-state (empty = verified). */
+  check: (before: S, after: S, results: unknown[]) => string[];
+  summarize: (state: S) => unknown;
+}
+
+function renderPlan(steps: readonly SetupStep[]): NativeStepPlan[] {
+  return steps.map((step) => ({ path: step.path, args: step.args([]) }));
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Stable "CODE: message" string for a bridge/native failure. */
+function describeError(err: unknown, where: string): string {
+  if (isNativeUnavailable(err)) {
+    return `NATIVE_API_UNAVAILABLE: ${where} is not available in this EasyEDA runtime or extension build. ${errorText(err)}`;
+  }
+  if (isBridgeNotSent(err)) {
+    return `BRIDGE_NOT_SENT: ${errorText(err)} The request did not reach EasyEDA.`;
+  }
+  if (isBridgeTimeout(err)) {
+    return `BRIDGE_TIMEOUT: ${where} timed out; the native outcome is unknown. Read state back before any retry. It was not retried.`;
+  }
+  if (bridgeErrorCode(err) === 'NATIVE_RESULT_INVALID') {
+    return `NATIVE_RESULT_INVALID: ${errorText(err)}`;
+  }
+  return `NATIVE_CALL_FAILED: ${where}: ${errorText(err)}`;
+}
+
+function buildOutput(
+  op: { mode: 'preview' | 'apply' },
+  plan: NativeStepPlan[],
+  problems: readonly string[],
+  envelope: Parameters<typeof nativeWriteEnvelope>[0],
+): SetupOutput {
+  return {
+    ...nativeWriteEnvelope(envelope),
+    plan,
+    preflight: { ok: problems.length === 0, problems: [...problems] },
+  };
+}
+
+interface StepRun {
+  results: unknown[];
+  failure?: { index: number; kind: 'rejected' | 'threw'; error: unknown };
+}
+
+async function executeSteps(ctx: ToolContext, steps: readonly SetupStep[]): Promise<StepRun> {
+  const results: unknown[] = [];
+  for (const [index, step] of steps.entries()) {
+    try {
+      const result = await callNative(ctx, step.path, step.args(results), {
+        ...(step.timeoutMs !== undefined ? { timeoutMs: step.timeoutMs } : {}),
+      });
+      results.push(result);
+      if (!step.accept(result)) {
+        return { results, failure: { index, kind: 'rejected', error: result } };
+      }
+    } catch (error) {
+      return { results, failure: { index, kind: 'threw', error } };
+    }
+  }
+  return { results };
+}
+
+async function readAfter<S>(
+  ctx: ToolContext,
+  op: SetupOp<S>,
+): Promise<{ state?: S; error?: string }> {
+  try {
+    return { state: await op.readState(ctx) };
+  } catch (error) {
+    return { error: describeError(error, 'read-back') };
+  }
+}
+
+function failureMessage(step: SetupStep, run: StepRun): string {
+  const failure = run.failure;
+  if (!failure) return '';
+  if (failure.kind === 'threw') return describeError(failure.error, step.path);
+  return `NATIVE_REJECTED: ${step.path} returned ${JSON.stringify(failure.error) ?? 'undefined'} instead of an acknowledgement.`;
+}
+
+/** The write definitely never reached the native layer. */
+function notSent(run: StepRun): boolean {
+  const failure = run.failure;
+  return (
+    failure !== undefined &&
+    failure.kind === 'threw' &&
+    failure.index === 0 &&
+    (isBridgeNotSent(failure.error) || isNativeUnavailable(failure.error))
+  );
+}
+
+function failureOutcome<S>(
+  op: SetupOp<S>,
+  run: StepRun,
+  before: S,
+  after: S | undefined,
+): WriteOutcome {
+  if (notSent(run)) return 'not_attempted';
+  const failure = run.failure;
+  if (failure?.index === 0 && failure.kind === 'rejected' && after !== undefined) {
+    // Native said no. If the board nevertheless matches the request, do not claim failure.
+    return op.check(before, after, run.results).length === 0 ? 'unknown' : 'not_applied';
+  }
+  return 'unknown';
+}
+
+function applyFailure<S>(
+  op: SetupOp<S>,
+  run: StepRun,
+  before: S,
+  after: { state?: S; error?: string },
+  plan: NativeStepPlan[],
+): SetupOutput {
+  const failure = run.failure as NonNullable<StepRun['failure']>;
+  const step = op.steps[failure.index] as SetupStep;
+  const errors = [failureMessage(step, run)];
+  if (failure.index > 0) {
+    errors.push(
+      `PARTIAL_WRITE: ${failure.index} of ${op.steps.length} native call(s) were acknowledged before the failure; inspect read-back.`,
+    );
+  }
+  if (after.error) errors.push(after.error);
+  return buildOutput(op, plan, [], {
+    mode: 'apply',
+    writeOutcome: failureOutcome(op, run, before, after.state),
+    readBack: {
+      before: op.summarize(before),
+      ...(after.state !== undefined ? { after: op.summarize(after.state) } : {}),
+      results: run.results,
+    },
+    errors,
+  });
+}
+
+function applySuccess<S>(
+  op: SetupOp<S>,
+  run: StepRun,
+  before: S,
+  after: { state?: S; error?: string },
+  plan: NativeStepPlan[],
+): SetupOutput {
+  if (after.state === undefined) {
+    return buildOutput(op, plan, [], {
+      mode: 'apply',
+      writeOutcome: 'applied',
+      verified: false,
+      readBack: { before: op.summarize(before), results: run.results },
+      errors: [`READ_BACK_FAILED: ${after.error ?? 'no state'} Native acknowledged the write.`],
+    });
+  }
+  const mismatches = op.check(before, after.state, run.results);
+  return buildOutput(op, plan, [], {
+    mode: 'apply',
+    writeOutcome: mismatches.length === 0 ? 'applied' : 'unknown',
+    verified: mismatches.length === 0,
+    readBack: {
+      before: op.summarize(before),
+      after: op.summarize(after.state),
+      results: run.results,
+    },
+    errors: mismatches.map((m) => `READ_BACK_MISMATCH: ${m}`),
+  });
+}
+
+async function applyOp<S>(
+  ctx: ToolContext,
+  op: SetupOp<S>,
+  before: S,
+  plan: NativeStepPlan[],
+): Promise<SetupOutput> {
+  const run = await executeSteps(ctx, op.steps);
+  // One read-back, never a retry: a timeout or native error may follow a committed write.
+  const after = notSent(run) ? {} : await readAfter(ctx, op);
+  return run.failure
+    ? applyFailure(op, run, before, after, plan)
+    : applySuccess(op, run, before, after, plan);
+}
+
+function refusal<S>(
+  op: SetupOp<S>,
+  plan: NativeStepPlan[],
+  problems: string[],
+  readBack?: unknown,
+): SetupOutput {
+  return buildOutput(op, plan, problems, {
+    mode: op.mode,
+    writeOutcome: 'not_attempted',
+    ...(readBack !== undefined ? { readBack } : {}),
+    errors: problems,
+  });
+}
+
+async function runSetupOp<S>(ctx: ToolContext, op: SetupOp<S>): Promise<SetupOutput> {
+  const plan = renderPlan(op.steps);
+  if (op.staticProblems.length > 0) return refusal(op, plan, op.staticProblems);
+  let before: S;
+  try {
+    before = await op.readState(ctx);
+  } catch (error) {
+    return refusal(op, plan, [describeError(error, 'pre-write state read')]);
+  }
+  const problems = op.preflight(before);
+  const summary = { before: op.summarize(before) };
+  if (problems.length > 0) return refusal(op, plan, problems, summary);
+  if (op.mode === 'preview') {
+    return buildOutput(op, plan, [], {
+      mode: 'preview',
+      writeOutcome: 'not_attempted',
+      readBack: summary,
+      errors: [],
+    });
+  }
+  return applyOp(ctx, op, before, plan);
+}
+
+function applyGate(mode: 'preview' | 'apply', confirm: true | undefined): string[] {
+  return mode === 'apply' && confirm !== true
+    ? ['CONFIRM_WRITE_REQUIRED: mode=apply needs confirmWrite=true.']
+    : [];
+}
+
+// ── native state readers ────────────────────────────────────────────────────
+
+function invalidResult(path: string): Error {
+  return Object.assign(new Error(`${path} returned an unexpected shape.`), {
+    code: 'NATIVE_RESULT_INVALID',
+  });
+}
+
+async function readLayers(ctx: ToolContext): Promise<LayerItem[]> {
+  const layers = normalizeLayers(await callNative(ctx, 'PCB_Layer.getAllLayers'));
+  if (!layers) throw invalidResult('PCB_Layer.getAllLayers');
+  return layers;
+}
+
+async function readNetNames(ctx: ToolContext): Promise<string[]> {
+  let raw: unknown;
+  try {
+    raw = await callNative(ctx, 'PCB_Net.getAllNetsName');
+  } catch (error) {
+    if (!isNativeUnavailable(error)) throw error;
+    raw = await callNative(ctx, 'PCB_Net.getAllNetName');
+  }
+  if (!Array.isArray(raw) || !raw.every((n) => typeof n === 'string')) {
+    throw invalidResult('PCB_Net.getAllNetsName');
+  }
+  return raw as string[];
+}
+
+async function readNetGroups(ctx: ToolContext, kind: NetGroupKind): Promise<NetGroupItem[]> {
+  const path = NET_GROUP_PATHS[kind].list;
+  const groups = normalizeNetGroups(await callNative(ctx, path));
+  if (!groups) throw invalidResult(path);
+  return groups;
+}
+
+async function readDiffPairs(ctx: ToolContext): Promise<DiffPairItem[]> {
+  const path = 'PCB_Drc.getAllDifferentialPairs';
+  const pairs = normalizeDiffPairs(await callNative(ctx, path));
+  if (!pairs) throw invalidResult(path);
+  return pairs;
+}
+
+function totalOf(value: unknown, method: string): number {
+  const total = (value as { total?: unknown } | null)?.total;
+  if (typeof total !== 'number') throw invalidResult(method);
+  return total;
+}
+
+async function readRoutingCounts(ctx: ToolContext): Promise<RoutingCounts> {
+  const page = { limit: 1, offset: 0 };
+  const tracks = await ctx.bridge.call<typeof page, unknown>('pcb.listTracks', page);
+  const vias = await ctx.bridge.call<typeof page, unknown>('pcb.listVias', page);
+  return { tracks: totalOf(tracks, 'pcb.listTracks'), vias: totalOf(vias, 'pcb.listVias') };
+}
+
+// ── tool 1: copper layer count ──────────────────────────────────────────────
+
+const copperLayerInput = z.object({
+  mode: modeField,
+  layerCount: z
+    .number()
+    .int()
+    .min(2)
+    .max(32)
+    .describe('Target copper layer count: an even number from 2 to 32.'),
+  allowReduction: z
+    .boolean()
+    .default(false)
+    .describe('Must be true to lower the count; reducing can discard inner copper layers.'),
+  confirmWrite: confirmField,
+});
+
+function copperLayerOp(input: z.infer<typeof copperLayerInput>): SetupOp<LayerItem[]> {
+  const target = input.layerCount;
+  return {
+    mode: input.mode,
+    staticProblems: [
+      ...validateCopperLayerTarget(target),
+      ...applyGate(input.mode, input.confirmWrite),
+    ],
+    readState: readLayers,
+    preflight: (layers) =>
+      preflightCopperLayerChange(countCopperLayers(layers), target, input.allowReduction),
+    steps: [
+      {
+        path: 'PCB_Layer.setTheNumberOfCopperLayers',
+        args: () => [target],
+        accept: (r) => r === true,
+        timeoutMs: SLOW_NATIVE_TIMEOUT_MS,
+      },
+    ],
+    check: (_before, after) => checkCopperLayerReadBack(target, after),
+    summarize: (layers) => ({
+      copperLayerCount: countCopperLayers(layers),
+      layerCount: layers.length,
+    }),
+  };
+}
+
+// ── tool 2: custom layer ────────────────────────────────────────────────────
+
+const customLayerInput = z.object({
+  mode: modeField,
+  name: z.string().trim().min(1).max(64).optional().describe('Optional name for the new layer.'),
+  confirmWrite: confirmField,
+});
+
+function customLayerSteps(name: string | undefined): SetupStep[] {
+  const steps: SetupStep[] = [
+    {
+      path: 'PCB_Layer.addCustomLayer',
+      args: () => [],
+      accept: (r) => typeof r === 'number',
+    },
+  ];
+  if (name !== undefined) {
+    steps.push({
+      path: 'PCB_Layer.modifyLayer',
+      args: (prev) => [prev[0] ?? '<new layer id>', { name }],
+      // The d.ts types the return as boolean, its doc text as the modified item.
+      accept: (r) => r !== false && r !== null && r !== undefined,
+    });
+  }
+  return steps;
+}
+
+function customLayerOp(input: z.infer<typeof customLayerInput>): SetupOp<LayerItem[]> {
+  return {
+    mode: input.mode,
+    staticProblems: applyGate(input.mode, input.confirmWrite),
+    readState: readLayers,
+    preflight: (layers) => preflightCustomLayer(input.name, layers),
+    steps: customLayerSteps(input.name),
+    check: (before, after, results) =>
+      checkCustomLayerReadBack(before, after, Number(results[0]), input.name),
+    summarize: (layers) => ({
+      layerCount: layers.length,
+      customLayers: customLayers(layers).map((l) => ({ id: l.id, name: l.name })),
+    }),
+  };
+}
+
+// ── tools 3 + 5: net classes and equal-length groups ────────────────────────
+
+const colorSchema = z
+  .object({
+    r: z.number().int().min(0).max(255),
+    g: z.number().int().min(0).max(255),
+    b: z.number().int().min(0).max(255),
+    alpha: z.number().min(0).max(1),
+  })
+  .nullable()
+  .optional()
+  .describe('Display color for create; omitted means no color.');
+
+const netNameList = z.array(z.string().trim().min(1).max(256)).max(1000);
+
+const netGroupInput = z.object({
+  mode: modeField,
+  action: z.enum(['create', 'delete', 'rename', 'add_nets', 'remove_nets']),
+  name: z.string().trim().min(1).max(128).describe('Existing group name (new name for create).'),
+  newName: z.string().trim().min(1).max(128).optional().describe('Required for rename.'),
+  nets: netNameList
+    .optional()
+    .describe('Net names: members for create, nets to add or remove otherwise.'),
+  color: colorSchema,
+  confirmWrite: confirmField,
+});
+
+interface NetGroupState {
+  groups: NetGroupItem[];
+  nets: string[];
+}
+
+function netGroupOp(
+  kind: NetGroupKind,
+  input: z.infer<typeof netGroupInput>,
+): SetupOp<NetGroupState> {
+  const req: NetGroupRequest = { kind, ...input };
+  return {
+    mode: input.mode,
+    staticProblems: applyGate(input.mode, input.confirmWrite),
+    readState: async (ctx) => ({
+      groups: await readNetGroups(ctx, kind),
+      nets: await readNetNames(ctx),
+    }),
+    preflight: (s) => preflightNetGroup(req, s.groups, s.nets),
+    steps: planNetGroupSteps(req).map((planned) => ({
+      path: planned.path,
+      args: () => planned.args,
+      accept: (r) => r === true,
+    })),
+    check: (before, after) => checkNetGroupReadBack(req, before.groups, after.groups),
+    summarize: (s) => ({ groups: s.groups, netCount: s.nets.length }),
+  };
+}
+
+// ── tool 4: differential pairs ──────────────────────────────────────────────
+
+const diffPairInput = z.object({
+  mode: modeField,
+  action: z.enum(['create', 'delete', 'rename', 'set_nets']),
+  name: z.string().trim().min(1).max(128),
+  newName: z.string().trim().min(1).max(128).optional().describe('Required for rename.'),
+  positiveNet: z.string().trim().min(1).max(256).optional(),
+  negativeNet: z.string().trim().min(1).max(256).optional(),
+  confirmWrite: confirmField,
+});
+
+interface DiffPairState {
+  pairs: DiffPairItem[];
+  nets: string[];
+}
+
+function diffPairOp(input: z.infer<typeof diffPairInput>): SetupOp<DiffPairState> {
+  const req: DiffPairRequest = input;
+  return {
+    mode: input.mode,
+    staticProblems: applyGate(input.mode, input.confirmWrite),
+    readState: async (ctx) => ({
+      pairs: await readDiffPairs(ctx),
+      nets: await readNetNames(ctx),
+    }),
+    preflight: (s) => preflightDiffPair(req, s.pairs, s.nets),
+    steps: planDiffPairSteps(req).map((planned) => ({
+      path: planned.path,
+      args: () => planned.args,
+      accept: (r) => r === true,
+    })),
+    check: (before, after) => checkDiffPairReadBack(req, before.pairs, after.pairs),
+    summarize: (s) => ({ pairs: s.pairs, netCount: s.nets.length }),
+  };
+}
+
+// ── tool 6: fanout ──────────────────────────────────────────────────────────
+
+const FANOUT_TYPES = [
+  'BGA',
+  'ViaInPad',
+  'Top',
+  'Bottom',
+  'Left',
+  'Right',
+  'UpperLeft',
+  'LowerLeft',
+  'UpperRight',
+  'LowerRight',
+  'Outward',
+  'Inward',
+  'OutOrIn',
+] as const;
+
+const fanoutInput = z.object({
+  mode: modeField,
+  componentIds: z
+    .array(z.string().trim().min(1))
+    .min(1)
+    .max(64)
+    .describe('PCB component primitive ids from the PCB component list.'),
+  fanoutType: z.enum(FANOUT_TYPES),
+  operationType: z.enum(['Add', 'Remove']).optional().describe('Native default is Add.'),
+  bgaFanoutDirect: z.enum(['45', '90']).optional(),
+  viaPadSpacingType: z.enum(['PadCenter', 'Custom']).optional(),
+  viaPadSpacing: z.number().positive().optional().describe('Native units; for Custom spacing.'),
+  minChannelSpace: z.number().positive().optional(),
+  includeNoNet: z.boolean().optional(),
+  fanoutOuter2Rows: z.boolean().optional(),
+  ignoreDRC: z.boolean().optional(),
+  track: z
+    .object({
+      widthRuleType: z.enum(['FollowRule', 'Custom']),
+      width: z.number().positive().optional(),
+    })
+    .optional(),
+  via: z
+    .object({
+      type: z.enum(['Through', 'Blind']),
+      blindName: z.string().trim().min(1).optional(),
+      sizeType: z.enum(['FollowRule', 'Custom']),
+      outsideDiameter: z.number().positive().optional(),
+      insideDiameter: z.number().positive().optional(),
+    })
+    .optional(),
+  confirmWrite: confirmField,
+});
+
+interface FanoutState {
+  counts: RoutingCounts;
+  componentIds: string[];
+}
+
+async function readComponentIds(ctx: ToolContext): Promise<string[]> {
+  const reply = await ctx.bridge.call<Record<string, never>, unknown>('pcb.listComponents', {});
+  const items = (reply as { items?: unknown } | null)?.items;
+  if (!Array.isArray(items)) throw invalidResult('pcb.listComponents');
+  return items
+    .map((item) => (item as { primitiveId?: unknown } | null)?.primitiveId)
+    .filter((id): id is string => typeof id === 'string' && id !== '');
+}
+
+function fanoutAccepted(result: unknown): boolean {
+  return (result as { accepted?: unknown } | null)?.accepted === true;
+}
+
+function fanoutOp(input: z.infer<typeof fanoutInput>): SetupOp<FanoutState> {
+  const { mode, confirmWrite, ...rest } = input;
+  const req: FanoutRequest = rest;
+  const options = buildFanoutOptions(req);
+  return {
+    mode,
+    staticProblems: applyGate(mode, confirmWrite),
+    readState: async (ctx) => ({
+      counts: await readRoutingCounts(ctx),
+      componentIds: await readComponentIds(ctx),
+    }),
+    preflight: (s) => preflightFanout(req, s.componentIds),
+    steps: [
+      {
+        path: 'PCB_Document.fanout',
+        args: () => [options],
+        accept: fanoutAccepted,
+        timeoutMs: SLOW_NATIVE_TIMEOUT_MS,
+      },
+    ],
+    check: (before, after) =>
+      checkFanoutReadBack(req.operationType ?? 'Add', before.counts, after.counts),
+    summarize: (s) => ({ ...s.counts, componentCount: s.componentIds.length }),
+  };
+}
+
+// ── tool 7: clear routing ───────────────────────────────────────────────────
+
+const clearRoutingInput = z.object({
+  mode: modeField,
+  scope: z
+    .literal('all')
+    .default('all')
+    .describe(
+      'Only all is exposed: the native net and connection scopes act on a prior editor selection.',
+    ),
+  acknowledgeRoutingLoss: z
+    .literal(true)
+    .optional()
+    .describe('Must be true for mode=apply: all routed tracks and vias may be removed.'),
+  confirmWrite: confirmField,
+});
+
+function clearRoutingOp(input: z.infer<typeof clearRoutingInput>): SetupOp<RoutingCounts> {
+  const staticProblems = applyGate(input.mode, input.confirmWrite);
+  if (input.mode === 'apply' && input.acknowledgeRoutingLoss !== true) {
+    staticProblems.push(
+      'ACKNOWLEDGEMENT_REQUIRED: mode=apply removes routing and needs acknowledgeRoutingLoss=true.',
+    );
+  }
+  return {
+    mode: input.mode,
+    staticProblems,
+    readState: readRoutingCounts,
+    preflight: (c) =>
+      c.tracks === 0 && c.vias === 0 ? ['NOTHING_TO_CLEAR: no tracks or vias exist.'] : [],
+    steps: [
+      {
+        path: 'PCB_Document.clearRouting',
+        args: () => ['all'],
+        accept: (r) => r === true,
+        timeoutMs: SLOW_NATIVE_TIMEOUT_MS,
+      },
+    ],
+    check: (before, after) => checkClearRoutingReadBack(before, after),
+    summarize: (c) => ({ ...c }),
+  };
+}
+
+// ── registration ────────────────────────────────────────────────────────────
+
+type SetupRegistry = Pick<ToolRegistry, 'register'>;
+
+interface SetupToolMeta {
+  name: string;
+  title: string;
+  description: string;
+  risk: 'medium' | 'high';
+  destructive: boolean;
+}
+
+function registerSetupTool<I extends z.ZodType>(
+  registry: SetupRegistry,
+  meta: SetupToolMeta,
+  inputSchema: I,
+  run: (ctx: ToolContext, input: z.infer<I>) => Promise<SetupOutput>,
+): void {
+  const definition: ToolDefinition<I, typeof setupOutputSchema> = {
+    name: meta.name,
+    title: meta.title,
+    description: meta.description,
+    profile: 'full',
+    evidence: ['pro-api-types', 'inferred'],
+    risk: meta.risk,
+    sideEffect: 'design-mutation',
+    confirmWrite: true,
+    confirmationPolicy: 'apply-mode',
+    group: 'pcb-write',
+    version: '1.0.0',
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: meta.destructive,
+      idempotentHint: false,
+    },
+    inputSchema,
+    outputSchema: setupOutputSchema,
+    handler: async (ctx, input) => run(ctx, inputSchema.parse(input) as z.infer<I>),
+  };
+  registry.register(definition);
+}
+
+function registerLayerTools(registry: SetupRegistry): void {
+  registerSetupTool(
+    registry,
+    {
+      name: 'easyeda_pcb_set_copper_layer_count',
+      title: 'Set PCB copper layer count',
+      description:
+        `Preview or apply the PCB copper layer count (even, 2 to 32) via ${NATIVE_API_CONTRACT}. ` +
+        'Lowering the count can discard inner copper and needs allowReduction. Apply needs ' +
+        'confirmWrite, then compares layer read-back.',
+      risk: 'high',
+      destructive: true,
+    },
+    copperLayerInput,
+    (ctx, input) => runSetupOp(ctx, copperLayerOp(input)),
+  );
+  registerSetupTool(
+    registry,
+    {
+      name: 'easyeda_pcb_add_custom_layer',
+      title: 'Add PCB custom layer',
+      description:
+        'Preview or apply adding one custom PCB layer, optionally named. Apply needs confirmWrite ' +
+        'and checks the layer list afterwards. Fails when the custom layer limit or the name is taken.',
+      risk: 'medium',
+      destructive: false,
+    },
+    customLayerInput,
+    (ctx, input) => runSetupOp(ctx, customLayerOp(input)),
+  );
+}
+
+function registerGroupTools(registry: SetupRegistry): void {
+  registerSetupTool(
+    registry,
+    {
+      name: 'easyeda_pcb_manage_net_class',
+      title: 'Manage PCB net classes',
+      description:
+        'Preview or apply create, delete, rename, add_nets or remove_nets on a PCB net class. ' +
+        'Net names are checked against the board first. Apply needs confirmWrite and compares ' +
+        'the net class list afterwards.',
+      risk: 'medium',
+      destructive: false,
+    },
+    netGroupInput,
+    (ctx, input) => runSetupOp(ctx, netGroupOp('net_class', input)),
+  );
+  registerSetupTool(
+    registry,
+    {
+      name: 'easyeda_pcb_manage_differential_pair',
+      title: 'Manage PCB differential pairs',
+      description:
+        'Preview or apply create, delete, rename or set_nets on a PCB differential pair. Net ' +
+        'names are checked against the board first. Apply needs confirmWrite and compares ' +
+        'the pair list afterwards.',
+      risk: 'medium',
+      destructive: false,
+    },
+    diffPairInput,
+    (ctx, input) => runSetupOp(ctx, diffPairOp(input)),
+  );
+  registerSetupTool(
+    registry,
+    {
+      name: 'easyeda_pcb_manage_equal_length_group',
+      title: 'Manage PCB equal-length groups',
+      description:
+        'Preview or apply create, delete, rename, add_nets or remove_nets on a PCB equal-length ' +
+        'net group. Net names are checked against the board first. Apply needs confirmWrite and ' +
+        'compares the group list afterwards.',
+      risk: 'medium',
+      destructive: false,
+    },
+    netGroupInput,
+    (ctx, input) => runSetupOp(ctx, netGroupOp('equal_length_group', input)),
+  );
+}
+
+function registerRoutingTools(registry: SetupRegistry): void {
+  registerSetupTool(
+    registry,
+    {
+      name: 'easyeda_pcb_fanout',
+      title: 'Fan out PCB component pads',
+      description:
+        'Preview or apply batch fanout of vias and stubs for listed PCB components. The native ' +
+        'call only acknowledges a job, so read-back compares track and via totals. Apply needs ' +
+        'confirmWrite; Remove deletes fanout copper.',
+      risk: 'high',
+      destructive: true,
+    },
+    fanoutInput,
+    (ctx, input) => runSetupOp(ctx, fanoutOp(input)),
+  );
+  registerSetupTool(
+    registry,
+    {
+      name: 'easyeda_pcb_clear_routing',
+      title: 'Clear all PCB routing',
+      description:
+        'Preview or apply removal of all routed tracks and vias on the focused PCB. Apply needs ' +
+        'confirmWrite and acknowledgeRoutingLoss, and compares track and via totals before and ' +
+        'after. Only the all scope is exposed; routing is not recoverable here.',
+      risk: 'high',
+      destructive: true,
+    },
+    clearRoutingInput,
+    (ctx, input) => runSetupOp(ctx, clearRoutingOp(input)),
+  );
+}
 
 /** PCB layer, net-class, differential-pair, equal-length and routing setup tools. */
-export function registerPcbSetupTools(_registry: Pick<ToolRegistry, 'register'>): void {
-  // Tools are added by the owning implementation stream.
+export function registerPcbSetupTools(registry: Pick<ToolRegistry, 'register'>): void {
+  registerLayerTools(registry);
+  registerGroupTools(registry);
+  registerRoutingTools(registry);
 }
