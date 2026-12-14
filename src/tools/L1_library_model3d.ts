@@ -226,12 +226,16 @@ function decodeContent(content: string, limit: number): Buffer | Refusal {
   return bytes;
 }
 
+function loadBytes(ctx: ToolContext, input: Input, limit: number): Buffer | Refusal {
+  if (input.contentBase64 === undefined) return loadFile(ctx, input, limit);
+  // fileName is the only name the model keeps on this path; hold it to the same format rule.
+  return (
+    extensionRefusal(input.fileName, input.format) ?? decodeContent(input.contentBase64, limit)
+  );
+}
+
 function prepare(ctx: ToolContext, input: Input): Prepared | Refusal {
-  const limit = payloadLimit(ctx);
-  const bytes =
-    input.contentBase64 !== undefined
-      ? decodeContent(input.contentBase64, limit)
-      : loadFile(ctx, input, limit);
+  const bytes = loadBytes(ctx, input, payloadLimit(ctx));
   if (!Buffer.isBuffer(bytes)) return bytes;
   const sha256 = crypto.createHash('sha256').update(bytes).digest('hex');
   if (input.expectedSha256 !== undefined && input.expectedSha256.toLowerCase() !== sha256) {

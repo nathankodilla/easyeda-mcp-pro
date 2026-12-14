@@ -29,6 +29,13 @@ function str(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value : undefined;
 }
 
+/** JSON serialization turns a trailing `undefined` into `null`; drop trailing omitted args. */
+function nativeArgs(...args: unknown[]): unknown[] {
+  let end = args.length;
+  while (end > 0 && args[end - 1] === undefined) end -= 1;
+  return args.slice(0, end);
+}
+
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -82,6 +89,19 @@ const createInput = z
         ctx.addIssue({ code: 'custom', path: [field], message: `Not used by kind ${value.kind}.` });
       }
     }
+    // createBoard(schematicUuid?, pcbUuid?) has no documented way to skip the first positional
+    // argument; a JSON null is not a documented "omit", so a PCB-only link is refused.
+    if (
+      value.kind === 'board' &&
+      value.pcbUuid !== undefined &&
+      value.schematicUuid === undefined
+    ) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['schematicUuid'],
+        message: 'board with pcbUuid also requires schematicUuid (createBoard cannot skip it).',
+      });
+    }
     if (value.kind === 'schematic_page' && value.schematicUuid === undefined) {
       ctx.addIssue({
         code: 'custom',
@@ -98,6 +118,7 @@ const createOutput = z.object({
   status: z.enum(['preview', 'applied', 'unverified', 'rejected', 'not_applied', 'unknown']),
   ...nativeWriteEnvelopeShape,
   kind: z.enum(KINDS),
+  projectUuid: z.string().optional().describe('Current project UUID, for traceability.'),
   errorCode: z.string().optional(),
   created: z.object({ id: z.string().optional(), name: z.string().optional() }).optional(),
   hint: z.string().optional(),
@@ -117,7 +138,10 @@ const KIND_SPECS: Record<Kind, KindSpec> = {
   schematic: {
     listPath: 'DMT_Schematic.getAllSchematicsInfo',
     idOf: (item) => str(item.uuid),
-    create: (input) => ({ path: 'DMT_Schematic.createSchematic', args: [input.boardName] }),
+    create: (input) => ({
+      path: 'DMT_Schematic.createSchematic',
+      args: nativeArgs(input.boardName),
+    }),
     mismatches: (input, item) =>
       input.boardName !== undefined && item.parentBoardName !== input.boardName
         ? [`parentBoardName is ${String(item.parentBoardName)}, expected ${input.boardName}`]
@@ -135,7 +159,7 @@ const KIND_SPECS: Record<Kind, KindSpec> = {
   pcb: {
     listPath: 'DMT_Pcb.getAllPcbsInfo',
     idOf: (item) => str(item.uuid),
-    create: (input) => ({ path: 'DMT_Pcb.createPcb', args: [input.boardName] }),
+    create: (input) => ({ path: 'DMT_Pcb.createPcb', args: nativeArgs(input.boardName) }),
     mismatches: (input, item) =>
       input.boardName !== undefined && item.parentBoardName !== input.boardName
         ? [`parentBoardName is ${String(item.parentBoardName)}, expected ${input.boardName}`]
@@ -146,7 +170,7 @@ const KIND_SPECS: Record<Kind, KindSpec> = {
     idOf: (item) => str(item.name),
     create: (input) => ({
       path: 'DMT_Board.createBoard',
-      args: [input.schematicUuid, input.pcbUuid],
+      args: nativeArgs(input.schematicUuid, input.pcbUuid),
     }),
     mismatches: (input, item) => {
       const linked = (key: 'schematic' | 'pcb', want?: string): string[] => {
@@ -299,21 +323,12 @@ function failedAttempt(input: CreateInput, attempt: Attempt, readBack: ReadBack)
     errors: [
       error !== undefined
         ? message(error)
-        : 'Native create returned nothing but a new document appeared.',
+        : readBack.newIds.length > 0
+          ? 'Native create returned nothing but a new document appeared.'
+          : 'Native create returned undefined and the single listing shows no new document; the project tree refreshes asynchronously, so the outcome is unknown.',
     ],
     readBack,
     hint: 'Re-list project documents before any retry; no automatic retry was made.',
-  });
-}
-
-function notApplied(input: CreateInput, readBack: ReadBack): CreateOutput {
-  return createResult(input, {
-    success: false,
-    status: 'not_applied',
-    writeOutcome: 'not_applied',
-    errorCode: 'NATIVE_CREATE_FAILED',
-    errors: ['Native create returned undefined and no new document appeared.'],
-    readBack,
   });
 }
 
@@ -361,12 +376,18 @@ function evaluate(
   const newIds = (afterIds ?? []).filter((id) => !known.has(id));
   const readBack = { before: known.size, after: afterIds?.length ?? null, newIds };
   if (attempt.error !== undefined) return failedAttempt(input, attempt, readBack);
-  if (attempt.returned === undefined) {
-    return newIds.length > 0
-      ? failedAttempt(input, attempt, readBack)
-      : notApplied(input, readBack);
-  }
+  // Native undefined never proves failure: the tree refreshes asynchronously.
+  if (attempt.returned === undefined) return failedAttempt(input, attempt, readBack);
   return confirmCreated(input, attempt.returned, after, readBack);
+}
+
+async function currentProjectUuid(ctx: ToolContext): Promise<string | undefined> {
+  try {
+    const info = await callNative(ctx, 'DMT_Project.getCurrentProjectInfo', [], { maxDepth: 2 });
+    return isRec(info) ? str(info.uuid) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 async function createDocument(ctx: ToolContext, raw: unknown): Promise<CreateOutput> {
@@ -379,7 +400,8 @@ async function createDocument(ctx: ToolContext, raw: unknown): Promise<CreateOut
   const attempt = await attemptCreate(ctx, input);
   const skipReadBack = attempt.error !== undefined && unsentOutcome(attempt.error);
   const after = skipReadBack ? undefined : await settleAndList(ctx, input.kind);
-  return evaluate(input, attempt, before, after);
+  const projectUuid = await currentProjectUuid(ctx);
+  return { ...evaluate(input, attempt, before, after), ...(projectUuid ? { projectUuid } : {}) };
 }
 
 // ---------------------------------------------------------------------------

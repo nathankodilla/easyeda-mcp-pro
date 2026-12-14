@@ -65,6 +65,13 @@ describe('catalog input schemas', () => {
     ).toBe(false);
   });
 
+  it('accepts only ELIB_SymbolType members', () => {
+    const parse = (symbolType: number) =>
+      createSymbolInputSchema.safeParse({ libraryUuid: LIB, name: 'S', symbolType }).success;
+    for (const ok of [2, 17, 18, 19, 20, 21, 22, 25, 31]) expect(parse(ok)).toBe(true);
+    for (const bad of [1, 3, 16, 23, 24, 30, 32, 64]) expect(parse(bad)).toBe(false);
+  });
+
   it('requires a symbol reference for devices', () => {
     expect(createDeviceInputSchema.safeParse({ libraryUuid: LIB, name: 'D' }).success).toBe(false);
   });
@@ -91,7 +98,7 @@ describe('catalog input schemas', () => {
 describe('catalog argument builders', () => {
   it('keeps classification positional and leaves optional trailing values undefined', () => {
     const footprint = createFootprintInputSchema.parse({ libraryUuid: LIB, name: 'F' });
-    expect(buildCreateFootprintArgs(footprint)).toEqual([LIB, 'F', [], undefined]);
+    expect(buildCreateFootprintArgs(footprint)).toEqual([LIB, 'F', []]);
     const symbol = createSymbolInputSchema.parse({ libraryUuid: LIB, name: 'S', description: 'd' });
     expect(buildCreateSymbolArgs(symbol)).toEqual([LIB, 'S', [], 2, 'd']);
   });
@@ -110,9 +117,17 @@ describe('catalog argument builders', () => {
       'D',
       [],
       { symbol: { uuid: 's', libraryUuid: LIB }, footprint: { uuid: 'f', libraryUuid: LIB } },
-      undefined,
+      '',
       { designator: 'U', addIntoBom: true },
     ]);
+    const sent = JSON.parse(JSON.stringify(buildCreateDeviceArgs(input))) as unknown[];
+    expect(sent).not.toContain(null);
+    const plain = createDeviceInputSchema.parse({
+      libraryUuid: LIB,
+      name: 'D',
+      symbol: { uuid: 's', libraryUuid: LIB },
+    });
+    expect(JSON.parse(JSON.stringify(buildCreateDeviceArgs(plain)))).toHaveLength(4);
     const bare = createDeviceInputSchema.parse({
       libraryUuid: LIB,
       name: 'D',
@@ -129,10 +144,15 @@ describe('catalog argument builders', () => {
       LIB,
       'FP',
       [],
-      null,
+      '',
       { a: 1 },
       { name: 'Model', uuid: 'm', libraryUuid: 'ml' },
     ]);
+    expect(
+      JSON.parse(
+        JSON.stringify(buildFootprintLinkArgs({ name: 'FP' }, target, model)),
+      ) as unknown[],
+    ).not.toContain(null);
     const device = { uuid: 'd', libraryUuid: LIB };
     expect(buildDeviceLinkArgs({ name: 'D', classification: ['x'] }, device, null)).toEqual([
       'd',
@@ -238,6 +258,22 @@ describe('catalog read-back comparators', () => {
       'thumbnail',
     ]);
     expect(preservationChecks('footprint', { name: 'F' }, { name: 'G' })[0]?.preserved).toBe(false);
+  });
+
+  it('preservationChecks flags a changed device classification', () => {
+    const checks = preservationChecks(
+      'device',
+      { name: 'D', classification: ['a'] },
+      { name: 'D', classification: [] },
+    );
+    expect(checks.filter((entry) => !entry.preserved).map((entry) => entry.field)).toEqual([
+      'classification',
+    ]);
+    expect(
+      preservationChecks('device', { name: 'D' }, { name: 'D', classification: [] }).every(
+        (e) => e.preserved,
+      ),
+    ).toBe(true);
   });
 
   it('checkEditorDocument validates type, uuid and library', () => {

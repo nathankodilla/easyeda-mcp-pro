@@ -178,6 +178,20 @@ describe('easyeda_library_upload_3d_model', () => {
     expect(call).not.toHaveBeenCalled();
   });
 
+  it('rejects a contentBase64 fileName whose extension does not match the format', async () => {
+    const call = vi.fn();
+    const { run } = setup(call);
+    const out = await run({
+      mode: 'apply',
+      confirmWrite: true,
+      fileName: 'part.obj',
+      format: 'stl',
+      contentBase64: BYTES.toString('base64'),
+    });
+    expect(out).toMatchObject({ success: false, errorCode: 'FILE_EXTENSION_MISMATCH' });
+    expect(call).not.toHaveBeenCalled();
+  });
+
   it('treats an undefined native result as not applied', async () => {
     const call = vi
       .fn()
