@@ -1,11 +1,397 @@
+import { z } from 'zod';
 import { type EnvConfig } from '../config/env.js';
+import {
+  NATIVE_API_CONTRACT,
+  callNative,
+  isBridgeNotSent,
+  isNativeUnavailable,
+  nativeWriteEnvelope,
+  nativeWriteEnvelopeShape,
+  type NativeWriteEnvelopeInput,
+  type NativeWriteMode,
+} from './native-call.js';
+import {
+  CONFIRM_REQUIRED,
+  describeEditError,
+  editConfirmField,
+  editModeField,
+  pinPcb,
+  registerEditTool,
+  type PinnedPcb,
+} from './L1_pcb_edit.js';
+import {
+  DANGLING_GROUP_HINT,
+  PCB_COMMAND_GROUP_PATHS,
+  getOpenGroup,
+  markDangling,
+  recordBegin,
+  recordClosed,
+  type TrackedCommandGroup,
+} from './pcb-command-group.js';
 import { type ToolRegistry } from './registry.js';
+import { type ToolContext } from './types.js';
 
-// Stream C: command_group
+const ACTIONS = [
+  'status',
+  'begin',
+  'commit',
+  'rollback',
+  'undo_last',
+  'redo_last',
+  'forget',
+] as const;
+type Action = (typeof ACTIONS)[number];
+
+const DEFAULT_GROUP_NAME = 'easyeda-mcp group';
+const NO_GETTER_NOTE =
+  'EasyEDA exposes no getter for command groups, so this result cannot be read back.';
+const FORGET_NOTE =
+  'Only the server record was cleared; no EasyEDA call was made. A native command group may ' +
+  'still be open in EasyEDA (it allows one at a time): inspect the PCB.';
+
+export const pcbCommandGroupInputSchema = z.object({
+  mode: editModeField,
+  action: z
+    .enum(ACTIONS)
+    .describe(
+      'status reads server tracking; begin/commit/rollback manage a native group; undo_last/redo_last ' +
+        'act on the last committed group; forget clears a dangling server record only.',
+    ),
+  name: z.string().trim().min(1).max(64).optional().describe('Group name for begin.'),
+  groupId: z
+    .string()
+    .trim()
+    .min(1)
+    .max(128)
+    .optional()
+    .describe('Group id for commit/rollback; defaults to the tracked group.'),
+  confirmWrite: editConfirmField,
+});
+type CommandGroupInput = z.infer<typeof pcbCommandGroupInputSchema>;
+
+const trackedGroupSchema = z.object({
+  pcbUuid: z.string(),
+  groupId: z.string().optional(),
+  name: z.string(),
+  owner: z.enum(['external', 'internal']),
+  state: z.enum(['open', 'dangling']),
+  openedAt: z.number(),
+  danglingReason: z.string().optional(),
+});
+
+export const pcbCommandGroupOutputSchema = z.object({
+  ...nativeWriteEnvelopeShape,
+  action: z.enum(ACTIONS),
+  targetPcbUuid: z.string().optional(),
+  plan: z.array(z.object({ path: z.string(), args: z.array(z.unknown()) })),
+  trackedGroup: trackedGroupSchema.nullable(),
+  serverRecordCleared: z.boolean().optional(),
+  warnings: z.array(z.string()),
+});
+type CommandGroupOutput = z.infer<typeof pcbCommandGroupOutputSchema>;
+
+interface Step {
+  path: string;
+  args: unknown[];
+}
+
+interface GroupCall {
+  ctx: ToolContext;
+  pin: PinnedPcb;
+  input: CommandGroupInput;
+  tracked: TrackedCommandGroup | undefined;
+  step?: Step;
+}
+
+function output(
+  action: Action,
+  envelope: NativeWriteEnvelopeInput,
+  extra: {
+    pin?: PinnedPcb;
+    step?: Step;
+    serverRecordCleared?: boolean;
+    warnings?: string[];
+  } = {},
+): CommandGroupOutput {
+  const pcbUuid = extra.pin?.pinned.uuid;
+  return {
+    ...nativeWriteEnvelope(envelope),
+    action,
+    ...(pcbUuid ? { targetPcbUuid: pcbUuid } : {}),
+    plan: extra.step ? [extra.step] : [],
+    trackedGroup: pcbUuid ? (getOpenGroup(pcbUuid) ?? null) : null,
+    ...(extra.serverRecordCleared !== undefined
+      ? { serverRecordCleared: extra.serverRecordCleared }
+      : {}),
+    warnings: extra.warnings ?? [],
+  };
+}
+
+function refuse(call: Pick<GroupCall, 'input' | 'pin' | 'step'>, errors: string[]) {
+  return output(
+    call.input.action,
+    { mode: call.input.mode, writeOutcome: 'not_attempted', errors },
+    { pin: call.pin, step: call.step },
+  );
+}
+
+/** Native call outcome: true / other reply / thrown before send / thrown after send. */
+type CallResult =
+  | { kind: 'reply'; reply: unknown }
+  | { kind: 'not_sent'; error: unknown }
+  | { kind: 'failed'; error: unknown };
+
+async function send(call: GroupCall, step: Step): Promise<CallResult> {
+  try {
+    return {
+      kind: 'reply',
+      reply: await callNative(call.ctx, step.path, step.args, call.pin.opts),
+    };
+  } catch (error) {
+    const notSent = isBridgeNotSent(error) || isNativeUnavailable(error);
+    return notSent ? { kind: 'not_sent', error } : { kind: 'failed', error };
+  }
+}
+
+function unknownAfterFailure(call: GroupCall, step: Step, message: string, dangle: boolean) {
+  if (dangle) {
+    markDangling(call.pin.pinned.uuid, message, {
+      name: call.tracked?.name ?? call.input.name ?? DEFAULT_GROUP_NAME,
+      owner: 'external',
+    });
+  }
+  return output(
+    call.input.action,
+    {
+      mode: 'apply',
+      writeOutcome: 'unknown',
+      errors: [message, ...(dangle ? [DANGLING_GROUP_HINT] : [])],
+    },
+    { pin: call.pin, step },
+  );
+}
+
+function readGroupId(reply: unknown): string | undefined {
+  const id =
+    typeof reply === 'object' && reply !== null && !Array.isArray(reply)
+      ? (reply as Record<string, unknown>).groupId
+      : undefined;
+  return typeof id === 'string' && id.trim() !== '' ? id : undefined;
+}
+
+// ── per-action planning ────────────────────────────────────────────────────
+
+interface ActionPlan {
+  step?: Step;
+  problems: string[];
+}
+
+function openGroupProblem(tracked: TrackedCommandGroup | undefined): string[] {
+  if (!tracked) return [];
+  return [
+    `COMMAND_GROUP_${tracked.state === 'dangling' ? 'DANGLING' : 'OPEN'}: a ${tracked.state} group ` +
+      `"${tracked.name}" is tracked on this PCB; commit, roll back or forget it first.`,
+  ];
+}
+
+function planBegin(input: CommandGroupInput, tracked?: TrackedCommandGroup): ActionPlan {
+  return {
+    step: { path: PCB_COMMAND_GROUP_PATHS.begin, args: [input.name ?? DEFAULT_GROUP_NAME] },
+    problems: openGroupProblem(tracked),
+  };
+}
+
+function closeProblems(input: CommandGroupInput, tracked?: TrackedCommandGroup): string[] {
+  if (tracked?.owner === 'internal' && tracked.state === 'open') {
+    return ['COMMAND_GROUP_BUSY: a PCB write tool owns the open group; wait for it to finish.'];
+  }
+  if (tracked?.state === 'open' && input.groupId && input.groupId !== tracked.groupId) {
+    return [`GROUP_ID_MISMATCH: the tracked open group id is ${tracked.groupId ?? 'unknown'}.`];
+  }
+  if (!input.groupId && !tracked?.groupId) {
+    return ['NO_GROUP_ID: no tracked group id; pass groupId, or use forget for a dangling record.'];
+  }
+  return [];
+}
+
+function planClose(path: string) {
+  return (input: CommandGroupInput, tracked?: TrackedCommandGroup): ActionPlan => {
+    const problems = closeProblems(input, tracked);
+    const groupId = input.groupId ?? tracked?.groupId;
+    return { problems, ...(groupId ? { step: { path, args: [groupId] } } : {}) };
+  };
+}
+
+function planHistory(path: string) {
+  return (_input: CommandGroupInput, tracked?: TrackedCommandGroup): ActionPlan => ({
+    step: { path, args: [] },
+    problems: openGroupProblem(tracked),
+  });
+}
+
+function planForget(_input: CommandGroupInput, tracked?: TrackedCommandGroup): ActionPlan {
+  if (!tracked) return { problems: ['NO_TRACKED_GROUP: nothing is tracked for this PCB.'] };
+  if (tracked.owner === 'internal' && tracked.state === 'open') {
+    return { problems: ['COMMAND_GROUP_BUSY: a PCB write tool owns the open group right now.'] };
+  }
+  return { problems: [] };
+}
+
+// ── per-action apply ───────────────────────────────────────────────────────
+
+async function applyBegin(call: GroupCall, step: Step): Promise<CommandGroupOutput> {
+  const result = await send(call, step);
+  if (result.kind === 'not_sent') return refuse(call, [describeEditError(result.error, step.path)]);
+  if (result.kind === 'failed') {
+    return unknownAfterFailure(call, step, describeEditError(result.error, step.path), true);
+  }
+  const groupId = readGroupId(result.reply);
+  if (!groupId) {
+    return unknownAfterFailure(
+      call,
+      step,
+      'COMMAND_GROUP_STATE_UNKNOWN: begin returned no group id.',
+      true,
+    );
+  }
+  recordBegin(call.pin.pinned.uuid, groupId, String(step.args[0]), 'external');
+  return output(
+    'begin',
+    { mode: 'apply', writeOutcome: 'applied', readBack: { groupId }, errors: [] },
+    { pin: call.pin, step, warnings: [NO_GETTER_NOTE] },
+  );
+}
+
+async function applyClose(call: GroupCall, step: Step): Promise<CommandGroupOutput> {
+  const result = await send(call, step);
+  if (result.kind === 'not_sent') return refuse(call, [describeEditError(result.error, step.path)]);
+  if (result.kind === 'failed') {
+    return unknownAfterFailure(call, step, describeEditError(result.error, step.path), true);
+  }
+  if (result.reply !== true) {
+    const message = `NATIVE_REJECTED: ${step.path} returned ${JSON.stringify(result.reply) ?? 'undefined'}.`;
+    return unknownAfterFailure(call, step, message, true);
+  }
+  recordClosed(call.pin.pinned.uuid);
+  const readHint =
+    call.input.action === 'rollback'
+      ? 'Read back the affected primitives to confirm the rollback.'
+      : NO_GETTER_NOTE;
+  return output(
+    call.input.action,
+    { mode: 'apply', writeOutcome: 'applied', readBack: { nativeResult: true }, errors: [] },
+    { pin: call.pin, step, warnings: [readHint] },
+  );
+}
+
+async function applyHistory(call: GroupCall, step: Step): Promise<CommandGroupOutput> {
+  const result = await send(call, step);
+  if (result.kind === 'not_sent') return refuse(call, [describeEditError(result.error, step.path)]);
+  if (result.kind === 'failed' || result.reply !== true) {
+    const message =
+      result.kind === 'failed'
+        ? describeEditError(result.error, step.path)
+        : `NATIVE_REJECTED: ${step.path} returned ${JSON.stringify(result.reply) ?? 'undefined'}; nothing shows it ran.`;
+    return unknownAfterFailure(call, step, message, false);
+  }
+  return output(
+    call.input.action,
+    { mode: 'apply', writeOutcome: 'applied', readBack: { nativeResult: true }, errors: [] },
+    { pin: call.pin, step, warnings: ['Read back the affected primitives to confirm.'] },
+  );
+}
+
+function applyForget(call: GroupCall): CommandGroupOutput {
+  const cleared = recordClosed(call.pin.pinned.uuid);
+  return output(
+    'forget',
+    { mode: 'apply', writeOutcome: 'not_attempted', errors: [] },
+    { pin: call.pin, serverRecordCleared: cleared, warnings: [FORGET_NOTE] },
+  );
+}
+
+interface ActionSpec {
+  plan: (input: CommandGroupInput, tracked?: TrackedCommandGroup) => ActionPlan;
+  apply: (call: GroupCall, step: Step) => Promise<CommandGroupOutput> | CommandGroupOutput;
+}
+
+const ACTION_SPECS: Record<Exclude<Action, 'status'>, ActionSpec> = {
+  begin: { plan: planBegin, apply: applyBegin },
+  commit: { plan: planClose(PCB_COMMAND_GROUP_PATHS.commit), apply: applyClose },
+  rollback: { plan: planClose(PCB_COMMAND_GROUP_PATHS.rollback), apply: applyClose },
+  undo_last: { plan: planHistory(PCB_COMMAND_GROUP_PATHS.undoLast), apply: applyHistory },
+  redo_last: { plan: planHistory(PCB_COMMAND_GROUP_PATHS.redoLast), apply: applyHistory },
+  forget: { plan: planForget, apply: (call) => applyForget(call) },
+};
+
+function rawMode(raw: unknown): NativeWriteMode {
+  return typeof raw === 'object' && raw !== null && (raw as { mode?: unknown }).mode === 'apply'
+    ? 'apply'
+    : 'preview';
+}
+
+async function handleCommandGroup(ctx: ToolContext, raw: unknown): Promise<CommandGroupOutput> {
+  const parsed = pcbCommandGroupInputSchema.safeParse(raw);
+  if (!parsed.success) {
+    const action = (raw as { action?: unknown } | null)?.action;
+    return output(ACTIONS.includes(action as Action) ? (action as Action) : 'status', {
+      mode: rawMode(raw),
+      writeOutcome: 'not_attempted',
+      errors: [`INVALID_INPUT: ${parsed.error.issues.map((i) => i.message).join('; ')}`],
+    });
+  }
+  const input = parsed.data;
+  if (input.action !== 'status' && input.mode === 'apply' && input.confirmWrite !== true) {
+    return output(input.action, {
+      mode: 'apply',
+      writeOutcome: 'not_attempted',
+      errors: [CONFIRM_REQUIRED],
+    });
+  }
+  const pin = await pinPcb(ctx, raw);
+  if (typeof pin === 'string') {
+    return output(input.action, { mode: input.mode, writeOutcome: 'not_attempted', errors: [pin] });
+  }
+  if (input.action === 'status') {
+    return output(
+      'status',
+      { mode: input.mode, writeOutcome: 'not_attempted', errors: [] },
+      { pin },
+    );
+  }
+  const tracked = getOpenGroup(pin.pinned.uuid);
+  const spec = ACTION_SPECS[input.action];
+  const plan = spec.plan(input, tracked);
+  const call: GroupCall = { ctx, pin, input, tracked, ...(plan.step ? { step: plan.step } : {}) };
+  if (plan.problems.length > 0) return refuse(call, plan.problems);
+  if (input.mode === 'preview') {
+    return output(
+      input.action,
+      { mode: 'preview', writeOutcome: 'not_attempted', errors: [] },
+      { pin, step: plan.step },
+    );
+  }
+  return spec.apply(call, plan.step ?? { path: 'server-memory', args: [] });
+}
+
 /** Native PCB command group tool (begin/commit/rollback/undo/redo/status). */
 export function registerPcbCommandGroupTools(
-  _registry: Pick<ToolRegistry, 'register'>,
+  registry: Pick<ToolRegistry, 'register'>,
   _config?: EnvConfig,
 ): void {
-  // Tools are added by the owning implementation stream.
+  registerEditTool(
+    registry,
+    {
+      name: 'easyeda_pcb_command_group',
+      title: 'Manage the PCB native command group',
+      description:
+        `Status, begin, commit, roll back, undo or redo a native PCB command group (${NATIVE_API_CONTRACT}, beta). ` +
+        'Writes need mode apply and confirmWrite. Rollback and undo discard edits. forget clears a dangling server record only.',
+      risk: 'medium',
+      destructive: true,
+    },
+    pcbCommandGroupInputSchema,
+    pcbCommandGroupOutputSchema,
+    handleCommandGroup,
+  );
 }
