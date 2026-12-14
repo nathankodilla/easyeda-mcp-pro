@@ -7,6 +7,7 @@ export type LayoutIssueCode =
   | 'LAYOUT_COMPONENT_IN_KEEPOUT'
   | 'LAYOUT_COMPONENT_COLLISION'
   | 'LAYOUT_COMPONENT_NOT_ON_BOARD'
+  | 'LAYOUT_COMPONENT_ROTATION_UNKNOWN'
   | 'LAYOUT_INVALID_COMPONENT'
   | 'LAYOUT_INVALID_BOARD'
   | 'LAYOUT_PATH_TOO_SHORT'
@@ -70,7 +71,10 @@ export interface ComponentPlacementInput {
   footprint?: string;
   widthMm: number;
   heightMm: number;
+  /** Requested rotation (degrees). Omitted keeps the part's current native rotation. */
   rotation?: number;
+  /** Current native rotation read back from the board; used for bounds when rotation is omitted. */
+  existingRotation?: number;
   fixed?: boolean;
 }
 

@@ -28,7 +28,11 @@ class FakeBoard {
   eqGroups: Json[] = [];
   pairs: Json[] = [];
   tracks = 12;
+  /** Non-copper PCB_PrimitiveLine rows (silkscreen) that pcb.listTracks also lists. */
+  silkLines = 0;
   vias = 4;
+  /** undefined = the @alpha getTheNumberOfCopperLayers is absent; a number overrides it. */
+  nativeCopperCount: number | 'derived' | undefined = undefined;
   components = ['comp-1', 'comp-2'];
   faults = new Map<string, Fault>();
   calls: Array<{ path: string; args: unknown[]; timeoutMs?: number }> = [];
@@ -52,11 +56,33 @@ class FakeBoard {
   }
 
   private copperCount(): number {
-    return this.layers.filter((l) => l.type === 'SIGNAL' && l.layerStatus !== 0).length;
+    return this.layers.filter(
+      (l) => (l.type === 'SIGNAL' || l.type === 'PLANE') && l.id <= 44 && l.layerStatus !== 0,
+    ).length;
   }
 
+  private nativeCopper(): number {
+    if (this.nativeCopperCount === undefined) throw new Error('not a function');
+    return this.nativeCopperCount === 'derived' ? this.copperCount() : this.nativeCopperCount;
+  }
+
+  private trackRows(params: Json): Json {
+    const rows = [
+      ...Array.from({ length: this.tracks }, (_, i) => ({ primitiveId: `t${i}`, layer: 1 })),
+      ...Array.from({ length: this.silkLines }, (_, i) => ({ primitiveId: `s${i}`, layer: 3 })),
+    ];
+    const offset = Number(params.offset ?? 0);
+    const limit = Number(params.limit ?? rows.length);
+    this.trackPages += 1;
+    return { total: rows.length, items: rows.slice(offset, offset + limit) };
+  }
+
+  trackPages = 0;
+
   private setCopper(count: number): boolean {
-    this.layers = this.layers.filter((l) => !(l.type === 'SIGNAL' && l.id >= 15));
+    this.layers = this.layers.filter(
+      (l) => !((l.type === 'SIGNAL' || l.type === 'PLANE') && l.id >= 15),
+    );
     for (let i = 0; i < count - 2; i += 1) {
       this.layers.push({ id: 15 + i, name: `Inner${i + 1}`, type: 'SIGNAL', layerStatus: 1 });
     }
@@ -144,6 +170,7 @@ class FakeBoard {
     const table: Record<string, () => unknown> = {
       'DMT_Project.getCurrentProjectInfo': () => ({ uuid: FakeBoard.projectId }),
       'PCB_Layer.getAllLayers': () => this.layers.map((l) => ({ ...l })),
+      'PCB_Layer.getTheNumberOfCopperLayers': () => this.nativeCopper(),
       'PCB_Net.getAllNetsName': () => [...this.nets],
       'PCB_Drc.getAllNetClasses': () =>
         this.netClasses.map((g) => ({ ...g, nets: [...(g.nets as string[])] })),
@@ -181,7 +208,7 @@ class FakeBoard {
     if (method.startsWith('pcb.list') && params.projectId !== FakeBoard.projectId) {
       throw new Error(`${method}: PCB project identity unavailable`);
     }
-    if (method === 'pcb.listTracks') return { total: this.tracks, items: [] };
+    if (method === 'pcb.listTracks') return this.trackRows(params);
     if (method === 'pcb.listVias') return { total: this.vias, items: [] };
     if (method === 'pcb.listComponents') {
       return {
@@ -239,9 +266,9 @@ describe('PCB setup tools', () => {
       const expected: Record<string, { risk: string; destructive: boolean }> = {
         easyeda_pcb_set_copper_layer_count: { risk: 'high', destructive: true },
         easyeda_pcb_add_custom_layer: { risk: 'medium', destructive: false },
-        easyeda_pcb_manage_net_class: { risk: 'medium', destructive: false },
-        easyeda_pcb_manage_differential_pair: { risk: 'medium', destructive: false },
-        easyeda_pcb_manage_equal_length_group: { risk: 'medium', destructive: false },
+        easyeda_pcb_manage_net_class: { risk: 'high', destructive: true },
+        easyeda_pcb_manage_differential_pair: { risk: 'high', destructive: true },
+        easyeda_pcb_manage_equal_length_group: { risk: 'high', destructive: true },
         easyeda_pcb_fanout: { risk: 'high', destructive: true },
         easyeda_pcb_clear_routing: { risk: 'high', destructive: true },
       };
@@ -330,6 +357,49 @@ describe('PCB setup tools', () => {
       const allowed = await run(name, { ...apply, layerCount: 2, allowReduction: true });
       expect(allowed).toMatchObject({ writeOutcome: 'applied', verified: true });
       expect(board.copper()).toBe(2);
+    });
+
+    it('counts enabled PLANE inner layers, so a 6-layer plane stack-up needs allowReduction', async () => {
+      board.layers = [
+        { id: 1, name: 'Top', type: 'SIGNAL', layerStatus: 1 },
+        { id: 2, name: 'Bottom', type: 'SIGNAL', layerStatus: 1 },
+        { id: 15, name: 'GND1', type: 'PLANE', layerStatus: 1 },
+        { id: 16, name: 'PWR', type: 'PLANE', layerStatus: 1 },
+        { id: 17, name: 'GND2', type: 'PLANE', layerStatus: 2 },
+        { id: 18, name: 'GND3', type: 'PLANE', layerStatus: 1 },
+        { id: 19, name: 'Unused', type: 'PLANE', layerStatus: 0 },
+        { id: 3, name: 'TopSilk', type: 'SILKSCREEN', layerStatus: 1 },
+      ];
+      const refused = await run(name, { ...apply, layerCount: 4 });
+      expect(refused).toMatchObject({ writeOutcome: 'not_attempted' });
+      expect((refused.errors as string[])[0]).toContain('REDUCTION_NOT_ACKNOWLEDGED: 6 -> 4');
+      expect(refused.readBack).toMatchObject({
+        before: { copperLayerCount: 6, copperLayerCountSource: 'getAllLayers' },
+      });
+      expect(board.writes()).toEqual([]);
+    });
+
+    it('prefers the native copper layer counter when it answers', async () => {
+      board.nativeCopperCount = 6;
+      const refused = await run(name, { ...apply, layerCount: 4 });
+      expect((refused.errors as string[])[0]).toContain('REDUCTION_NOT_ACKNOWLEDGED: 6 -> 4');
+      expect(refused.readBack).toMatchObject({
+        before: { copperLayerCount: 6, copperLayerCountSource: 'getTheNumberOfCopperLayers' },
+      });
+      board.nativeCopperCount = 'derived';
+      const applied = await run(name, { ...apply, layerCount: 4 });
+      expect(applied).toMatchObject({ writeOutcome: 'applied', verified: true });
+      expect(applied.readBack).toMatchObject({
+        after: { copperLayerCount: 4, copperLayerCountSource: 'getTheNumberOfCopperLayers' },
+      });
+    });
+
+    it('falls back to the layer list when the native counter returns garbage', async () => {
+      board.nativeCopperCount = 0;
+      const out = await run(name, { layerCount: 4 });
+      expect(out.readBack).toMatchObject({
+        before: { copperLayerCount: 2, copperLayerCountSource: 'getAllLayers' },
+      });
     });
 
     it('rejects a no-op change', async () => {
@@ -750,6 +820,16 @@ describe('PCB setup tools', () => {
       });
     });
 
+    it('counts only copper track segments, not silkscreen lines', async () => {
+      board.silkLines = 7;
+      const out = await run(name, { ...apply, ...base });
+      expect(out).toMatchObject({ writeOutcome: 'applied', verified: true });
+      expect(out.readBack).toMatchObject({
+        before: { tracks: 12, vias: 4 },
+        after: { tracks: 20, vias: 12 },
+      });
+    });
+
     it('rejects unknown component ids before writing', async () => {
       const out = await run(name, {
         ...apply,
@@ -863,6 +943,36 @@ describe('PCB setup tools', () => {
       const out = await run(name, { ...apply, acknowledgeRoutingLoss: true });
       expect((out.errors as string[])[0]).toContain('NOTHING_TO_CLEAR');
       expect(board.writes()).toEqual([]);
+    });
+
+    it('treats a board with only silkscreen lines as nothing to clear', async () => {
+      board.tracks = 0;
+      board.vias = 0;
+      board.silkLines = 9;
+      const out = await run(name, { ...apply, acknowledgeRoutingLoss: true });
+      expect((out.errors as string[])[0]).toContain('NOTHING_TO_CLEAR');
+      expect(board.writes()).toEqual([]);
+    });
+
+    it('pages through long line lists and keeps the copper count exact', async () => {
+      board.tracks = 1_500;
+      board.silkLines = 700;
+      const out = await run(name, {});
+      expect(out.readBack).toMatchObject({ before: { tracks: 1_500, vias: 4 } });
+      expect(board.trackPages).toBe(3);
+    });
+
+    it('fails closed when the line total changes across pages', async () => {
+      board.tracks = 1_500;
+      const real = board.bridge.bind(board);
+      board.bridge = (method, params, opts) => {
+        const reply = real(method, params, opts) as Json;
+        if (method === 'pcb.listTracks' && Number(params.offset) === 0) board.tracks += 1;
+        return reply;
+      };
+      const out = await run(name, {});
+      expect(out).toMatchObject({ writeOutcome: 'not_attempted' });
+      expect((out.errors as string[])[0]).toContain('NATIVE_RESULT_INVALID');
     });
 
     it('flags unchanged counts as a read-back mismatch', async () => {

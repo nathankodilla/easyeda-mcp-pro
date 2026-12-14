@@ -177,7 +177,7 @@ function createDependencies() {
         viaPrimitiveId,
         expectedNet,
       })),
-      deletePrimitives: vi.fn(async () => ({ deleted: [], notFound: [] })),
+      deletePrimitives: vi.fn(async () => ({ deleted: [], notFound: [], failed: [] })),
     },
     libraryEditorOperations: {
       editorState: vi.fn(async (params: Record<string, unknown>) => ({

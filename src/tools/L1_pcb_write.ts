@@ -13,6 +13,7 @@ import {
   type PcbComponentTransformState,
 } from '../pcb-layout/index.js';
 import { getGlobalTransactionManager, type TransactionManager } from '../transactions/manager.js';
+import { callNative, nativeState } from './native-call.js';
 import {
   pcbZonePreviewSchema,
   pcbZoneRectangleSchema,
@@ -1284,8 +1285,47 @@ const pcbViaReadBackSchema = z.object({
   y: z.unknown().optional(),
   holeDiameter: z.unknown().optional(),
   diameter: z.unknown().optional(),
+  viaType: z.unknown().optional(),
+  designRuleBlindViaName: z.unknown().optional(),
 });
 type PcbViaReadBack = z.infer<typeof pcbViaReadBackSchema>;
+
+interface ViaTypeReadBack {
+  viaType: unknown;
+  designRuleBlindViaName: unknown;
+}
+
+/** ViaType and DesignRuleBlindViaName from the native getters (normalised `state`); pcb.listVias
+ * does not carry them. Undefined when the via or its ViaType getter cannot be read. */
+async function readViaTypeMetadata(
+  ctx: ToolContext,
+  primitiveId: string,
+): Promise<ViaTypeReadBack | undefined> {
+  try {
+    const state = nativeState(await callNative(ctx, 'PCB_PrimitiveVia.get', [primitiveId]));
+    if (!state || !('ViaType' in state)) return undefined;
+    return { viaType: state.ViaType, designRuleBlindViaName: state.DesignRuleBlindViaName };
+  } catch {
+    return undefined;
+  }
+}
+
+/** A blind rule only belongs to blind/buried vias; others read back null or empty. */
+function blindRuleMatches(actual: unknown, expected: PcbAddViaInput): boolean {
+  return expected.viaType === 'blind_buried'
+    ? actual === expected.blindViaRuleName
+    : actual === null || actual === '' || actual === undefined;
+}
+
+function viaTypeMismatches(meta: ViaTypeReadBack | undefined, expected: PcbAddViaInput): string[] {
+  if (!meta) return ['viaType (native ViaType metadata unavailable)'];
+  const mismatches: string[] = [];
+  if (meta.viaType !== VIA_TYPE_VALUES[expected.viaType]) mismatches.push('viaType');
+  if (!blindRuleMatches(meta.designRuleBlindViaName, expected)) {
+    mismatches.push('designRuleBlindViaName');
+  }
+  return mismatches;
+}
 
 const pcbAddViaOutputSchema = z.object({
   success: z.boolean(),
@@ -1330,12 +1370,13 @@ async function verifyCreatedVia(ctx: ToolContext, expected: PcbAddViaInput, prim
         error: 'The created via was not found by pcb.listVias read-back.',
       };
     }
-    const mismatches = viaMismatches(readBack, expected);
+    const meta = await readViaTypeMetadata(ctx, primitiveId);
+    const mismatches = [...viaMismatches(readBack, expected), ...viaTypeMismatches(meta, expected)];
     return {
       success: mismatches.length === 0,
       primitiveId,
       verified: mismatches.length === 0,
-      readBack,
+      readBack: { ...readBack, ...meta },
       ...(mismatches.length > 0
         ? { error: `Via read-back mismatch: ${mismatches.join(', ')}.` }
         : {}),
@@ -1380,24 +1421,95 @@ async function handlePcbAddVia(ctx: ToolContext, params: unknown) {
   return verifyCreatedVia(ctx, p, primitiveId);
 }
 
+interface RotatablePlacement {
+  primitiveId?: string;
+  rotation?: number;
+  existingRotation?: number;
+}
+
+/** Current native rotation per component primitive id, from one project-scoped read. */
+async function readComponentRotations(ctx: ToolContext): Promise<Map<string, number>> {
+  const projectId = await currentPcbProjectId(ctx);
+  const listed = await ctx.bridge.call<{ projectId: string }, { items?: unknown }>(
+    'pcb.listComponents',
+    { projectId },
+  );
+  const rotations = new Map<string, number>();
+  for (const item of Array.isArray(listed?.items) ? listed.items : []) {
+    const { primitiveId, rotation } = (item ?? {}) as { primitiveId?: unknown; rotation?: unknown };
+    if (
+      typeof primitiveId === 'string' &&
+      typeof rotation === 'number' &&
+      Number.isFinite(rotation)
+    )
+      rotations.set(primitiveId, rotation);
+  }
+  return rotations;
+}
+
+/**
+ * An omitted rotation keeps the part's current native angle, so placement bounds must use
+ * that angle. Fill `existingRotation` from the board for such parts. A failed read leaves it
+ * unset; the planner then blocks apply with LAYOUT_COMPONENT_ROTATION_UNKNOWN.
+ */
+export async function withExistingRotations<T extends RotatablePlacement>(
+  ctx: ToolContext,
+  items: readonly T[],
+): Promise<T[]> {
+  const needsRotation = (item: T) => Boolean(item.primitiveId) && item.rotation === undefined;
+  if (!items.some(needsRotation)) return [...items];
+  let rotations: Map<string, number>;
+  try {
+    rotations = await readComponentRotations(ctx);
+  } catch {
+    return [...items];
+  }
+  return items.map((item) => {
+    const existing = needsRotation(item) ? rotations.get(item.primitiveId as string) : undefined;
+    return existing === undefined ? item : { ...item, existingRotation: existing };
+  });
+}
+
+interface PcbDeleteReply {
+  success?: boolean;
+  deletedCount?: number;
+  deleted?: string[];
+  notFound?: string[];
+  /** Deletion attempted or ownership unreadable, absence not proven: outcome unknown. */
+  failed?: string[];
+}
+
+/** Success only when the bridge says so AND every id is proven deleted (none missing/failed). */
+function pcbDeleteOutcome(primitiveIds: string[], result: PcbDeleteReply | undefined) {
+  const reply = result ?? {};
+  const deleted = reply.deleted ?? [];
+  const failed = reply.failed ?? [];
+  const allDeleted =
+    primitiveIds.every((id) => deleted.includes(id)) &&
+    (reply.notFound ?? []).length === 0 &&
+    failed.length === 0;
+  return {
+    success: reply.success === true && allDeleted,
+    deletedCount: reply.deletedCount,
+    deleted: reply.deleted,
+    notFound: reply.notFound,
+    ...(failed.length > 0
+      ? {
+          failed,
+          error: `Deletion of ${failed.join(', ')} was not verified; the outcome is unknown. Read back the PCB before any retry.`,
+        }
+      : {}),
+  };
+}
+
 async function handlePcbDeletePrimitives(ctx: ToolContext, params: unknown) {
   const p = params as { primitiveIds: string[] };
   try {
-    const result = await ctx.bridge.call<
-      Record<string, unknown>,
-      { success?: boolean; deletedCount?: number; deleted?: string[]; notFound?: string[] }
-    >('pcb.deleteComponent', {
-      primitiveIds: p.primitiveIds,
-    });
-    const deleted = result?.deleted ?? [];
-    const allDeleted =
-      p.primitiveIds.every((id) => deleted.includes(id)) && (result?.notFound?.length ?? 0) === 0;
-    return {
-      success: result?.success === true && allDeleted,
-      deletedCount: result?.deletedCount,
-      deleted: result?.deleted,
-      notFound: result?.notFound,
-    };
+    const result = await ctx.bridge.call<Record<string, unknown>, PcbDeleteReply | undefined>(
+      'pcb.deleteComponent',
+      { primitiveIds: p.primitiveIds },
+    );
+    return pcbDeleteOutcome(p.primitiveIds, result);
   } catch (err) {
     return { success: false, error: errorMessage(err) };
   }
@@ -1476,7 +1588,12 @@ function registerPcbWriteTools(
     }),
     handler: async (ctx: ToolContext, params: unknown) => {
       const p = params as Parameters<typeof planComponentGroupPlacement>[0];
-      const plan = planComponentGroupPlacement(p);
+      // Preview stays bridge-free; a confirmed apply reads current rotations for the bounds.
+      const confirmedApply = p.mode === 'apply' && p.confirmWrite === true;
+      const plan = planComponentGroupPlacement({
+        ...p,
+        components: confirmedApply ? await withExistingRotations(ctx, p.components) : p.components,
+      });
       if (p.mode !== 'apply') {
         return {
           success: !plan.blocked,
@@ -1971,6 +2088,10 @@ function registerPcbWriteTools(
       deletedCount: z.number().optional(),
       deleted: z.array(z.string()).optional(),
       notFound: z.array(z.string()).optional(),
+      failed: z
+        .array(z.string())
+        .optional()
+        .describe('Ids whose deletion could not be proven by read-back (outcome unknown).'),
       error: z.string().optional(),
     }),
     handler: (ctx: ToolContext, params: unknown) => handlePcbDeletePrimitives(ctx, params),

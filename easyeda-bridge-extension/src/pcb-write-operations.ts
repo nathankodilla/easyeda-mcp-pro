@@ -124,8 +124,12 @@ export function createPcbWriteOperations({
   }
 
   async function addVia(params: Record<string, unknown>): Promise<unknown> {
-    // pro-api-types 0.4.33: create(net, x, y, holeDiameter, diameter, viaType,
-    // designRuleBlindViaName, solderMaskExpansion, primitiveLock); null = not blind / follow rule.
+    // create(net, x, y, holeDiameter, diameter, viaType, designRuleBlindViaName, ...). The
+    // first seven positions agree between pro-api-types 0.4.33 and the older live probe; the
+    // tail (solderMaskExpansion / primitiveLock) does not, so it is never sent. The blind rule
+    // name is sent only for blind/buried vias (viaType 1).
+    const viaType = params.viaType ?? 0;
+    const blindRule = viaType === 1 ? [params.blindViaRuleName] : [];
     return {
       primitiveId: await create(
         'PCB_PrimitiveVia.create',
@@ -134,10 +138,8 @@ export function createPcbWriteOperations({
         params.y,
         params.holeSize,
         params.outerDiameter,
-        params.viaType ?? 0,
-        params.blindViaRuleName ?? null,
-        null,
-        false,
+        viaType,
+        ...blindRule,
       ),
     };
   }

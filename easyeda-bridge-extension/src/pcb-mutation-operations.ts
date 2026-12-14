@@ -5,7 +5,11 @@ export interface PcbMutationOperationDependencies {
   callFirst: ApiRuntime['callFirst'];
   readFirstPath: ApiRuntime['readFirstPath'];
   requireActivePcbContext(): Promise<unknown>;
-  deletePrimitives(ids: string[]): Promise<{ deleted: string[]; notFound: string[] }>;
+  deletePrimitives(ids: string[]): Promise<{
+    deleted: string[];
+    notFound: string[];
+    failed: string[];
+  }>;
 }
 
 const PCB_COMPONENT_TRANSFORM_FIELDS = new Set(['layer', 'x', 'y', 'rotation', 'primitiveLock']);
@@ -964,6 +968,7 @@ export interface PcbMutationOperations {
     deletedCount: number;
     deleted: string[];
     notFound: string[];
+    failed: string[];
   }>;
 }
 
@@ -1066,14 +1071,16 @@ export function createPcbMutationOperations({
     deletedCount: number;
     deleted: string[];
     notFound: string[];
+    failed: string[];
   }> {
     const ids = Array.isArray(params.primitiveIds) ? (params.primitiveIds as string[]) : [];
     const result = await deletePrimitives(ids);
     return {
-      success: result.notFound.length === 0,
+      success: result.notFound.length === 0 && result.failed.length === 0,
       deletedCount: result.deleted.length,
       deleted: result.deleted,
       notFound: result.notFound,
+      failed: result.failed,
     };
   }
 

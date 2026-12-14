@@ -11,6 +11,7 @@ import {
   layoutIssueSchema,
   layoutOperationSchema,
   layoutApplyResultSchema,
+  withExistingRotations,
 } from './L1_pcb_write.js';
 import { validateCircuitIR } from '../circuit/circuit-ir.js';
 import {
@@ -134,7 +135,10 @@ function registerFloorplanTool(registry: { register: (def: ToolDefinition) => vo
         };
       }
 
-      const plan = planFloorplan({ ...p, circuitIR });
+      // Preview stays bridge-free; a confirmed apply reads current rotations for the bounds.
+      const confirmedApply = p.mode === 'apply' && p.confirmWrite === true;
+      const devices = confirmedApply ? await withExistingRotations(ctx, p.devices) : p.devices;
+      const plan = planFloorplan({ ...p, devices, circuitIR });
       const base = {
         project_id: plan.projectId,
         transaction_id: plan.transactionId,

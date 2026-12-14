@@ -120,6 +120,73 @@ describe('pcb layout planner', () => {
     expect(plan.issues.some((entry) => entry.code === 'LAYOUT_COMPONENT_OUTSIDE_BOARD')).toBe(true);
   });
 
+  it('uses the existing 90 deg rotation for bounds when rotation is omitted (8x2 mm at 10,2)', () => {
+    const base = {
+      board: { widthMm: 20, heightMm: 20 },
+      anchor: { x: 10, y: 2 },
+    };
+    const assumedZero = planComponentGroupPlacement({
+      ...base,
+      components: [{ ref: 'U1', primitiveId: 'p-u1', widthMm: 8, heightMm: 2 }],
+    });
+    expect(assumedZero.blocked).toBe(false);
+
+    const plan = planComponentGroupPlacement({
+      ...base,
+      mode: 'apply',
+      confirmWrite: true,
+      components: [
+        { ref: 'U1', primitiveId: 'p-u1', widthMm: 8, heightMm: 2, existingRotation: 90 },
+      ],
+    });
+    expect(plan.blocked).toBe(true);
+    expect(plan.placements[0]).toMatchObject({
+      rotation: 90,
+      bbox: { x: 9, y: -2, widthMm: 2, heightMm: 8 },
+    });
+    expect(plan.issues.map((entry) => entry.code)).toContain('LAYOUT_COMPONENT_OUTSIDE_BOARD');
+    // The move still keeps the native rotation: it is not written.
+    expect(plan.operations[0]?.params.property).not.toHaveProperty('rotation');
+  });
+
+  it('lets an explicit rotation override the existing one', () => {
+    const plan = planComponentGroupPlacement({
+      board: { widthMm: 20, heightMm: 20 },
+      anchor: { x: 10, y: 2 },
+      mode: 'apply',
+      confirmWrite: true,
+      components: [
+        {
+          ref: 'U1',
+          primitiveId: 'p-u1',
+          widthMm: 8,
+          heightMm: 2,
+          rotation: 0,
+          existingRotation: 90,
+        },
+      ],
+    });
+    expect(plan.blocked).toBe(false);
+    expect(plan.operations[0]?.params.property).toMatchObject({ rotation: 0 });
+  });
+
+  it('blocks a confirmed apply when the rotation is omitted and the current one is unknown', () => {
+    const input = {
+      board: { widthMm: 20, heightMm: 20 },
+      anchor: { x: 10, y: 10 },
+      mode: 'apply' as const,
+      confirmWrite: true,
+      components: [{ ref: 'U1', primitiveId: 'p-u1', widthMm: 8, heightMm: 2 }],
+    };
+    const plan = planComponentGroupPlacement(input);
+    expect(plan.blocked).toBe(true);
+    expect(plan.issues).toEqual([
+      expect.objectContaining({ code: 'LAYOUT_COMPONENT_ROTATION_UNKNOWN', severity: 'error' }),
+    ]);
+    // An unconfirmed apply or a preview never reads the board, so it is not blocked on this.
+    expect(planComponentGroupPlacement({ ...input, confirmWrite: undefined }).blocked).toBe(false);
+  });
+
   it('applies rotated bounds to component keepouts, including arbitrary angles', () => {
     const plan = planComponentGroupPlacement({
       board: { widthMm: 20, heightMm: 20 },

@@ -44,6 +44,8 @@ export interface FloorplanDeviceInput {
   widthMm: number;
   heightMm: number;
   rotation?: number;
+  /** Current native rotation read back from the board (bounds only; never written). */
+  existingRotation?: number;
   primitiveId?: string;
   footprint?: string;
 }
@@ -67,6 +69,8 @@ export interface FloorplanInput {
   thermalSpacingBoostMm?: number;
   /** A device at or above this estimated dissipation is treated as "hot". */
   thermalDissipationThresholdWatts?: number;
+  /** A confirmed apply: the planner then refuses parts whose current rotation is unknown. */
+  confirmWrite?: boolean;
 }
 
 export interface FloorplanPlan extends ComponentGroupPlacementPlan {
@@ -190,6 +194,7 @@ export function planFloorplan(input: FloorplanInput): FloorplanPlan {
         widthMm: dims.widthMm,
         heightMm: dims.heightMm,
         rotation: dims.rotation,
+        existingRotation: dims.existingRotation,
       };
     });
     const columns = bucket === 'connector' ? 1 : input.columns;
@@ -205,6 +210,7 @@ export function planFloorplan(input: FloorplanInput): FloorplanPlan {
         minSpacingMm: hasHotDevice ? baseMinSpacing + thermalBoost : baseMinSpacing,
         components,
         keepouts,
+        confirmWrite: input.confirmWrite,
       }),
     );
     if (hasHotDevice) {
