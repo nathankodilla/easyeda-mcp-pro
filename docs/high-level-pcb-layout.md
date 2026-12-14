@@ -52,6 +52,13 @@ It validates:
 - keepout overlap;
 - spacing/collision risk.
 
+Anchor, spacing, board, keepout and component dimensions are millimetres. The board-fit check
+assumes the board spans `(0, 0)` to `(widthMm, heightMm)` in that frame; it is not offset to the
+native outline. On apply, each `pcb.modifyComponent` operation converts `x`/`y` to EasyEDA's native
+mil (the frame `easyeda_pcb_modify_component` uses, Y up) and writes `rotation` only when the
+component supplies one, so an omitted rotation keeps the part's current orientation. The plan's
+footprint bounds assume 0° for such parts. `easyeda_pcb_floorplan` uses the same planner.
+
 Preview example:
 
 ```json

@@ -186,6 +186,32 @@ describe('Export Tools', () => {
     expect(result?.production_review?.blocked).toBe(true);
   });
 
+  it.each([
+    [{ drillFormat: 'excellon' }, /drillFormat "excellon" is not supported/],
+    [{ excludeLayer: ['TopSilk'] }, /excludeLayer is not supported/],
+    [{ ledPanel: true }, /ledPanel is not supported/],
+  ])('easyeda_export_gerbers rejects %j before any bridge call', async (options, message) => {
+    const tool = registry.get('easyeda_export_gerbers')!;
+    const result = await tool.handler(context, { projectId: 'proj-123', ...options });
+    expect(result).toMatchObject({ project_id: 'proj-123', exported: false });
+    expect(result?.error).toMatch(message);
+    expect(bridgeCall).not.toHaveBeenCalled();
+    expect(tool.outputSchema.safeParse(result).success).toBe(true);
+  });
+
+  it('easyeda_export_gerbers passes a supported drill unit through to the bridge', async () => {
+    bridgeCall.mockResolvedValue({ base64: Buffer.from('zip').toString('base64') });
+    await registry.get('easyeda_export_gerbers')!.handler(context, {
+      projectId: 'proj-123',
+      drillFormat: 'inch',
+      excludeLayer: [],
+    });
+    expect(bridgeCall).toHaveBeenCalledWith(
+      'board.exportGerbers',
+      expect.objectContaining({ projectId: 'proj-123', drillFormat: 'inch' }),
+    );
+  });
+
   it('easyeda_export_gerbers reports not_available when the bridge does not return file data', async () => {
     const tool = registry.get('easyeda_export_gerbers');
     bridgeCall.mockResolvedValue({});
@@ -409,23 +435,37 @@ describe('Export Tools', () => {
     const result = await tool?.handler(context, {
       projectId: 'proj-123',
       scope: 'schematic',
-      orientation: 'landscape',
     });
 
     expect(bridgeCall).toHaveBeenCalledWith('export.pdf', {
       projectId: 'proj-123',
       scope: 'schematic',
-      orientation: 'landscape',
       what: 'schematic',
     });
 
     expect(result).toMatchObject({
       project_id: 'proj-123',
       scope: 'schematic',
-      orientation: 'landscape',
       exported: true,
     });
     expect(fs.readFileSync(result!.file_path!, 'utf-8')).toBe('%PDF-1.4 fake pdf bytes');
+  });
+
+  it.each([
+    [{ scope: 'both' }, /scope "both" is not supported/],
+    [{ scope: 'board', orientation: 'portrait' }, /orientation is not supported/],
+  ])('easyeda_export_pdf rejects %j before any bridge call', async (options, message) => {
+    const tool = registry.get('easyeda_export_pdf')!;
+    const result = await tool.handler(context, { projectId: 'proj-123', ...options });
+    expect(result).toMatchObject({ project_id: 'proj-123', exported: false });
+    expect(result?.error).toMatch(message);
+    expect(bridgeCall).not.toHaveBeenCalled();
+    expect(tool.outputSchema.safeParse(result).success).toBe(true);
+  });
+
+  it('easyeda_export_pdf defaults to the board scope rather than claiming both documents', () => {
+    const tool = registry.get('easyeda_export_pdf')!;
+    expect(tool.inputSchema.parse({ projectId: 'proj-123' })).toMatchObject({ scope: 'board' });
   });
 
   it('easyeda_export_pdf rejects an empty binary payload instead of reporting a successful export', async () => {
@@ -442,7 +482,6 @@ describe('Export Tools', () => {
     const result = await tool?.handler(context, {
       projectId: 'proj-123',
       scope: 'schematic',
-      orientation: 'landscape',
     });
 
     expect(result).toMatchObject({
@@ -468,7 +507,6 @@ describe('Export Tools', () => {
     const result = await tool?.handler(context, {
       projectId: 'proj-123',
       scope: 'schematic',
-      orientation: 'landscape',
     });
 
     expect(result).toMatchObject({

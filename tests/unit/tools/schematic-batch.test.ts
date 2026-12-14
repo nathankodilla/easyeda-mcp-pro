@@ -1675,6 +1675,60 @@ describe('easyeda_schematic_batch_write', () => {
     });
   });
 
+  it('reports prior caller operations included in a failed batch rollback', async () => {
+    const manager = resetGlobalTransactionManagerForTests();
+    const transaction = manager.begin({ documentId: 'project-1' });
+    const current = new Map(
+      ['text-1', 'text-2'].map((primitiveId) => [
+        primitiveId,
+        {
+          schemaVersion: 'schematic-primitive-snapshot/v1',
+          primitiveId,
+          primitiveKind: 'text',
+          property: { x: 5, y: 5, content: 'before' },
+        },
+      ]),
+    );
+    bridgeCall.mockImplementation(async (method: string, params: any) => {
+      if (method === 'schematic.getPrimitiveSnapshot') {
+        return structuredClone(current.get(params.primitiveId));
+      }
+      if (method === 'schematic.modifyPrimitive') {
+        if (params.primitiveId === 'text-2') throw new Error('native modify failed');
+        current.get(params.primitiveId)!.property.content = params.property.content;
+        return true;
+      }
+      if (method === 'schematic.restorePrimitiveSnapshot') {
+        current.set(params.snapshot.primitiveId, structuredClone(params.snapshot));
+        return true;
+      }
+      throw new Error(`Unexpected bridge method ${method}`);
+    });
+    const batch = (primitiveId: string) =>
+      registry.get('easyeda_schematic_batch_write')?.handler(context, {
+        projectId: 'project-1',
+        transactionId: transaction.id,
+        operations: [
+          { operationId: primitiveId, action: 'modify', primitiveId, property: { content: 'x' } },
+        ],
+        atomic: true,
+        dryRun: false,
+        confirmWrite: true,
+      });
+
+    await expect(batch('text-1')).resolves.toMatchObject({ success: true });
+    const result = await batch('text-2');
+
+    expect(result).toMatchObject({
+      success: false,
+      internally_managed_transaction: false,
+      rolled_back: true,
+      transaction_state: 'rolled-back',
+      prior_operations_rolled_back: 1,
+    });
+    expect(current.get('text-1')!.property.content).toBe('before');
+  });
+
   it('leaves a caller-owned transaction active after a successful batch', async () => {
     const manager = resetGlobalTransactionManagerForTests();
     const transaction = manager.begin({ documentId: 'project-1' });

@@ -1323,6 +1323,60 @@ describe('BridgeManager - call() round trip', () => {
     manager.disconnect('test complete');
   });
 
+  it('ignores responses and heartbeats from a socket that is not the current session', async () => {
+    const { manager, socket, port } = await setupSecureConnection();
+    const intruder = await openSocket(port);
+    const heartbeatSpy = vi.fn();
+    manager.on('heartbeat', heartbeatSpy);
+    const requestId = new Promise<string>((resolve) => {
+      socket.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString()) as { id: string; type: string };
+        if (msg.type === 'request') resolve(msg.id);
+      });
+    });
+
+    const pending = manager.call('project.save', {});
+    const id = await requestId;
+    intruder.send(JSON.stringify({ id, type: 'response', ok: true, result: { forged: true } }));
+    intruder.send(JSON.stringify({ type: 'heartbeat', timestamp: 42 }));
+    await new Promise((r) => setTimeout(r, 30));
+    socket.send(JSON.stringify({ id, type: 'response', ok: true, result: { saved: true } }));
+
+    await expect(pending).resolves.toEqual({ saved: true });
+    expect(heartbeatSpy).not.toHaveBeenCalled();
+  });
+
+  it('fails a call before sending while the session socket is closing', async () => {
+    const { manager, socket } = await setupSecureConnection();
+    // A paused peer never answers the close frame, leaving the socket CLOSING.
+    socket.pause();
+    (manager as unknown as { ws: WebSocket }).ws.close(4000, 'test');
+    expect(manager.connected).toBe(true);
+
+    await expect(manager.call('project.save', {}, { timeoutMs: 1_000 })).rejects.toMatchObject({
+      code: 'BRIDGE_NOT_CONNECTED',
+    });
+  });
+
+  it('terminates a zombie session instead of waiting for a close handshake', async () => {
+    const { manager, socket } = await setupSecureConnection();
+    const internals = manager as unknown as {
+      ws: WebSocket;
+      _lastHeartbeatMs: number;
+      startHeartbeat(): void;
+    };
+    const terminate = vi.spyOn(internals.ws, 'terminate');
+    const intervalSpy = vi.spyOn(globalThis, 'setInterval');
+    internals.startHeartbeat();
+    const tick = intervalSpy.mock.calls.at(-1)?.[0] as () => void;
+    socket.pause(); // the zombie peer never completes a close handshake
+    internals._lastHeartbeatMs = 0;
+    tick();
+
+    expect(terminate).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(manager.connected).toBe(false), { timeout: 2_000 });
+  });
+
   it('lets the stale sweep honour a per-request timeout longer than BRIDGE_TIMEOUT_MS', async () => {
     const { manager, socket } = await setupSecureConnection({ BRIDGE_TIMEOUT_MS: '15000' });
     vi.useFakeTimers({

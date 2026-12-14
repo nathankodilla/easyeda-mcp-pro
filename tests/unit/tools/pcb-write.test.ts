@@ -121,7 +121,8 @@ describe('PCB Write Tools', () => {
 
     expect(bridgeCall).toHaveBeenCalledWith('pcb.modifyComponent', {
       primitiveId: 'p-u1',
-      property: { x: 10, y: 10, rotation: 0, layer: 1 },
+      // 10 mm planning coordinates in native mil; an omitted rotation is not written.
+      property: { x: 10 / 0.0254, y: 10 / 0.0254, layer: 1 },
     });
     expect(result?.success).toBe(true);
     expect(result?.applied).toBe(true);

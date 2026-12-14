@@ -1084,6 +1084,17 @@ function createSocket(
 
 let chunkIdCounter = 0;
 
+/** Upper bound of the UTF-8 byte length (a surrogate pair counts 6, not 4). Some EasyEDA
+ * runtimes lack TextEncoder, and this runs for every frame including the handshake. */
+function utf8ByteBound(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const unit = text.charCodeAt(i);
+    bytes += unit < 0x80 ? 1 : unit < 0x800 ? 2 : 3;
+  }
+  return bytes;
+}
+
 function send(data: JsonValue): void {
   const payload = JSON.stringify(data);
 
@@ -1091,10 +1102,11 @@ function send(data: JsonValue): void {
   // chunk envelopes the server reassembles. An oversized single frame closes
   // the whole connection (code 4009); chunking turns that into a normal send.
   // Only used when the server's hello advertised chunk support.
-  if (serverSupportsChunking && payload.length > Math.floor(bridgeMaxPayloadSize / 2)) {
-    // JSON-escaping a payload slice can inflate it (quotes/backslashes), so
-    // budget a quarter of the frame cap per chunk to stay comfortably under.
-    const chunkSize = Math.max(16_384, Math.floor(bridgeMaxPayloadSize / 4));
+  // The server enforces its caps in UTF-8 bytes, not UTF-16 string length.
+  if (serverSupportsChunking && utf8ByteBound(payload) > Math.floor(bridgeMaxPayloadSize / 2)) {
+    // A UTF-16 unit is at most 3 UTF-8 bytes, including after JSON re-escaping
+    // of a slice, so a quarter-cap slice stays under the frame cap.
+    const chunkSize = Math.max(1, Math.floor(bridgeMaxPayloadSize / 4));
     const total = Math.ceil(payload.length / chunkSize);
     const id = `chk_${Date.now()}_${++chunkIdCounter}`;
     for (let seq = 0; seq < total; seq += 1) {

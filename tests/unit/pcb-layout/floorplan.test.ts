@@ -73,6 +73,24 @@ describe('planFloorplan', () => {
     expect(planA.transactionId).toMatch(/^floorplan_[0-9a-f]{16}$/);
   });
 
+  it('emits native-mil placement operations without forcing rotation', () => {
+    const plan = planFloorplan(
+      baseInput({
+        devices: [{ deviceId: 'dev-u1', ref: 'U1', widthMm: 5, heightMm: 5, primitiveId: 'p-u1' }],
+      }),
+    );
+    const placement = plan.placements.find((p) => p.ref === 'U1')!;
+    expect(plan.operations).toEqual([
+      {
+        method: 'pcb.modifyComponent',
+        params: {
+          primitiveId: 'p-u1',
+          property: { x: placement.x / 0.0254, y: placement.y / 0.0254, layer: 1 },
+        },
+      },
+    ]);
+  });
+
   it('routes a connector-role device to the connector-edge pass, not the general grid', () => {
     const plan = planFloorplan(baseInput());
     const connectorPlacement = plan.placements.find((p) => p.ref === 'J1');

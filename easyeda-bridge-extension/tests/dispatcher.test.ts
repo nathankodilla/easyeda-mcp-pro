@@ -210,7 +210,9 @@ describe('createDispatcher', () => {
       kind: 'pick-place',
       params: 'project-1',
     });
-    await expect(dispatcher.dispatch('export.pdf', { what: 'board' })).resolves.toEqual({
+    await expect(
+      dispatcher.dispatch('export.pdf', { projectId: 'project-1', what: 'board' }),
+    ).resolves.toEqual({
       kind: 'pdf',
       params: undefined,
     });
@@ -222,7 +224,7 @@ describe('createDispatcher', () => {
       format: 'PADS',
     });
 
-    expect(getGerberFile).toHaveBeenCalledWith('project-1');
+    expect(getGerberFile).toHaveBeenCalledWith('project-1', undefined, undefined);
     expect(getDsnFile).toHaveBeenCalledWith('board.dsn');
     expect(getPickAndPlaceFile).toHaveBeenCalledWith('project-1', 'csv');
     expect(getPdfFile).toHaveBeenCalledWith(undefined, undefined);

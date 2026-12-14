@@ -23,6 +23,29 @@ describe('pcb layout planner', () => {
     expect(plan.summary).toContain('ready');
   });
 
+  it('converts millimetre placements to native mil and writes rotation only when given', () => {
+    const plan = planComponentGroupPlacement({
+      board: { widthMm: 60, heightMm: 40 },
+      anchor: { x: 10, y: 10 },
+      columns: 2,
+      spacingMm: 4,
+      components: [
+        { ref: 'U1', primitiveId: 'p-u1', widthMm: 6, heightMm: 6 },
+        { ref: 'C1', primitiveId: 'p-c1', widthMm: 2, heightMm: 1.2, rotation: 90 },
+      ],
+    });
+
+    expect(plan.blocked).toBe(false);
+    expect(plan.placements.map(({ x, y }) => ({ x, y }))).toEqual([
+      { x: 10, y: 10 },
+      { x: 16, y: 10 },
+    ]);
+    expect(plan.operations.map((operation) => operation.params.property)).toEqual([
+      { x: mmToPcbMil(10), y: mmToPcbMil(10), layer: 1 },
+      { x: mmToPcbMil(16), y: mmToPcbMil(10), rotation: 90, layer: 1 },
+    ]);
+  });
+
   it('blocks new component placement when no existing PCB primitive ID is supplied', () => {
     const plan = planComponentGroupPlacement({
       board: { widthMm: 60, heightMm: 40 },

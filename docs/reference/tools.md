@@ -36,10 +36,10 @@ These tools are profile-gated. Set the `TOOL_PROFILE` environment variable to en
 | `easyeda_export_3d`                                | `pro`          | `low`    | Export the focused PCB as STEP or OBJ (PCB_ManufactureData.get3DFile, beta) for mechanical integration. Only component models imported as STEP appear; others can be boxed by height.                                                                                                                                         |
 | `easyeda_export_design_file`                       | `experimental` | `low`    | Experimental: export IPC-2581C, IPC-D-356A, PCB info, test points or PADS (PCB focused) or schematic SVG (schematic focused) via beta EasyEDA APIs. Payloads are format-checked; file delivery writes to the server ARTIFACT_DIR, inline (Cloud) returns up to 1 MiB.                                                         |
 | `easyeda_export_fabrication_package`               | `pro`          | `medium` | Export the focused PCB as one folder inside ARTIFACT_DIR: the Gerber archive plus, for assembly, a JLCPCB-layout BOM and the placement file, with a checksummed manifest. Requires expectedPcbUuid and writes nothing unless every part is valid. No order is placed.                                                         |
-| `easyeda_export_gerbers`                           | `core`         | `medium` | Export PCB design to Gerber files for PCB fabrication.                                                                                                                                                                                                                                                                        |
+| `easyeda_export_gerbers`                           | `core`         | `medium` | Export the focused PCB of the project to Gerber files for PCB fabrication.                                                                                                                                                                                                                                                    |
 | `easyeda_export_netlist`                           | `pro`          | `low`    | Export the schematic netlist in a specified EDA tool format (PADS, Allegro, or Altium).                                                                                                                                                                                                                                       |
 | `easyeda_export_odb`                               | `experimental` | `low`    | Experimental ODB++ archive export using EasyEDA Pro BETA API. Returns an archive for inspection, not verified fabrication data. Do not use in production.                                                                                                                                                                     |
-| `easyeda_export_pdf`                               | `pro`          | `low`    | Export the schematic and/or board layout to PDF.                                                                                                                                                                                                                                                                              |
+| `easyeda_export_pdf`                               | `pro`          | `low`    | Export the focused schematic or PCB of the project to PDF. Each native PDF export covers one focused document.                                                                                                                                                                                                                |
 | `easyeda_export_pick_place`                        | `pro`          | `low`    | Export pick-and-place (centroid) file for PCB assembly. Contains component reference, position, rotation, and layer.                                                                                                                                                                                                          |
 | `easyeda_extension_call`                           | `experimental` | `high`   | Experimental: call a service another EasyEDA extension registered with sys_MessageBus.rpcServicePublic under an mcp. topic. Disabled unless the topic is listed in BRIDGE_EXTENSION_RPC_TOPICS. Sends JSON data only; the service, not this server, decides what it does. May mutate designs; requires confirmWrite=true.     |
 | `easyeda_get_capabilities`                         | `core`         | `low`    | Return server capabilities, including available profiles, enabled feature flags, and supported operations.                                                                                                                                                                                                                    |
@@ -1154,18 +1154,18 @@ Returns a JSON object matching the schema:
 
 **Profile:** `core` | **Risk Level:** `medium`
 
-> Export PCB design to Gerber files for PCB fabrication.
+> Export the focused PCB of the project to Gerber files for PCB fabrication.
 
 ### Input Parameters
 
-| Parameter          | Type                                                  | Required | Description |
-| ------------------ | ----------------------------------------------------- | -------- | ----------- |
-| `projectId`        | `string`                                              | Yes      |             |
-| `filePath`         | `string (optional)`                                   | No       |             |
-| `drillFormat`      | `'excellon'` \| `'millimeter'` \| `'inch' (optional)` | No       |             |
-| `excludeLayer`     | `string[] (optional)`                                 | No       |             |
-| `ledPanel`         | `boolean (optional)`                                  | No       |             |
-| `productionReview` | `object (optional)`                                   | No       |             |
+| Parameter          | Type                                                  | Required | Description                                                                                                                                            |
+| ------------------ | ----------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`        | `string`                                              | Yes      |                                                                                                                                                        |
+| `filePath`         | `string (optional)`                                   | No       |                                                                                                                                                        |
+| `drillFormat`      | `'excellon'` \| `'millimeter'` \| `'inch' (optional)` | No       | millimeter or inch sets the native output unit of the Gerber and drill files together. excellon is rejected: there is no native drill-format selector. |
+| `excludeLayer`     | `string[] (optional)`                                 | No       | Not supported by the native export; a non-empty list is rejected.                                                                                      |
+| `ledPanel`         | `boolean (optional)`                                  | No       | Not supported by the native export; true is rejected.                                                                                                  |
+| `productionReview` | `object (optional)`                                   | No       |                                                                                                                                                        |
 
 ### Output Format
 
@@ -1257,16 +1257,16 @@ Returns a JSON object matching the schema:
 
 **Profile:** `pro` | **Risk Level:** `low`
 
-> Export the schematic and/or board layout to PDF.
+> Export the focused schematic or PCB of the project to PDF. Each native PDF export covers one focused document.
 
 ### Input Parameters
 
-| Parameter     | Type                                   | Required | Description |
-| ------------- | -------------------------------------- | -------- | ----------- |
-| `projectId`   | `string`                               | Yes      |             |
-| `scope`       | `'schematic'` \| `'board'` \| `'both'` | Yes      |             |
-| `orientation` | `'portrait'` \| `'landscape'`          | Yes      |             |
-| `filePath`    | `string (optional)`                    | No       |             |
+| Parameter     | Type                                     | Required | Description                                                                                               |
+| ------------- | ---------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------- |
+| `projectId`   | `string`                                 | Yes      |                                                                                                           |
+| `scope`       | `'schematic'` \| `'board'` \| `'both'`   | Yes      | Focused document to export. both is rejected: each native PDF export covers one focused schematic or PCB. |
+| `orientation` | `'portrait'` \| `'landscape' (optional)` | No       | Not supported by the native PDF export; supplying it is rejected.                                         |
+| `filePath`    | `string (optional)`                      | No       |                                                                                                           |
 
 ### Output Format
 
@@ -1276,7 +1276,7 @@ Returns a JSON object matching the schema:
 {
   project_id: string;
   scope: string;
-  orientation: string;
+  orientation: string(optional);
   file_path: string(optional);
   byte_length: number(optional);
   pages: number(optional);
@@ -3701,9 +3701,14 @@ Returns a JSON object matching the schema:
   error_code: string (optional);
   error: string (optional);
   rollback_error: string (optional);
+  prior_operations_rolled_back: number (optional);
   targetDocument: object (optional);
 }
 ```
+
+**Output field semantics:**
+
+- `prior_operations_rolled_back`: Caller-owned transactions are rolled back in full on failure: operations recorded before this batch that were rolled back too.
 
 ---
 

@@ -335,7 +335,8 @@ describe('target document guard #946', () => {
       return new Blob(['changed target']);
     });
     await expect(runtime.dispatcher.dispatch(method, params)).rejects.toMatchObject({
-      code: method === 'pcb.exportBom' ? 'CONTEXT_UNAVAILABLE' : 'TARGET_CONTEXT_CHANGED',
+      // Project-scoped exports detect the focus change in their own identity recheck first.
+      code: method === 'export.pickPlace' ? 'TARGET_CONTEXT_CHANGED' : 'CONTEXT_UNAVAILABLE',
     });
     expect(runtime[nativeMethod]).toHaveBeenCalledOnce();
   });

@@ -67,6 +67,29 @@ describe('library metadata tool contract', () => {
     expect(tool.outputSchema.safeParse(result).success).toBe(true);
     expect(call).toHaveBeenCalledOnce();
   });
+  it.each(['BRIDGE_NOT_CONNECTED', 'REGISTRY_MISMATCH', 'EXTENSION_VERSION_MISMATCH'])(
+    'reports a pre-send %s apply failure as rejected and not attempted',
+    async (code) => {
+      const registry = new ToolRegistry();
+      registerLibraryTools(registry);
+      const call = vi
+        .fn()
+        .mockRejectedValue(Object.assign(new Error('refused before send'), { code }));
+      const tool = registry.get('easyeda_library_update_device_metadata')!;
+      const result = await tool.handler(
+        { bridge: { call } } as unknown as ToolContext,
+        reinsertion,
+      );
+      expect(result).toMatchObject({
+        status: 'rejected',
+        writeOutcome: 'not_attempted',
+        verified: false,
+        errors: [{ code }],
+      });
+      expect(tool.outputSchema.safeParse(result).success).toBe(true);
+      expect(call).toHaveBeenCalledOnce();
+    },
+  );
   it('enforces library scope and confirmation at the registered MCP boundary', async () => {
     const registry = new ToolRegistry();
     registerLibraryTools(registry);
