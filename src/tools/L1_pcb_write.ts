@@ -2003,9 +2003,9 @@ function registerPcbWriteTools(
     title: 'Rebuild existing PCB copper pours',
     description:
       'Rebuild existing copper with beta native API and Poured read-back. Requires confirmWrite; ' +
-      'not transactional. Undefined after PCB edits? See per-pour recovery hint; save and reopen ' +
-      'the PCB tab, verify IDs/geometry, never bypass reconciliation lock. PlaneZone unsupported. ' +
-      'strategy auto prefers the class-level rebuild (fills attributed per pour id) for pourIds.',
+      'not transactional. strategy auto: class-level rebuild for pourIds, else per-instance. ' +
+      'Undefined after edits? Save and reopen the PCB tab, verify IDs/geometry, never bypass ' +
+      'reconciliation lock. PlaneZone unsupported.',
     profile: 'full',
     evidence: ['official-docs', 'pro-api-types', 'official-skill'],
     risk: 'high',
