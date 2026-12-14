@@ -1,0 +1,493 @@
+import { describe, expect, it, vi } from 'vitest';
+import { registerDocumentManageTools } from '../../../src/tools/L1_document_manage.js';
+import { ToolRegistry } from '../../../src/tools/registry.js';
+import type { ToolContext } from '../../../src/tools/types.js';
+
+type Handler = (args: unknown[], params: Record<string, unknown>) => unknown;
+type Handlers = Record<string, Handler>;
+
+const NAME = 'easyeda_project_manage_document';
+const WRITES = /\.(modify|copy|delete|reorder)/;
+
+function setup(handlers: Handlers) {
+  const registry = new ToolRegistry();
+  registerDocumentManageTools(registry);
+  const paths: string[] = [];
+  const call = vi.fn(async (method: string, params: Record<string, unknown>) => {
+    if (method !== 'api.call') throw new Error(`unexpected ${method}`);
+    expect(params).not.toHaveProperty('expectedPcbUuid');
+    expect(params).not.toHaveProperty('expectedSchematicPageUuid');
+    const path = String(params.path);
+    paths.push(path);
+    const handler = handlers[path];
+    if (!handler) throw Object.assign(new Error('missing'), { code: 'METHOD_NOT_FOUND' });
+    return { path, result: handler(params.args as unknown[], params) };
+  });
+  const ctx = { bridge: { connected: true, call }, config: {} } as unknown as ToolContext;
+  const run = (input: Record<string, unknown>) =>
+    registry.get(NAME)!.handler(ctx, input) as Promise<Record<string, any>>;
+  const writes = () => paths.filter((path) => WRITES.test(path));
+  return { registry, paths, run, writes };
+}
+
+const common: Handlers = {
+  'DMT_Project.getCurrentProjectInfo': () => ({ uuid: 'proj' }),
+  'DMT_Project.waitForReady': () => true,
+  'DMT_SelectControl.getCurrentDocumentInfo': () => ({ documentType: 1, uuid: 'other-page' }),
+};
+
+function pcbHandlers(
+  state: { pcbs: Array<Record<string, unknown>> },
+  extra: Handlers = {},
+): Handlers {
+  return {
+    ...common,
+    'DMT_Pcb.getAllPcbsInfo': () => state.pcbs,
+    ...extra,
+  };
+}
+
+const APPLY = { mode: 'apply', confirmWrite: true } as const;
+
+describe('easyeda_project_manage_document metadata and schema', () => {
+  it('is a high-risk destructive project write in profile full', () => {
+    const { registry } = setup({});
+    expect(registry.get(NAME)).toMatchObject({
+      profile: 'full',
+      risk: 'high',
+      sideEffect: 'design-mutation',
+      confirmWrite: true,
+      confirmationPolicy: 'apply-mode',
+      group: 'project',
+      version: '1.0.0',
+      annotations: { destructiveHint: true, readOnlyHint: false },
+    });
+  });
+
+  it('validates kind/action specific fields', () => {
+    const { registry } = setup({});
+    const schema = registry.get(NAME)!.inputSchema;
+    const ok = (value: Record<string, unknown>) => schema.safeParse(value).success;
+    expect(ok({ kind: 'pcb', action: 'delete', uuid: 'p1' })).toBe(true);
+    expect(ok({ kind: 'pcb', action: 'delete', uuid: 'p1', mode: 'apply' })).toBe(false);
+    expect(ok({ kind: 'pcb', action: 'reorder_pages', uuid: 'p1', pageOrder: ['a'] })).toBe(false);
+    expect(ok({ kind: 'board', action: 'copy', uuid: 'x' })).toBe(false);
+    expect(ok({ kind: 'board', action: 'copy', boardName: 'B1' })).toBe(true);
+    expect(ok({ kind: 'pcb', action: 'rename', uuid: 'p1' })).toBe(false);
+    expect(ok({ kind: 'schematic_page', action: 'copy', uuid: 'pg', targetBoardName: 'B' })).toBe(
+      false,
+    );
+    expect(
+      ok({ kind: 'schematic', action: 'reorder_pages', uuid: 's', pageOrder: ['a', 'a'] }),
+    ).toBe(false);
+  });
+});
+
+describe('delete', () => {
+  it('previews with reads only and asks for confirmName', async () => {
+    const { run, writes } = setup(pcbHandlers({ pcbs: [{ uuid: 'p1', name: 'Main' }] }));
+    const out = await run({ kind: 'pcb', action: 'delete', uuid: 'p1' });
+    expect(writes()).toEqual([]);
+    expect(out).toMatchObject({
+      success: true,
+      status: 'preview',
+      writeOutcome: 'not_attempted',
+      target: { id: 'p1', name: 'Main' },
+      plan: { nativeCall: 'DMT_Pcb.deletePcb', args: ['p1'] },
+    });
+    expect(out.warnings.join(' ')).toMatch(/confirmName/);
+  });
+
+  it('refuses the focused PCB', async () => {
+    const { run, writes } = setup(
+      pcbHandlers(
+        { pcbs: [{ uuid: 'p1', name: 'Main' }] },
+        { 'DMT_SelectControl.getCurrentDocumentInfo': () => ({ documentType: 3, uuid: 'p1' }) },
+      ),
+    );
+    const out = await run({
+      kind: 'pcb',
+      action: 'delete',
+      uuid: 'p1',
+      confirmName: 'Main',
+      ...APPLY,
+    });
+    expect(writes()).toEqual([]);
+    expect(out).toMatchObject({ status: 'rejected', errorCode: 'TARGET_IS_FOCUSED' });
+  });
+
+  it('refuses a schematic whose page is focused and an unreadable focus', async () => {
+    const schematics = [{ uuid: 's1', name: 'Sch', page: [{ uuid: 'pg1' }, { uuid: 'pg2' }] }];
+    const focused = setup({
+      ...common,
+      'DMT_Schematic.getAllSchematicsInfo': () => schematics,
+      'DMT_SelectControl.getCurrentDocumentInfo': () => ({ documentType: 1, uuid: 'pg2' }),
+    });
+    const a = await focused.run({
+      kind: 'schematic',
+      action: 'delete',
+      uuid: 's1',
+      confirmName: 'Sch',
+      ...APPLY,
+    });
+    expect(a.errorCode).toBe('TARGET_IS_FOCUSED');
+    const unknown = setup({
+      ...common,
+      'DMT_Schematic.getAllSchematicsInfo': () => schematics,
+      'DMT_SelectControl.getCurrentDocumentInfo': () => null,
+    });
+    const b = await unknown.run({
+      kind: 'schematic',
+      action: 'delete',
+      uuid: 's1',
+      confirmName: 'Sch',
+      ...APPLY,
+    });
+    expect(b.errorCode).toBe('FOCUSED_DOCUMENT_UNKNOWN');
+    expect([...focused.writes(), ...unknown.writes()]).toEqual([]);
+  });
+
+  it('refuses a confirmName mismatch without writing', async () => {
+    const { run, writes } = setup(pcbHandlers({ pcbs: [{ uuid: 'p1', name: 'Main' }] }));
+    const out = await run({
+      kind: 'pcb',
+      action: 'delete',
+      uuid: 'p1',
+      confirmName: 'main',
+      ...APPLY,
+    });
+    expect(writes()).toEqual([]);
+    expect(out).toMatchObject({
+      writeOutcome: 'not_attempted',
+      errorCode: 'CONFIRM_NAME_MISMATCH',
+    });
+  });
+
+  it('applies and verifies absence after waitForReady', async () => {
+    const state = {
+      pcbs: [
+        { uuid: 'p1', name: 'Main' },
+        { uuid: 'p2', name: 'Other' },
+      ],
+    };
+    const { run, writes } = setup(
+      pcbHandlers(state, {
+        'DMT_Pcb.deletePcb': (args) => {
+          expect(args).toEqual(['p1']);
+          state.pcbs = state.pcbs.filter((pcb) => pcb.uuid !== 'p1');
+          return true;
+        },
+      }),
+    );
+    const out = await run({
+      kind: 'pcb',
+      action: 'delete',
+      uuid: 'p1',
+      confirmName: 'Main',
+      ...APPLY,
+    });
+    expect(writes()).toEqual(['DMT_Pcb.deletePcb']);
+    expect(out).toMatchObject({
+      success: true,
+      status: 'applied',
+      writeOutcome: 'applied',
+      verified: true,
+    });
+  });
+
+  it('reports not_applied only when false and the document is still listed', async () => {
+    const { run } = setup(
+      pcbHandlers({ pcbs: [{ uuid: 'p1', name: 'Main' }] }, { 'DMT_Pcb.deletePcb': () => false }),
+    );
+    const out = await run({
+      kind: 'pcb',
+      action: 'delete',
+      uuid: 'p1',
+      confirmName: 'Main',
+      ...APPLY,
+    });
+    expect(out).toMatchObject({
+      success: false,
+      writeOutcome: 'not_applied',
+      errorCode: 'NATIVE_DELETE_FAILED',
+    });
+  });
+
+  it('keeps an unready tree unknown even when the document vanished', async () => {
+    const state = { pcbs: [{ uuid: 'p1', name: 'Main' }] };
+    const { run } = setup(
+      pcbHandlers(state, {
+        'DMT_Project.waitForReady': () => false,
+        'DMT_Pcb.deletePcb': () => {
+          state.pcbs = [];
+          return true;
+        },
+      }),
+    );
+    const out = await run({
+      kind: 'pcb',
+      action: 'delete',
+      uuid: 'p1',
+      confirmName: 'Main',
+      ...APPLY,
+    });
+    expect(out).toMatchObject({ success: false, writeOutcome: 'unknown', verified: false });
+  });
+
+  it('reports a timeout as unknown without retrying', async () => {
+    const { run, writes } = setup(
+      pcbHandlers(
+        { pcbs: [{ uuid: 'p1', name: 'Main' }] },
+        {
+          'DMT_Pcb.deletePcb': () => {
+            throw Object.assign(new Error('timed out'), { code: 'BRIDGE_TIMEOUT' });
+          },
+        },
+      ),
+    );
+    const out = await run({
+      kind: 'pcb',
+      action: 'delete',
+      uuid: 'p1',
+      confirmName: 'Main',
+      ...APPLY,
+    });
+    expect(writes()).toEqual(['DMT_Pcb.deletePcb']);
+    expect(out).toMatchObject({ writeOutcome: 'unknown', errorCode: 'BRIDGE_TIMEOUT' });
+  });
+
+  it('maps a request that never reached the extension to not_attempted', async () => {
+    const { run } = setup(
+      pcbHandlers(
+        { pcbs: [{ uuid: 'p1', name: 'Main' }] },
+        {
+          'DMT_Pcb.deletePcb': () => {
+            throw Object.assign(new Error('down'), { code: 'BRIDGE_NOT_CONNECTED' });
+          },
+        },
+      ),
+    );
+    const out = await run({
+      kind: 'pcb',
+      action: 'delete',
+      uuid: 'p1',
+      confirmName: 'Main',
+      ...APPLY,
+    });
+    expect(out).toMatchObject({ writeOutcome: 'not_attempted', errorCode: 'BRIDGE_NOT_SENT' });
+  });
+
+  it('refuses apply without confirmWrite and unknown targets', async () => {
+    const { run, writes } = setup(pcbHandlers({ pcbs: [] }));
+    const a = await run({
+      kind: 'pcb',
+      action: 'delete',
+      uuid: 'p1',
+      confirmName: 'x',
+      mode: 'apply',
+    });
+    expect(a.errorCode).toBe('CONFIRM_WRITE_REQUIRED');
+    const b = await run({ kind: 'pcb', action: 'delete', uuid: 'p1' });
+    expect(b.errorCode).toBe('TARGET_NOT_FOUND');
+    expect(writes()).toEqual([]);
+  });
+});
+
+describe('rename', () => {
+  it('verifies a page rename case-insensitively', async () => {
+    const pages = [{ uuid: 'pg1', name: 'P1', parentSchematicUuid: 's1' }];
+    const { run } = setup({
+      ...common,
+      'DMT_Schematic.getAllSchematicPagesInfo': () => pages,
+      'DMT_Schematic.modifySchematicPageName': (args) => {
+        expect(args).toEqual(['pg1', 'Power']);
+        pages[0]!.name = 'power';
+        return true;
+      },
+    });
+    const out = await run({
+      kind: 'schematic_page',
+      action: 'rename',
+      uuid: 'pg1',
+      newName: 'Power',
+      ...APPLY,
+    });
+    expect(out).toMatchObject({
+      success: true,
+      status: 'applied',
+      result: { id: 'pg1', name: 'power' },
+    });
+    expect(out.warnings.join(' ')).toMatch(/stored the name/);
+  });
+
+  it('reports an unchanged schematic name after false as not_applied with a hint', async () => {
+    const { run } = setup({
+      ...common,
+      'DMT_Schematic.getAllSchematicsInfo': () => [{ uuid: 's1', name: 'Old', page: [] }],
+      'DMT_Schematic.modifySchematicName': () => false,
+    });
+    const out = await run({
+      kind: 'schematic',
+      action: 'rename',
+      uuid: 's1',
+      newName: 'New',
+      ...APPLY,
+    });
+    expect(out).toMatchObject({ writeOutcome: 'not_applied', errorCode: 'NATIVE_RENAME_FAILED' });
+    expect(out.hint).toMatch(/opened schematic/);
+  });
+
+  it('renames a board by name and refuses a name clash', async () => {
+    const boards = [{ name: 'B1' }, { name: 'B2' }];
+    const { run } = setup({
+      ...common,
+      'DMT_Board.getAllBoardsInfo': () => boards,
+      'DMT_Board.modifyBoardName': (args) => {
+        expect(args).toEqual(['B1', 'B3']);
+        boards[0]!.name = 'B3';
+        return true;
+      },
+    });
+    const clash = await run({
+      kind: 'board',
+      action: 'rename',
+      boardName: 'B1',
+      newName: 'B2',
+      ...APPLY,
+    });
+    expect(clash.errorCode).toBe('NAME_IN_USE');
+    const out = await run({
+      kind: 'board',
+      action: 'rename',
+      boardName: 'B1',
+      newName: 'B3',
+      ...APPLY,
+    });
+    expect(out).toMatchObject({ status: 'applied', result: { id: 'B3', name: 'B3' } });
+  });
+});
+
+describe('copy', () => {
+  it('copies a page into its own parent schematic by default and verifies it', async () => {
+    const pages: Array<Record<string, unknown>> = [
+      { uuid: 'pg1', name: 'P1', parentSchematicUuid: 's1' },
+    ];
+    const { run } = setup({
+      ...common,
+      'DMT_Schematic.getAllSchematicPagesInfo': () => pages,
+      'DMT_Schematic.copySchematicPage': (args) => {
+        expect(args).toEqual(['pg1', 's1']);
+        pages.push({ uuid: 'pg9', name: 'P1_copy', parentSchematicUuid: 's1' });
+        return 'pg9';
+      },
+    });
+    const out = await run({ kind: 'schematic_page', action: 'copy', uuid: 'pg1', ...APPLY });
+    expect(out).toMatchObject({
+      success: true,
+      status: 'applied',
+      result: { id: 'pg9', name: 'P1_copy' },
+    });
+  });
+
+  it('treats an undefined copy result as not_applied only when nothing new appears', async () => {
+    const state = { pcbs: [{ uuid: 'p1', name: 'Main' }] as Array<Record<string, unknown>> };
+    const none = setup(pcbHandlers(state, { 'DMT_Pcb.copyPcb': () => null }));
+    const a = await none.run({ kind: 'pcb', action: 'copy', uuid: 'p1', ...APPLY });
+    expect(a).toMatchObject({ writeOutcome: 'not_applied', errorCode: 'NATIVE_COPY_FAILED' });
+    const appeared = setup(
+      pcbHandlers(state, {
+        'DMT_Pcb.copyPcb': () => {
+          state.pcbs = [...state.pcbs, { uuid: 'p2', name: 'Main_1' }];
+          return null;
+        },
+      }),
+    );
+    const b = await appeared.run({ kind: 'pcb', action: 'copy', uuid: 'p1', ...APPLY });
+    expect(b).toMatchObject({ writeOutcome: 'unknown', readBack: { newIds: ['p2'] } });
+  });
+
+  it('checks a target board exists before copying', async () => {
+    const { run, writes } = setup(
+      pcbHandlers(
+        { pcbs: [{ uuid: 'p1', name: 'Main' }] },
+        { 'DMT_Board.getAllBoardsInfo': () => [] },
+      ),
+    );
+    const out = await run({
+      kind: 'pcb',
+      action: 'copy',
+      uuid: 'p1',
+      targetBoardName: 'B9',
+      ...APPLY,
+    });
+    expect(out.errorCode).toBe('REFERENCE_NOT_FOUND');
+    expect(writes()).toEqual([]);
+  });
+});
+
+describe('reorder_pages', () => {
+  const page = (uuid: string) => ({
+    __class: 'Page',
+    uuid,
+    name: uuid,
+    parentSchematicUuid: 's1',
+    titleBlockData: {},
+  });
+
+  it('requires an exact permutation', async () => {
+    const { run, writes } = setup({
+      ...common,
+      'DMT_Schematic.getAllSchematicsInfo': () => [{ uuid: 's1', name: 'S', page: [] }],
+      'DMT_Schematic.getAllSchematicPagesInfo': () => [page('a'), page('b')],
+    });
+    const out = await run({
+      kind: 'schematic',
+      action: 'reorder_pages',
+      uuid: 's1',
+      pageOrder: ['a'],
+      ...APPLY,
+    });
+    expect(out.errorCode).toBe('PAGE_ORDER_INVALID');
+    const same = await run({
+      kind: 'schematic',
+      action: 'reorder_pages',
+      uuid: 's1',
+      pageOrder: ['a', 'b'],
+      ...APPLY,
+    });
+    expect(same.errorCode).toBe('NO_CHANGE');
+    expect(writes()).toEqual([]);
+  });
+
+  it('passes plain page records in the new order and verifies the order', async () => {
+    let pages = [page('a'), page('b'), page('c')];
+    const { run } = setup({
+      ...common,
+      'DMT_Schematic.getAllSchematicsInfo': () => [{ uuid: 's1', name: 'S', page: [] }],
+      'DMT_Schematic.getAllSchematicPagesInfo': () => [
+        ...pages,
+        { uuid: 'x', parentSchematicUuid: 's2' },
+      ],
+      'DMT_Schematic.reorderSchematicPages': (args) => {
+        const [id, items] = args as [string, Array<Record<string, unknown>>];
+        expect(id).toBe('s1');
+        expect(items.map((item) => item.uuid)).toEqual(['c', 'a', 'b']);
+        expect(items[0]).not.toHaveProperty('__class');
+        pages = [pages[2]!, pages[0]!, pages[1]!];
+        return true;
+      },
+    });
+    const out = await run({
+      kind: 'schematic',
+      action: 'reorder_pages',
+      uuid: 's1',
+      pageOrder: ['c', 'a', 'b'],
+      ...APPLY,
+    });
+    expect(out).toMatchObject({
+      success: true,
+      status: 'applied',
+      readBack: { order: ['c', 'a', 'b'] },
+    });
+  });
+});

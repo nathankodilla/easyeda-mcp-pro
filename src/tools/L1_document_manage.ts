@@ -1,11 +1,776 @@
+import { z } from 'zod';
 import { type EnvConfig } from '../config/env.js';
+import {
+  callNative,
+  isBridgeNotSent,
+  isBridgeTimeout,
+  isNativeUnavailable,
+  nativeWriteEnvelope,
+  nativeWriteEnvelopeShape,
+  nativeWriteModeSchema,
+  type WriteOutcome,
+} from './native-call.js';
 import { type ToolRegistry } from './registry.js';
+import { writeModeSchema } from './transaction.js';
+import type { ToolContext } from './types.js';
 
-// Stream E: document_manage
+// Stream E: document_manage. Native DMT_Schematic 2567/2603/2691/2725/3000/3027/3063,
+// DMT_Pcb 1953/1987/2099, DMT_Board 230/256/351 (pro-api-types@0.4.33). The project tree
+// refreshes asynchronously, so every read-back waits for DMT_Project.waitForReady first and
+// an unready or unreadable tree is reported as unknown, never as success or absence.
+
+const WRITE_TIMEOUT_MS = 30_000;
+const READY_TIMEOUT_MS = 15_000;
+const LIST_DEPTH = 6;
+const PAGE_LIST_DEPTH = 8;
+
+type Rec = Record<string, unknown>;
+
+function isRec(value: unknown): value is Rec {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function str(value: unknown): string | undefined {
+  return typeof value === 'string' && value !== '' ? value : undefined;
+}
+
+function message(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function hasControlCharacter(value: string): boolean {
+  return Array.from(value).some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127);
+}
+
+const nameSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .refine((value) => value.trim() === value && !hasControlCharacter(value), {
+    message: 'Name must be trimmed and contain no control characters.',
+  });
+const idSchema = z
+  .string()
+  .min(1)
+  .max(128)
+  .regex(/^[\w.@-]+$/, 'Use the UUID reported by the project document tools.');
+
+const KINDS = ['schematic', 'schematic_page', 'pcb', 'board'] as const;
+const ACTIONS = ['rename', 'copy', 'delete', 'reorder_pages'] as const;
+type Kind = (typeof KINDS)[number];
+type Action = (typeof ACTIONS)[number];
+
+const inputObject = z.object({
+  kind: z.enum(KINDS).describe('Document kind in the open project.'),
+  action: z.enum(ACTIONS).describe('rename, copy, delete, or reorder_pages (schematic only).'),
+  uuid: idSchema.optional().describe('Target schematic, schematic page or PCB UUID.'),
+  boardName: nameSchema.optional().describe('Target board name (kind board only).'),
+  newName: nameSchema.optional().describe('New name for action rename.'),
+  confirmName: z
+    .string()
+    .max(128)
+    .optional()
+    .describe('Delete only: must equal the current document name exactly for mode apply.'),
+  targetBoardName: nameSchema
+    .optional()
+    .describe('Copy of a schematic or PCB: existing board that owns the copy.'),
+  targetSchematicUuid: idSchema
+    .optional()
+    .describe('Copy of a schematic page: destination schematic. Defaults to the source parent.'),
+  pageOrder: z
+    .array(idSchema)
+    .min(1)
+    .max(200)
+    .optional()
+    .describe('reorder_pages: every page UUID of the schematic in the new order.'),
+  mode: nativeWriteModeSchema
+    .default('preview')
+    .describe('preview only reads; apply writes and requires confirmWrite=true.'),
+  confirmWrite: z.boolean().optional().describe('Must be true for mode=apply.'),
+  writeMode: writeModeSchema.optional(),
+});
+type Input = z.infer<typeof inputObject>;
+
+type Field =
+  | 'uuid'
+  | 'boardName'
+  | 'newName'
+  | 'confirmName'
+  | 'targetBoardName'
+  | 'targetSchematicUuid'
+  | 'pageOrder';
+
+/** Which optional fields each (kind, action) accepts. */
+const FIELD_ALLOWED: Record<Field, (input: Input) => boolean> = {
+  uuid: (input) => input.kind !== 'board',
+  boardName: (input) => input.kind === 'board',
+  newName: (input) => input.action === 'rename',
+  confirmName: (input) => input.action === 'delete',
+  targetBoardName: (input) =>
+    input.action === 'copy' && (input.kind === 'schematic' || input.kind === 'pcb'),
+  targetSchematicUuid: (input) => input.action === 'copy' && input.kind === 'schematic_page',
+  pageOrder: (input) => input.action === 'reorder_pages',
+};
+
+/** Fields that must be present for a (kind, action). */
+function requiredFields(input: Input): Field[] {
+  const fields: Field[] = [input.kind === 'board' ? 'boardName' : 'uuid'];
+  if (input.action === 'rename') fields.push('newName');
+  if (input.action === 'reorder_pages') fields.push('pageOrder');
+  if (input.action === 'delete' && input.mode === 'apply') fields.push('confirmName');
+  return fields;
+}
+
+const inputSchema = inputObject.superRefine((value, ctx) => {
+  const record: Rec = value;
+  for (const field of Object.keys(FIELD_ALLOWED) as Field[]) {
+    if (record[field] !== undefined && !FIELD_ALLOWED[field](value))
+      ctx.addIssue({ code: 'custom', path: [field], message: `Not used here.` });
+  }
+  for (const field of requiredFields(value)) {
+    if (record[field] === undefined)
+      ctx.addIssue({ code: 'custom', path: [field], message: `Required here.` });
+  }
+  if (value.action === 'reorder_pages' && value.kind !== 'schematic')
+    ctx.addIssue({
+      code: 'custom',
+      path: ['kind'],
+      message: 'reorder_pages needs kind schematic.',
+    });
+  if (value.pageOrder && new Set(value.pageOrder).size !== value.pageOrder.length)
+    ctx.addIssue({ code: 'custom', path: ['pageOrder'], message: 'Page UUIDs must be unique.' });
+});
+
+// ── Output ───────────────────────────────────────────────────────────────────
+
+const STATUSES = [
+  'preview',
+  'applied',
+  'unverified',
+  'rejected',
+  'not_applied',
+  'unknown',
+] as const;
+const refSchema = z.object({ id: z.string().optional(), name: z.string().optional() });
+const outputSchema = z.object({
+  success: z.boolean(),
+  status: z.enum(STATUSES),
+  ...nativeWriteEnvelopeShape,
+  kind: z.enum(KINDS),
+  action: z.enum(ACTIONS),
+  target: refSchema.optional(),
+  result: refSchema.optional(),
+  projectUuid: z.string().optional(),
+  errorCode: z.string().optional(),
+  warnings: z.array(z.string()),
+  plan: z.object({ nativeCall: z.string(), args: z.array(z.unknown()) }).optional(),
+  hint: z.string().optional(),
+});
+type Output = z.infer<typeof outputSchema>;
+
+interface Verdict {
+  writeOutcome: WriteOutcome;
+  verified?: boolean;
+  errorCode?: string;
+  errors?: string[];
+  warnings?: string[];
+  result?: { id?: string; name?: string };
+  readBack?: unknown;
+  hint?: string;
+}
+
+function statusOf(verdict: Verdict): Output['status'] {
+  if (verdict.writeOutcome === 'applied')
+    return verdict.verified === true ? 'applied' : 'unverified';
+  if (verdict.writeOutcome === 'not_attempted') return 'rejected';
+  return verdict.writeOutcome;
+}
+
+interface Base {
+  input: Input;
+  projectUuid?: string;
+  target?: Rec;
+  plan?: NativeCall;
+}
+
+function buildOutput(base: Base, verdict: Verdict, preview = false): Output {
+  const verified = verdict.writeOutcome === 'applied' && verdict.verified === true;
+  const targetName = base.target ? nameOf(base.input.kind, base.target) : undefined;
+  return {
+    success: preview ? (verdict.errors ?? []).length === 0 : verified,
+    status: preview ? 'preview' : statusOf(verdict),
+    ...nativeWriteEnvelope({
+      mode: base.input.mode,
+      writeOutcome: verdict.writeOutcome,
+      verified,
+      readBack: verdict.readBack,
+      errors: verdict.errors,
+    }),
+    kind: base.input.kind,
+    action: base.input.action,
+    target: { id: targetId(base.input), ...(targetName ? { name: targetName } : {}) },
+    ...(verdict.result ? { result: verdict.result } : {}),
+    ...(base.projectUuid ? { projectUuid: base.projectUuid } : {}),
+    ...(verdict.errorCode ? { errorCode: verdict.errorCode } : {}),
+    warnings: verdict.warnings ?? [],
+    ...(base.plan ? { plan: { nativeCall: base.plan.path, args: base.plan.args } } : {}),
+    ...(verdict.hint ? { hint: verdict.hint } : {}),
+  };
+}
+
+function rejected(base: Base, errorCode: string, text: string, warnings?: string[]): Output {
+  return buildOutput(base, {
+    writeOutcome: 'not_attempted',
+    errorCode,
+    errors: [text],
+    warnings,
+  });
+}
+
+// ── Kind table ───────────────────────────────────────────────────────────────
+
+interface NativeCall {
+  path: string;
+  args: unknown[];
+}
+
+interface KindSpec {
+  listPath: string;
+  idOf(item: Rec): string | undefined;
+  /** UUIDs that, when focused in the editor, make deleting this item unsafe. */
+  protectedIds(item: Rec): string[];
+  rename(id: string, name: string): NativeCall;
+  copy(id: string, input: Input, item: Rec): NativeCall;
+  remove(id: string): NativeCall;
+  copyMismatches(input: Input, source: Rec, copy: Rec): string[];
+}
+
+function pageIds(schematic: unknown): string[] {
+  const pages = isRec(schematic) && Array.isArray(schematic.page) ? schematic.page : [];
+  return pages.flatMap((page) => (isRec(page) && str(page.uuid) ? [String(page.uuid)] : []));
+}
+
+function childUuid(item: Rec, key: string): string[] {
+  const child = item[key];
+  return isRec(child) && str(child.uuid) ? [String(child.uuid)] : [];
+}
+
+function boardMismatch(input: Input, copy: Rec): string[] {
+  if (input.targetBoardName === undefined || copy.parentBoardName === input.targetBoardName)
+    return [];
+  return [`Copy parentBoardName is ${String(copy.parentBoardName)}, not ${input.targetBoardName}.`];
+}
+
+const KIND_SPECS: Record<Kind, KindSpec> = {
+  schematic: {
+    listPath: 'DMT_Schematic.getAllSchematicsInfo',
+    idOf: (item) => str(item.uuid),
+    protectedIds: (item) => [...(str(item.uuid) ? [String(item.uuid)] : []), ...pageIds(item)],
+    rename: (id, name) => ({ path: 'DMT_Schematic.modifySchematicName', args: [id, name] }),
+    copy: (id, input) => ({
+      path: 'DMT_Schematic.copySchematic',
+      args: [id, input.targetBoardName],
+    }),
+    remove: (id) => ({ path: 'DMT_Schematic.deleteSchematic', args: [id] }),
+    copyMismatches: (input, _source, copy) => boardMismatch(input, copy),
+  },
+  schematic_page: {
+    listPath: 'DMT_Schematic.getAllSchematicPagesInfo',
+    idOf: (item) => str(item.uuid),
+    protectedIds: (item) => (str(item.uuid) ? [String(item.uuid)] : []),
+    rename: (id, name) => ({ path: 'DMT_Schematic.modifySchematicPageName', args: [id, name] }),
+    // Without a target the native copy uses the *focused* schematic; always pass one.
+    copy: (id, input, item) => ({
+      path: 'DMT_Schematic.copySchematicPage',
+      args: [id, input.targetSchematicUuid ?? str(item.parentSchematicUuid)],
+    }),
+    remove: (id) => ({ path: 'DMT_Schematic.deleteSchematicPage', args: [id] }),
+    copyMismatches: (input, source, copy) => {
+      const want = input.targetSchematicUuid ?? source.parentSchematicUuid;
+      return copy.parentSchematicUuid === want
+        ? []
+        : [`Copy parentSchematicUuid is ${String(copy.parentSchematicUuid)}, not ${String(want)}.`];
+    },
+  },
+  pcb: {
+    listPath: 'DMT_Pcb.getAllPcbsInfo',
+    idOf: (item) => str(item.uuid),
+    protectedIds: (item) => (str(item.uuid) ? [String(item.uuid)] : []),
+    rename: (id, name) => ({ path: 'DMT_Pcb.modifyPcbName', args: [id, name] }),
+    copy: (id, input) => ({ path: 'DMT_Pcb.copyPcb', args: [id, input.targetBoardName] }),
+    remove: (id) => ({ path: 'DMT_Pcb.deletePcb', args: [id] }),
+    copyMismatches: (input, _source, copy) => boardMismatch(input, copy),
+  },
+  board: {
+    listPath: 'DMT_Board.getAllBoardsInfo',
+    idOf: (item) => str(item.name),
+    protectedIds: (item) => [
+      ...childUuid(item, 'pcb'),
+      ...childUuid(item, 'schematic'),
+      ...pageIds(item.schematic),
+    ],
+    rename: (id, name) => ({ path: 'DMT_Board.modifyBoardName', args: [id, name] }),
+    copy: (id) => ({ path: 'DMT_Board.copyBoard', args: [id] }),
+    remove: (id) => ({ path: 'DMT_Board.deleteBoard', args: [id] }),
+    copyMismatches: () => [],
+  },
+};
+
+function targetId(input: Input): string {
+  return input.uuid ?? input.boardName ?? '';
+}
+
+function nameOf(_kind: Kind, item: Rec): string | undefined {
+  return str(item.name);
+}
+
+function findById(kind: Kind, items: readonly Rec[] | undefined, id: string): Rec | undefined {
+  return items?.find((item) => KIND_SPECS[kind].idOf(item) === id);
+}
+
+async function listItems(ctx: ToolContext, path: string, depth = LIST_DEPTH): Promise<Rec[]> {
+  const value = await callNative(ctx, path, [], { maxDepth: depth });
+  if (!Array.isArray(value)) throw new Error(`${path} returned no list.`);
+  return value.filter(isRec);
+}
+
+async function currentProjectUuid(ctx: ToolContext): Promise<string | undefined> {
+  try {
+    const info = await callNative(ctx, 'DMT_Project.getCurrentProjectInfo', [], { maxDepth: 2 });
+    return isRec(info) ? str(info.uuid) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Wait for the asynchronous project tree; anything but an explicit true is "not ready". */
+async function waitReady(ctx: ToolContext, projectUuid: string | undefined): Promise<boolean> {
+  try {
+    const args = projectUuid ? [projectUuid, READY_TIMEOUT_MS] : [];
+    const ready = await callNative(ctx, 'DMT_Project.waitForReady', args, {
+      timeoutMs: READY_TIMEOUT_MS + 5_000,
+    });
+    return ready === true;
+  } catch {
+    return false;
+  }
+}
+
+// ── Preflight ────────────────────────────────────────────────────────────────
+
+interface Context extends Base {
+  target: Rec;
+  before: Rec[];
+  /** Ordered page records of the target schematic (reorder_pages only). */
+  pages?: Rec[];
+  warnings: string[];
+}
+
+type Check = { code: string; text: string } | undefined;
+
+async function focusedCheck(ctx: ToolContext, kind: Kind, target: Rec): Promise<Check> {
+  let info: unknown;
+  try {
+    info = await callNative(ctx, 'DMT_SelectControl.getCurrentDocumentInfo', [], { maxDepth: 2 });
+  } catch (error) {
+    return {
+      code: 'FOCUSED_DOCUMENT_UNKNOWN',
+      text: `Focused document unreadable: ${message(error)}`,
+    };
+  }
+  if (!isRec(info)) {
+    return {
+      code: 'FOCUSED_DOCUMENT_UNKNOWN',
+      text: 'The focused document could not be read; focus another document and retry.',
+    };
+  }
+  const focused = str(info.uuid);
+  return focused !== undefined && KIND_SPECS[kind].protectedIds(target).includes(focused)
+    ? {
+        code: 'TARGET_IS_FOCUSED',
+        text: 'The target (or one of its pages) is the focused document; focus another document first.',
+      }
+    : undefined;
+}
+
+function hasTruncation(value: unknown): boolean {
+  if (value === '[MaxDepth]' || value === '[Circular]') return true;
+  if (Array.isArray(value)) return value.some(hasTruncation);
+  return isRec(value) && Object.values(value).some(hasTruncation);
+}
+
+/** Bridge descriptors (`__class`) are refused as call arguments; strip them. */
+function plainData(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(plainData);
+  if (!isRec(value)) return value;
+  return Object.fromEntries(
+    Object.entries(value)
+      .filter(([key]) => !key.startsWith('__'))
+      .map(([key, nested]) => [key, plainData(nested)]),
+  );
+}
+
+async function schematicPages(ctx: ToolContext, schematicUuid: string): Promise<Rec[]> {
+  const pages = await listItems(ctx, 'DMT_Schematic.getAllSchematicPagesInfo', PAGE_LIST_DEPTH);
+  return pages.filter((page) => page.parentSchematicUuid === schematicUuid);
+}
+
+const idsOfPages = (pages: readonly Rec[]): string[] => pages.map((page) => String(page.uuid));
+
+function sameOrder(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((id, index) => right[index] === id);
+}
+
+async function reorderPreflight(ctx: ToolContext, c: Context): Promise<Check> {
+  const pages = await schematicPages(ctx, targetId(c.input));
+  const current = idsOfPages(pages);
+  const wanted = c.input.pageOrder ?? [];
+  if (hasTruncation(pages))
+    return { code: 'PREFLIGHT_FAILED', text: 'Schematic page records were truncated.' };
+  if (wanted.length !== current.length || !wanted.every((id) => current.includes(id)))
+    return {
+      code: 'PAGE_ORDER_INVALID',
+      text: `pageOrder must list exactly these pages: ${current.join(', ')}.`,
+    };
+  if (sameOrder(current, wanted))
+    return { code: 'NO_CHANGE', text: 'pageOrder equals the current order.' };
+  c.pages = pages;
+  return undefined;
+}
+
+function renamePreflight(c: Context): Check {
+  const newName = c.input.newName ?? '';
+  if (nameOf(c.input.kind, c.target) === newName)
+    return { code: 'NO_CHANGE', text: 'newName equals the current name.' };
+  if (c.input.kind === 'board' && c.before.some((board) => board.name === newName))
+    return { code: 'NAME_IN_USE', text: `A board named ${newName} already exists.` };
+  return undefined;
+}
+
+async function copyPreflight(ctx: ToolContext, c: Context): Promise<Check> {
+  if (c.input.targetBoardName !== undefined) {
+    const boards = await listItems(ctx, KIND_SPECS.board.listPath);
+    if (!boards.some((board) => board.name === c.input.targetBoardName))
+      return { code: 'REFERENCE_NOT_FOUND', text: `Board ${c.input.targetBoardName} not found.` };
+  }
+  if (c.input.targetSchematicUuid !== undefined) {
+    const schematics = await listItems(ctx, KIND_SPECS.schematic.listPath);
+    if (!findById('schematic', schematics, c.input.targetSchematicUuid))
+      return { code: 'REFERENCE_NOT_FOUND', text: 'targetSchematicUuid was not found.' };
+  }
+  return undefined;
+}
+
+async function deletePreflight(ctx: ToolContext, c: Context): Promise<Check> {
+  const focus = await focusedCheck(ctx, c.input.kind, c.target);
+  if (focus) return focus;
+  const current = nameOf(c.input.kind, c.target);
+  if (c.input.confirmName === current) return undefined;
+  const text = `confirmName must equal the current name ${JSON.stringify(current ?? '')}.`;
+  if (c.input.mode === 'apply') return { code: 'CONFIRM_NAME_MISMATCH', text };
+  c.warnings.push(`Apply will need confirmName. ${text}`);
+  return undefined;
+}
+
+const DELETE_WARNINGS: Partial<Record<Kind, string>> = {
+  schematic:
+    'Deleting a schematic linked to a reuse module also deletes its linked PCB and module symbol.',
+  pcb: 'Deleting a PCB linked to a reuse module also deletes its linked schematic and module symbol.',
+  board: 'Deleting a board removes the board grouping; check its schematic and PCB afterwards.',
+};
+
+const PREFLIGHT: Record<Action, (ctx: ToolContext, c: Context) => Promise<Check> | Check> = {
+  rename: (_ctx, c) => renamePreflight(c),
+  copy: copyPreflight,
+  delete: deletePreflight,
+  reorder_pages: reorderPreflight,
+};
+
+function planFor(c: Context): NativeCall {
+  const spec = KIND_SPECS[c.input.kind];
+  const id = targetId(c.input);
+  if (c.input.action === 'rename') return spec.rename(id, c.input.newName ?? '');
+  if (c.input.action === 'copy') return spec.copy(id, c.input, c.target);
+  if (c.input.action === 'delete') return spec.remove(id);
+  const byId = new Map((c.pages ?? []).map((page) => [String(page.uuid), page]));
+  const ordered = (c.input.pageOrder ?? []).map((pageId) => plainData(byId.get(pageId)));
+  return { path: 'DMT_Schematic.reorderSchematicPages', args: [id, ordered] };
+}
+
+function preflightFailure(base: Base, error: unknown): Output {
+  return rejected(
+    base,
+    isNativeUnavailable(error) ? 'NATIVE_API_UNAVAILABLE' : 'PREFLIGHT_FAILED',
+    message(error),
+  );
+}
+
+async function preflight(ctx: ToolContext, input: Input): Promise<Context | Output> {
+  const base: Base = { input, projectUuid: await currentProjectUuid(ctx) };
+  let before: Rec[];
+  try {
+    before = await listItems(ctx, KIND_SPECS[input.kind].listPath);
+  } catch (error) {
+    return preflightFailure(base, error);
+  }
+  const target = findById(input.kind, before, targetId(input));
+  if (!target)
+    return rejected(base, 'TARGET_NOT_FOUND', `${input.kind} ${targetId(input)} not found.`);
+  const warnings = input.action === 'delete' && DELETE_WARNINGS[input.kind];
+  const c: Context = { ...base, target, before, warnings: warnings ? [warnings] : [] };
+  try {
+    const check = await PREFLIGHT[input.action](ctx, c);
+    if (check) return rejected(c, check.code, check.text, c.warnings);
+  } catch (error) {
+    return preflightFailure(c, error);
+  }
+  return { ...c, plan: planFor(c) };
+}
+
+// ── Apply and verdicts ───────────────────────────────────────────────────────
+
+interface Attempt {
+  value?: unknown;
+  error?: unknown;
+}
+
+interface Observation {
+  ready: boolean;
+  items?: Rec[];
+  pages?: Rec[];
+}
+
+async function observe(ctx: ToolContext, c: Context): Promise<Observation> {
+  const ready = await waitReady(ctx, c.projectUuid);
+  if (c.input.action === 'reorder_pages') {
+    const pages = await schematicPages(ctx, targetId(c.input)).catch(() => undefined);
+    return { ready, ...(pages ? { pages } : {}) };
+  }
+  const items = await listItems(ctx, KIND_SPECS[c.input.kind].listPath).catch(() => undefined);
+  return { ready, ...(items ? { items } : {}) };
+}
+
+const UNKNOWN_HINT =
+  'The project tree refreshes asynchronously: list the documents again before any retry. No automatic retry was made.';
+
+function unknownVerdict(text: string, readBack: unknown, errorCode = 'OUTCOME_UNKNOWN'): Verdict {
+  return { writeOutcome: 'unknown', errorCode, errors: [text], readBack, hint: UNKNOWN_HINT };
+}
+
+function nativeLabel(attempt: Attempt): string {
+  if (attempt.error !== undefined) return `threw (${message(attempt.error)})`;
+  return attempt.value === false
+    ? 'returned false'
+    : `returned ${JSON.stringify(attempt.value ?? null)}`;
+}
+
+function observedRenameName(c: Context, obs: Observation): string | undefined {
+  if (c.input.kind !== 'board') {
+    const item = findById(c.input.kind, obs.items, targetId(c.input));
+    return item ? nameOf(c.input.kind, item) : undefined;
+  }
+  const wanted = (c.input.newName ?? '').toLowerCase();
+  const renamed = obs.items?.find((board) => str(board.name)?.toLowerCase() === wanted);
+  return renamed ? str(renamed.name) : str(findById('board', obs.items, targetId(c.input))?.name);
+}
+
+const RENAME_HINTS: Partial<Record<Kind, string>> = {
+  schematic:
+    'EasyEDA notes that schematic rename only takes effect for an opened schematic; open one of its pages and retry.',
+};
+
+function renameVerdict(c: Context, attempt: Attempt, obs: Observation): Verdict {
+  const oldName = nameOf(c.input.kind, c.target);
+  const newName = c.input.newName ?? '';
+  const seen = observedRenameName(c, obs);
+  const readBack = { ready: obs.ready, observedName: seen ?? null };
+  const matches = seen !== undefined && seen.toLowerCase() === newName.toLowerCase();
+  if (attempt.value === true && obs.ready && matches) {
+    const warnings = seen === newName ? [] : [`EasyEDA stored the name as ${seen}.`];
+    const id = c.input.kind === 'board' ? seen : targetId(c.input);
+    return {
+      writeOutcome: 'applied',
+      verified: true,
+      readBack,
+      warnings,
+      result: { id, name: seen },
+    };
+  }
+  if (attempt.value !== true && obs.ready && seen !== undefined && seen === oldName) {
+    return {
+      writeOutcome: 'not_applied',
+      errorCode: 'NATIVE_RENAME_FAILED',
+      errors: [`Native rename ${nativeLabel(attempt)} and the name is unchanged.`],
+      readBack,
+      hint: RENAME_HINTS[c.input.kind],
+    };
+  }
+  return unknownVerdict(
+    `Native rename ${nativeLabel(attempt)}; read-back is inconclusive.`,
+    readBack,
+  );
+}
+
+function newIdsOf(c: Context, obs: Observation): string[] {
+  const spec = KIND_SPECS[c.input.kind];
+  const known = new Set(c.before.map(spec.idOf));
+  return (obs.items ?? []).map(spec.idOf).filter((id): id is string => !!id && !known.has(id));
+}
+
+function copyVerdict(c: Context, attempt: Attempt, obs: Observation): Verdict {
+  const returned = str(attempt.value);
+  const newIds = newIdsOf(c, obs);
+  const readBack = {
+    ready: obs.ready,
+    before: c.before.length,
+    after: obs.items?.length ?? null,
+    newIds,
+  };
+  if (returned === undefined) {
+    if (obs.ready && obs.items !== undefined && newIds.length === 0) {
+      return {
+        writeOutcome: 'not_applied',
+        errorCode: 'NATIVE_COPY_FAILED',
+        errors: [`Native copy ${nativeLabel(attempt)} and no new document appeared.`],
+        readBack,
+      };
+    }
+    return unknownVerdict(
+      `Native copy ${nativeLabel(attempt)}; read-back is inconclusive.`,
+      readBack,
+    );
+  }
+  const copy = findById(c.input.kind, obs.items, returned);
+  if (!copy || !obs.ready) {
+    return {
+      ...unknownVerdict(
+        'The copy was not confirmed by the project listing.',
+        readBack,
+        'READBACK_UNCONFIRMED',
+      ),
+      result: { id: returned },
+    };
+  }
+  const problems = KIND_SPECS[c.input.kind].copyMismatches(c.input, c.target, copy);
+  return {
+    writeOutcome: 'applied',
+    verified: problems.length === 0,
+    errors: problems,
+    readBack,
+    result: { id: returned, name: nameOf(c.input.kind, copy) },
+  };
+}
+
+function deleteVerdict(c: Context, attempt: Attempt, obs: Observation): Verdict {
+  const present = findById(c.input.kind, obs.items, targetId(c.input)) !== undefined;
+  const readable = obs.items !== undefined;
+  const readBack = { ready: obs.ready, readable, present: readable ? present : null };
+  if (attempt.value === true && obs.ready && readable && !present) {
+    return { writeOutcome: 'applied', verified: true, readBack };
+  }
+  if (attempt.value !== true && obs.ready && readable && present) {
+    return {
+      writeOutcome: 'not_applied',
+      errorCode: 'NATIVE_DELETE_FAILED',
+      errors: [`Native delete ${nativeLabel(attempt)} and the document is still listed.`],
+      readBack,
+    };
+  }
+  return unknownVerdict(
+    `Native delete ${nativeLabel(attempt)}; read-back is inconclusive.`,
+    readBack,
+  );
+}
+
+function reorderVerdict(c: Context, attempt: Attempt, obs: Observation): Verdict {
+  const order = obs.pages ? idsOfPages(obs.pages) : undefined;
+  const readBack = { ready: obs.ready, order: order ?? null };
+  if (attempt.value === true && obs.ready && order && sameOrder(order, c.input.pageOrder ?? []))
+    return { writeOutcome: 'applied', verified: true, readBack };
+  if (attempt.value !== true && obs.ready && order && sameOrder(order, idsOfPages(c.pages ?? []))) {
+    return {
+      writeOutcome: 'not_applied',
+      errorCode: 'NATIVE_REORDER_FAILED',
+      errors: [`Native reorder ${nativeLabel(attempt)} and the page order is unchanged.`],
+      readBack,
+    };
+  }
+  return unknownVerdict(
+    `Native reorder ${nativeLabel(attempt)}; read-back is inconclusive.`,
+    readBack,
+  );
+}
+
+const VERDICTS: Record<Action, (c: Context, attempt: Attempt, obs: Observation) => Verdict> = {
+  rename: renameVerdict,
+  copy: copyVerdict,
+  delete: deleteVerdict,
+  reorder_pages: reorderVerdict,
+};
+
+async function attemptWrite(ctx: ToolContext, plan: NativeCall): Promise<Attempt> {
+  try {
+    return { value: await callNative(ctx, plan.path, plan.args, { timeoutMs: WRITE_TIMEOUT_MS }) };
+  } catch (error) {
+    return { error };
+  }
+}
+
+async function apply(ctx: ToolContext, c: Context): Promise<Output> {
+  const plan = c.plan ?? planFor(c);
+  const attempt = await attemptWrite(ctx, plan);
+  const error = attempt.error;
+  if (error !== undefined && (isBridgeNotSent(error) || isNativeUnavailable(error))) {
+    const code = isNativeUnavailable(error) ? 'NATIVE_API_UNAVAILABLE' : 'BRIDGE_NOT_SENT';
+    return rejected(c, code, message(error), c.warnings);
+  }
+  // One read-back only; a timeout is always unknown, whatever the listing shows.
+  const obs = await observe(ctx, c);
+  const observed = VERDICTS[c.input.action](c, attempt, obs);
+  const verdict =
+    error !== undefined && isBridgeTimeout(error)
+      ? unknownVerdict(message(error), observed.readBack, 'BRIDGE_TIMEOUT')
+      : observed;
+  return buildOutput(c, { ...verdict, warnings: [...c.warnings, ...(verdict.warnings ?? [])] });
+}
+
+async function manageDocument(ctx: ToolContext, raw: unknown): Promise<Output> {
+  const input = inputSchema.parse(raw);
+  if (input.mode === 'apply' && input.confirmWrite !== true)
+    return rejected({ input }, 'CONFIRM_WRITE_REQUIRED', 'Apply requires confirmWrite=true.');
+  const c = await preflight(ctx, input);
+  if (!('before' in c)) return c;
+  if (input.mode === 'preview')
+    return buildOutput(c, { writeOutcome: 'not_attempted', warnings: c.warnings }, true);
+  return apply(ctx, c);
+}
+
 /** Project document rename/copy/delete/reorder tools. */
 export function registerDocumentManageTools(
-  _registry: Pick<ToolRegistry, 'register'>,
+  registry: Pick<ToolRegistry, 'register'>,
   _config?: EnvConfig,
 ): void {
-  // Tools are added by the owning implementation stream.
+  registry.register({
+    name: 'easyeda_project_manage_document',
+    title: 'Rename, copy, delete or reorder project documents',
+    description:
+      'Preview or rename, copy, delete a schematic, schematic page, PCB or board, or reorder schematic pages. Apply needs confirmWrite; delete also needs confirmName equal to the current name and refuses the focused document. Read-back waits for the project tree; inconclusive results are unknown.',
+    profile: 'full',
+    evidence: ['pro-api-types', 'inferred'],
+    risk: 'high',
+    sideEffect: 'design-mutation',
+    confirmWrite: true,
+    confirmationPolicy: 'apply-mode',
+    group: 'project',
+    version: '1.0.0',
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+    inputSchema,
+    outputSchema,
+    handler: manageDocument,
+  });
 }
