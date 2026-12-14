@@ -1055,6 +1055,15 @@ describe('ToolRegistry', () => {
         'easyeda_pcb_add_via',
         'easyeda_pcb_delete_component',
         'easyeda_api_call',
+        // Authoring tools stay fail-closed until their side effects are reviewed.
+        'easyeda_library_create_footprint',
+        'easyeda_library_link_3d_model',
+        'easyeda_library_editor_save',
+        'easyeda_project_create_document',
+        'easyeda_schematic_add_bus',
+        'easyeda_pcb_add_arc',
+        'easyeda_pcb_add_dimension',
+        'easyeda_pcb_manage_net_class',
       ])
         expect(eligible(name), name).toBe(false);
 
@@ -1163,11 +1172,18 @@ describe('ToolRegistry', () => {
       expect(highRiskTools.map((tool) => tool.name)).toEqual([
         'easyeda_api_call',
         'easyeda_extension_call',
+        'easyeda_library_footprint_add_primitives',
+        'easyeda_library_footprint_wizard',
+        'easyeda_library_symbol_add_primitives',
+        'easyeda_library_symbol_wizard',
+        'easyeda_library_upload_3d_model',
         'easyeda_pcb_add_region',
         'easyeda_pcb_add_via',
         'easyeda_pcb_add_zone',
         'easyeda_pcb_autoroute',
+        'easyeda_pcb_clear_routing',
         'easyeda_pcb_delete_component',
+        'easyeda_pcb_fanout',
         'easyeda_pcb_floorplan',
         'easyeda_pcb_import_dxf_outline',
         'easyeda_pcb_import_from_schematic',
@@ -1177,6 +1193,7 @@ describe('ToolRegistry', () => {
         'easyeda_pcb_rebuild_copper',
         'easyeda_pcb_route_path_plan',
         'easyeda_pcb_set_board_outline',
+        'easyeda_pcb_set_copper_layer_count',
         'easyeda_project_close',
         'easyeda_schematic_batch_write',
         'easyeda_schematic_layout_autofix_apply',

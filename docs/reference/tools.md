@@ -5,152 +5,177 @@ These tools are profile-gated. Set the `TOOL_PROFILE` environment variable to en
 
 ## Summary of Tools
 
-| Tool Name                                          | Profile        | Risk     | Description                                                                                                                                                                                                                                                                                                                   |
-| -------------------------------------------------- | -------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `easyeda_api_call`                                 | `full`         | `high`   | Controlled call to a documented EasyEDA class method by path, for example SCH_PrimitiveWire.getAll. Polygon-typed parameters use explicit $polygon/$complexPolygon tagged arguments. This is not raw JavaScript execution.                                                                                                    |
-| `easyeda_api_inventory`                            | `core`         | `low`    | Inspect the live EasyEDA extension runtime and list available documented API classes, runtime paths, and methods.                                                                                                                                                                                                             |
-| `easyeda_api_read`                                 | `full`         | `low`    | Read explicitly reviewed EasyEDA getters (some beta/version-sensitive) with independent server/extension allowlists and no design writes. PCB/SCH queries require matching document focus; wrong focus reports CONTEXT_UNAVAILABLE. Results omit __methods unless includeMethods is true.                                     |
-| `easyeda_board_design_rules`                       | `core`         | `low`    | Read the active EasyEDA DRC profile and its global safe-spacing matrix. Net-class membership and per-net overrides are reported separately and are not inferred.                                                                                                                                                              |
-| `easyeda_board_dimensions`                         | `core`         | `low`    | Get PCB outline dimensions, drilled-pad counts and minimum drill from verified pad/via inventories. Missing native drill evidence remains unknown; mounting-hole classification requires explicit evidence.                                                                                                                   |
-| `easyeda_board_features`                           | `core`         | `low`    | Get counts of board features. zones counts copper Pour boundaries only; native Fill and Region primitives are reported separately as fills and regions.                                                                                                                                                                       |
-| `easyeda_board_layers`                             | `core`         | `low`    | List all layers in the PCB design including signal, power, plane, and mechanical layers.                                                                                                                                                                                                                                      |
-| `easyeda_board_stackup`                            | `core`         | `low`    | Get the PCB layer stackup including thickness, material, and dielectric constants.                                                                                                                                                                                                                                            |
-| `easyeda_bom_export`                               | `core`         | `low`    | Export BOM to a local artifact file, or return downloadable CSV/JSON data directly to an MCP client in hosted Cloud mode. An inline payload is not automatically saved on the client device.                                                                                                                                  |
-| `easyeda_bom_generate`                             | `core`         | `low`    | Generate a bill of materials for the project with grouping and formatting options.                                                                                                                                                                                                                                            |
-| `easyeda_bom_quality_report`                       | `core`         | `medium` | Generate a BOM quality report that identifies unavailable, single-source, missing-MPN, missing-footprint, and low-stock items across configured suppliers.                                                                                                                                                                    |
-| `easyeda_bom_sourcing`                             | `core`         | `medium` | Retrieve pricing and availability information for all parts in the project BOM from specified suppliers.                                                                                                                                                                                                                      |
-| `easyeda_bom_validate`                             | `core`         | `medium` | Validate the project BOM against LCSC inventory to identify missing, obsolete, or alternate parts.                                                                                                                                                                                                                            |
-| `easyeda_bridge_probe_methods`                     | `dev`          | `medium` | Query the EasyEDA Pro bridge for available API methods. Requires bridge connection. (dev/pro only)                                                                                                                                                                                                                            |
-| `easyeda_bridge_status`                            | `core`         | `low`    | Check EasyEDA Pro bridge connection status, version, and capabilities.                                                                                                                                                                                                                                                        |
-| `easyeda_canvas_capture`                           | `core`         | `low`    | Capture the visible EasyEDA schematic/PCB canvas as PNG. Captures the given tab or last-focused tab. Oversized PNGs are downsampled without cropping and report original/final dimensions.                                                                                                                                    |
-| `easyeda_canvas_capture_region`                    | `core`         | `low`    | Zoom to a rectangular document/canvas region and capture it as PNG. This moves the visible viewport. Oversized PNGs are downsampled without cropping, preserving the complete requested region.                                                                                                                               |
-| `easyeda_canvas_locate`                            | `core`         | `low`    | Zoom canvas to x/y (PCB/footprint: mil; schematic/symbol: 0.01 inch). scaleRatio 200 means 200%. Returned viewport bounds use requested document units only when center-based 1x/10x scaling is verified; otherwise the unit is unverified. Changes the user's viewport.                                                      |
-| `easyeda_catalog_list`                             | `pro`          | `low`    | List devices cached by easyeda_catalog_verify_device, with their validation status and provenance. Optionally filter by status (resolved/partial/unresolved). This is a local cache only — never redistributed.                                                                                                               |
-| `easyeda_catalog_verify_device`                    | `pro`          | `medium` | Resolve an LCSC part number into a catalog device entry (keyless LCSC metadata plus an EasyEDA symbol/footprint reference, if already known locally), validate it, and write it to the local device cache (confirmWrite required). Does NOT verify pin/pad geometry — see docs/catalog-ingestion.md.                          |
-| `easyeda_component_probe`                          | `dev`          | `low`    | Inspect live schematic component objects, including available methods and state getter values, to validate EasyEDA runtime mappings.                                                                                                                                                                                          |
-| `easyeda_design_rules_lookup`                      | `core`         | `low`    | Look up bounded trace/current, clearance, routing, decoupling, bulk capacitance and DFM guidance. Source-declared isolation, creepage and ESD/EMC review reports warnings or UNKNOWN, never safety certification.                                                                                                             |
-| `easyeda_document_activate`                        | `core`         | `low`    | Open if needed and focus one schematic page or PCB of the active project by document UUID, then verify the focus by read-back. Changes only UI focus, never design data.                                                                                                                                                      |
-| `easyeda_drc_run`                                  | `core`         | `medium` | Run EasyEDA Pro's native PCB DRC and refresh its visible DRC panel. Requires a PCB document to be focused; otherwise returns an indeterminate not_available result with an actionable focus error. Returns coarse severity counts; per-violation detail stays in EasyEDA Pro.                                                 |
-| `easyeda_engineering_review`                       | `core`         | `low`    | Read PCB inspection evidence and summarize existing constraint rules with stable findings, source provenance and explicit unknowns. Does not execute ERC, DRC, design writes or exports, and cannot approve fabrication.                                                                                                      |
-| `easyeda_erc_run`                                  | `core`         | `medium` | Run native schematic ERC and supplement aggregate counts with inferred_floating_pins. Requires a focused schematic. Explicit focused is supported; page/all_pages fail closed on EasyEDA Pro 3.2.149. Native counts remain authoritative; unavailable focus returns not_available.                                            |
-| `easyeda_export_3d`                                | `pro`          | `low`    | Export the focused PCB as STEP or OBJ (PCB_ManufactureData.get3DFile, beta) for mechanical integration. Only component models imported as STEP appear; others can be boxed by height.                                                                                                                                         |
-| `easyeda_export_design_file`                       | `experimental` | `low`    | Experimental: export IPC-2581C, IPC-D-356A, PCB info, test points or PADS (PCB focused) or schematic SVG (schematic focused) via beta EasyEDA APIs. Payloads are format-checked; file delivery writes to the server ARTIFACT_DIR, inline (Cloud) returns up to 1 MiB.                                                         |
-| `easyeda_export_fabrication_package`               | `pro`          | `medium` | Export the focused PCB as one folder inside ARTIFACT_DIR: the Gerber archive plus, for assembly, a JLCPCB-layout BOM and the placement file, with a checksummed manifest. Requires expectedPcbUuid and writes nothing unless every part is valid. No order is placed.                                                         |
-| `easyeda_export_gerbers`                           | `core`         | `medium` | Export the focused PCB of the project to Gerber files for PCB fabrication.                                                                                                                                                                                                                                                    |
-| `easyeda_export_netlist`                           | `pro`          | `low`    | Export the schematic netlist in a specified EDA tool format (PADS, Allegro, or Altium).                                                                                                                                                                                                                                       |
-| `easyeda_export_odb`                               | `experimental` | `low`    | Experimental ODB++ archive export using EasyEDA Pro BETA API. Returns an archive for inspection, not verified fabrication data. Do not use in production.                                                                                                                                                                     |
-| `easyeda_export_pdf`                               | `pro`          | `low`    | Export the focused schematic or PCB of the project to PDF. Each native PDF export covers one focused document.                                                                                                                                                                                                                |
-| `easyeda_export_pick_place`                        | `pro`          | `low`    | Export pick-and-place (centroid) file for PCB assembly. Contains component reference, position, rotation, and layer.                                                                                                                                                                                                          |
-| `easyeda_extension_call`                           | `experimental` | `high`   | Experimental: call a service another EasyEDA extension registered with sys_MessageBus.rpcServicePublic under an mcp. topic. Disabled unless the topic is listed in BRIDGE_EXTENSION_RPC_TOPICS. Sends JSON data only; the service, not this server, decides what it does. May mutate designs; requires confirmWrite=true.     |
-| `easyeda_get_capabilities`                         | `core`         | `low`    | Return server capabilities, including available profiles, enabled feature flags, and supported operations.                                                                                                                                                                                                                    |
-| `easyeda_get_feature_flags`                        | `core`         | `low`    | Return current feature flag values.                                                                                                                                                                                                                                                                                           |
-| `easyeda_get_server_config`                        | `core`         | `low`    | Return safe (redacted) server configuration. Secrets are never exposed.                                                                                                                                                                                                                                                       |
-| `easyeda_get_tool_profiles`                        | `core`         | `low`    | List available tool profiles and their descriptions.                                                                                                                                                                                                                                                                          |
-| `easyeda_health_check`                             | `core`         | `low`    | Return server health status in one call: runtime version, active profile, bridge state and whether another local server owns it, EasyEDA version, keyless sourcing state, and starter catalog size. Intended as the single actionable status check after first connecting the bridge extension.                               |
-| `easyeda_jlcpcb_quote_workflow`                    | `pro`          | `medium` | Prepare a non-binding JLCPCB quote workflow snapshot with explicit human-review gates and audit evidence. This tool never places orders or performs paid operations.                                                                                                                                                          |
-| `easyeda_library_update_device_metadata`           | `core`         | `medium` | Preview/apply string-valued Personal Device properties with explicit thumbnail reinsertion. Requires preview fingerprint, image hash and confirmWrite. Verifies saved metadata, identical image bytes and preserved fields. Limited to exact EasyEDA versions 3.2.206 and 4.1.126; never infers engineering approval.         |
-| `easyeda_live_smoke_report`                        | `dev`          | `low`    | Run a read-only live smoke report against the connected EasyEDA bridge and return status, API inventory, components, wires, and schematic nets in one response.                                                                                                                                                               |
-| `easyeda_live_write_regression`                    | `dev`          | `medium` | Exercise real schematic (and optionally PCB) write paths against the bridge — place, connect, wire, delete — reporting pass/fail per step, then clean up its own scratch primitives. Needs a test device from schematic_search_device and the matching tab focused.                                                           |
-| `easyeda_observability_report`                     | `core`         | `low`    | Return latency budgets, runtime metrics, cache/vendor timing snapshot, and storage retention policy for performance diagnostics.                                                                                                                                                                                              |
-| `easyeda_pcb_3d_preview`                           | `pro`          | `low`    | Render the focused PCB native OBJ export as a CPU-rendered PNG without design edits. Beta export API; tested native format on EasyEDA Pro 4.1.105. Not a native screenshot. Models may be missing or placeholders; not clearance, dimension or manufacturing evidence. Requires export permission.                            |
-| `easyeda_pcb_add_region`                           | `full`         | `high`   | Create a native EasyEDA PCB Region/keepout from a typed polygon and documented rule values. This is not a copper pour/zone. Success requires getAll-backed read-back; unconfirmed optional name/lineWidth values cause rollback.                                                                                              |
-| `easyeda_pcb_add_silkscreen_line`                  | `full`         | `medium` | Draw a non-electrical line on the PCB (e.g. Top/Bottom Silkscreen) for section dividers or board art — reuses the same PCB_PrimitiveLine primitive as add_track but with an empty net name, so it never appears in the netlist or ratsnest.                                                                                   |
-| `easyeda_pcb_add_text`                             | `full`         | `medium` | Place a text primitive on a PCB layer (typically Top/Bottom Silkscreen) — reference labels, section titles, assembly notes. Signature recovered from PCB_PrimitiveString: fontFamily must be a name the runtime's font list actually contains — "default" (font 45, width 6, align 3) verified live in Web 3.2.209.           |
-| `easyeda_pcb_add_track`                            | `full`         | `medium` | Draw a copper track/trace on the PCB board. A multi-point path is written as one line segment per consecutive point pair (all sharing netName, so they form one electrical track — same coordinate/name merge model as schematic wires).                                                                                      |
-| `easyeda_pcb_add_via`                              | `full`         | `high`   | Place a via to connect different copper layers on the PCB board. outerDiameter/holeSize are passed through to the native API unconverted (same native unit as x/y) — their real-world scale was not independently verified against a known physical dimension, so confirm the resulting via size visually before trusting it. |
-| `easyeda_pcb_add_zone`                             | `full`         | `high`   | Preview a strictly typed rectangular native copper-zone create plan without any bridge writes. Apply remains unavailable pending complete capability, approval, read-back and recovery gates. Existing zone write requests continue to fail closed.                                                                           |
-| `easyeda_pcb_autoroute`                            | `pro`          | `high`   | Drive EasyEDA Pro's native autorouter (PCB_Document.autoRouting, @beta) after a pre-flight check on the verified focused project and PCB (boardData merged over bridge evidence; errors block, unknown checks block unless gateMode is 'warn'), then attach DRC and a constraint report (confirmWrite required).              |
-| `easyeda_pcb_components`                           | `core`         | `low`    | List native PCB components, designators, footprints and positions. Requires exact active project UUID and a focused PCB document; mismatched or missing focus returns not_available, not a successful empty list.                                                                                                             |
-| `easyeda_pcb_constraint_check`                     | `core`         | `low`    | Run PCB constraint validation against the board design. Checks board outline, layer stackup, net classes, clearance rules, keepout areas, placement zones, mounting holes, fiducials, and manufacturing constraints.                                                                                                          |
-| `easyeda_pcb_constraint_report`                    | `core`         | `low`    | Generate a human-readable report explaining which PCB constraints were applied and which require manual review.                                                                                                                                                                                                               |
-| `easyeda_pcb_delete_component`                     | `full`         | `high`   | Delete components, tracks, vias, or other PCB primitives by ID. Checks each id against every deletable PCB class instead of assuming component, since PCB_PrimitiveComponent.delete() reports success for ids it does not own without deleting them.                                                                          |
-| `easyeda_pcb_export_route_context`                 | `pro`          | `low`    | Export the board as a Specctra DSN file (PCB_ManufactureData.getDsnFile) — an open, vendor-neutral format supported by external autorouters such as FreeRouting. Re-import the routed result through EasyEDA Pro's own SES/DSN import, not through this server.                                                               |
-| `easyeda_pcb_fills`                                | `core`         | `low`    | List native PCB Fill primitives separately from copper pours/zones, including net/layer, fill mode, line width, lock state, and a bounded normalized polygon representation. Netless fills are returned explicitly with netless=true. Read-only; no Fill mutation is exposed.                                                 |
-| `easyeda_pcb_floorplan`                            | `full`         | `high`   | Translate CircuitIR physical constraints (keepouts, top/bottom side, connector-edge, thermal spacing) into a component group placement plan, then optionally apply it. CircuitIR devices carry no physical dimensions, so widths/heights must be supplied per device (confirmWrite required).                                 |
-| `easyeda_pcb_import_dxf_outline`                   | `pro`          | `high`   | Draw the closed contours of an ASCII DXF inside ARTIFACT_DIR as the board outline and its cutouts on the focused PCB when it has none, then verify the measured size. Requires confirmWrite and expectedPcbUuid; refuses open or unsupported geometry and rolls back on mismatch.                                             |
-| `easyeda_pcb_import_from_schematic`                | `pro`          | `high`   | Import schematic changes into the focused PCB of the active project without the confirmation dialog (PCB_Document.importChanges with force). Run DRC afterwards: new nets arrive unrouted.                                                                                                                                    |
-| `easyeda_pcb_modify_component`                     | `full`         | `medium` | Preview or apply a PCB component transform for top/bottom side, native X/Y coordinates in mils, and rotation in degrees. Apply requires confirmation, captures a transaction snapshot, verifies fresh native read-back, and restores on mismatch. EasyEDA Pro has no independent component mirror field.                      |
-| `easyeda_pcb_place_batch`                          | `full`         | `high`   | Compact placement results for up to 64 existing PCB components. Each apply executes the existing transactional component transform and checks native read-back. Stops at the first failure; previous successful placements are NOT rolled back as a group. Use smaller batches as needed.                                     |
-| `easyeda_pcb_place_component`                      | `full`         | `high`   | Direct PCB component creation is unavailable because the verified EasyEDA runtime does not complete PCB_PrimitiveComponent.create(). This tool fails closed. Place the part in the schematic, sync to PCB, confirm the native dialog, then reposition it with easyeda_pcb_modify_component.                                   |
-| `easyeda_pcb_place_component_group`                | `full`         | `high`   | Create a high-level, constraint-checked placement plan for a group of components and optionally apply it after explicit confirmation.                                                                                                                                                                                         |
-| `easyeda_pcb_placement_context`                    | `pro`          | `low`    | Read what a component placer needs from the focused PCB in one call: components with body box and pads (position, net), nets, board outline position and optional native ratlines. Native mil, Y up, counter-clockwise rotation, as the move tools write. Read-only; requires expectedPcbUuid; no partial context.            |
-| `easyeda_pcb_pours`                                | `core`         | `low`    | Read native copper Pour boundaries and associated Poured fills: IDs, net, layer, count and bounded unique fill record IDs when available. Distinguishes missing, unsupported and mismatched beta API results from verified associations. Requires exact focused project and PCB. Read-only; no rebuild, create, or edit.      |
-| `easyeda_pcb_preview_dxf_outline`                  | `pro`          | `low`    | Read an ASCII DXF inside ARTIFACT_DIR and report what it would become as a board outline: unit, layers, size, the outline and its cutouts, and anything that blocks the import. Reads the file only; EasyEDA is not contacted and no design is changed.                                                                       |
-| `easyeda_pcb_production_review`                    | `core`         | `medium` | Review PCB DFM/DFA/DFT findings with optional caller-declared manufacturer process limits. Missing native measurements remain UNKNOWN; no fabrication approval or ordering action.                                                                                                                                            |
-| `easyeda_pcb_rebuild_copper`                       | `full`         | `high`   | Rebuild existing copper with beta native API and Poured read-back. Requires confirmWrite; not transactional. Undefined after PCB edits? See per-pour recovery hint; save and reopen the PCB tab, verify IDs/geometry, never bypass reconciliation lock. PlaneZone unsupported.                                                |
-| `easyeda_pcb_regions`                              | `core`         | `low`    | List native PCB Region primitives separately from copper pours/zones, including layer, region rule types/name, line width, lock state, and a bounded normalized polygon representation. Read-only; no Region mutation is exposed.                                                                                             |
-| `easyeda_pcb_route_geometry_review`                | `core`         | `low`    | Read native PCB tracks/vias in 200-row pages, bounded at 1200 tracks and 600 vias, plus opt-in source-declared component-origin/pad-pair and exact native endpoint-chain observations. Incomplete/non-atomic evidence remains UNKNOWN; no DRC or fabrication approval.                                                        |
-| `easyeda_pcb_route_path_plan`                      | `full`         | `high`   | Create a high-level, constraint-checked route path plan for one net and optionally apply it after explicit confirmation.                                                                                                                                                                                                      |
-| `easyeda_pcb_set_board_outline`                    | `pro`          | `high`   | Draw a rectangular board outline (one board-outline polyline) on the focused PCB when it has none, then verify the measured size on the same PCB and project. Requires confirmWrite and expectedPcbUuid; refuses unknown geometry and verifies rollback before claiming removal.                                              |
-| `easyeda_pcb_tracks`                               | `core`         | `low`    | List native copper track segments and net/layer geometry. Requires exact active project UUID and focused PCB; mismatched or missing focus returns not_available, not a successful empty list.                                                                                                                                 |
-| `easyeda_pcb_vias`                                 | `core`         | `low`    | List native PCB vias, nets and dimensions. Requires exact active project UUID and focused PCB; mismatched or missing focus returns not_available, not a successful empty list. Units follow native PCB coordinate scale.                                                                                                      |
-| `easyeda_pcb_zone_preflight`                       | `full`         | `low`    | Verify the live EasyEDA Pro version, focused PCB, exact net membership, supported copper layer and native zone capabilities. This is a read-only diagnostic of supported rectangular or simple closed-polyline outlines, never proof of copper continuity or permission for zone writes.                                      |
-| `easyeda_post_write_qa`                            | `core`         | `medium` | Run and classify post-write schematic QA after generated edits. Combines native DRC/ERC results with policy-aware classification so duplicate net names, free networks, and unconnected pins are reported as pass/fail/inconclusive instead of raw warning counts.                                                            |
-| `easyeda_power_tree_analyze`                       | `core`         | `medium` | Analyze supply sources, regulators, loads, protection, bulk capacitance, current budget, dropout, and regulator thermal risk. Returns machine-readable issues and a human-readable summary.                                                                                                                                   |
-| `easyeda_production_qa_artifacts`                  | `pro`          | `low`    | Generate testpoint, assembly and bring-up QA handoff artifacts; explicit human review is required and generated files never certify fabrication approval.                                                                                                                                                                     |
-| `easyeda_project_begin_transaction`                | `core`         | `medium` | Reserve one document write lock for snapshot-backed schematic writes. Only tools with transactionId participate; standalone schematic writes are not auto-captured. Requires project-write authorization but does not change EasyEDA.                                                                                         |
-| `easyeda_project_close`                            | `core`         | `high`   | Default refuses when dirty status is unknown. Explicit confirmed save-and-close requires a trusted native save; schematic pages with unverified durable persistence fail closed instead of risking data loss. Explicit discard is destructive.                                                                                |
-| `easyeda_project_commit_transaction`               | `core`         | `medium` | Finalize a transaction after its writes and validation gates succeed. Commit removes rollback eligibility and releases the document transaction lock.                                                                                                                                                                         |
-| `easyeda_project_create`                           | `core`         | `medium` | Create a project and, by default, open it once EasyEDA has built its default board (schematic + PCB). Opening is refused while other documents may hold unsaved edits.                                                                                                                                                        |
-| `easyeda_project_get_transaction_status`           | `core`         | `low`    | Read transaction state, validation results, operation hashes, and rollback status without exposing captured primitive snapshots.                                                                                                                                                                                              |
-| `easyeda_project_list`                             | `core`         | `low`    | Read team-scoped EasyEDA projects and active identity. Only the active project can be verified open; unknown projects report open=null. No native project or document changes.                                                                                                                                                |
-| `easyeda_project_open`                             | `core`         | `medium` | Open an EasyEDA project by UUID only when no other document is open. Requires explicit write confirmation and read-back of active project. Never silently switches away from an open document.                                                                                                                                |
-| `easyeda_project_rollback_transaction`             | `core`         | `medium` | Controlled write: restore applied schematic primitive snapshots in reverse order, verify each restored hash, and report partial rollback explicitly instead of hiding inconsistencies.                                                                                                                                        |
-| `easyeda_project_save`                             | `core`         | `medium` | Save only the exact focused EasyEDA project/document. Native acknowledgment is NOT durable persistence: success=false until verified after cold reopen. On Pro 3.2.209, use GUI Ctrl+S then reopen the document to verify. Never blindly retry unverified writes.                                                             |
-| `easyeda_project_validate_transaction`             | `core`         | `low`    | Run transaction consistency gates before commit: bridge availability, pending/failed operation checks, optional expected operation count, and optional requirement for at least one applied write.                                                                                                                            |
-| `easyeda_rule_check_summary`                       | `core`         | `low`    | Get a summary of all design and electrical rule check results for the project.                                                                                                                                                                                                                                                |
-| `easyeda_run_self_test`                            | `core`         | `low`    | Run internal self-test to verify server integrity, config, and bridge connectivity.                                                                                                                                                                                                                                           |
-| `easyeda_schematic_add_circle`                     | `core`         | `medium` | Draw a circle on the schematic sheet — decorative marker or custom symbol element. Cosmetic only, no electrical meaning. fillColor "none" leaves it unfilled.                                                                                                                                                                 |
-| `easyeda_schematic_add_polygon`                    | `core`         | `medium` | Draw a closed polygon on the schematic sheet from 3+ vertices — custom decorative shapes, callout arrows, or block diagram elements. Cosmetic only, no electrical meaning.                                                                                                                                                    |
-| `easyeda_schematic_add_rectangle`                  | `core`         | `medium` | Draw a rectangle on the schematic sheet — section dividers/grouping boxes for organizing a busy schematic into labeled functional blocks (pair with add_text for the title). Cosmetic only. x/y is the top-left corner; fillColor "none" leaves it unfilled.                                                                  |
-| `easyeda_schematic_add_text`                       | `core`         | `medium` | Place free-standing text on the schematic sheet (section headers, notes, block labels) — cosmetic/organizational, not a net label. color must be a hex string and fontName a real font (e.g. "Arial") — untyped placeholders create nothing despite returning ok.                                                             |
-| `easyeda_schematic_add_wire`                       | `core`         | `medium` | Add a wire connecting schematic coordinates/pins — real native connectivity. Same `netName` connects pins globally: separate stubs sharing one name merge into one net (no label needed). NET_COLLISION guards touched points against a foreign net's wire, pin, or flag/port — not mid-segment crossings.                    |
-| `easyeda_schematic_audit_imported_design`          | `core`         | `low`    | Read the live schematic without modifying it, build a canonical model, and report imported net aliases, duplicate or missing references, unresolved metadata expressions, missing values/footprints, and ambiguous BOM classification. Includes a preview only; it never renames nets or changes components.                  |
-| `easyeda_schematic_batch_write`                    | `core`         | `high`   | Apply up to 200 schematic drawing creates/deletes, modifies or pin no-connect operations in a transaction. Creates require verified native scope, inventory and returned ID. Rollback only removes verified owned creates; inspect unresolved writes. Component and marker creates/deletes are not supported.                 |
-| `easyeda_schematic_capture_full_page`              | `pro`          | `low`    | Frame and capture the complete schematic sheet with a sheet-to-image transform. Oversized PNGs are downsampled without cropping; transforms use final image dimensions. Guessed geometry is opt-in.                                                                                                                           |
-| `easyeda_schematic_check_collisions`               | `core`         | `low`    | Scan every component's real pin coordinates and report any (x,y) shared by two or more components — a silent-short risk the native NET_COLLISION guard misses for never-wired pins. Run after manual placement outside easyeda_workflow_* tools (which reconcile this automatically).                                         |
-| `easyeda_schematic_check_placement`                | `pro`          | `low`    | Check candidate bounds, clearances and conflicts or search a safe region when x/y are omitted. Requires a verified native A4 frame and bounds for all non-excluded components. Read-only, no writes.                                                                                                                          |
-| `easyeda_schematic_component_pins`                 | `core`         | `low`    | Get exact pin primitive IDs, numbers, names, coordinates, native no-connect state, and pinType for a schematic component by its primitive ID. pinType is EasyEDA's own symbol-library field and is unreliably authored (often "Undefined" even on real ICs) — treat it as a weak hint, not ground truth.                      |
-| `easyeda_schematic_components`                     | `core`         | `low`    | List schematic components with IDs, references, values, footprints, placement, and project-instance device IDs. Omitted scope preserves legacy all-pages; focused/all_pages are supported, pageUuid is not. Project-instance device IDs are not valid place_component deviceItem values; use schematic_search_device.         |
-| `easyeda_schematic_connect_pin_to_net`             | `core`         | `medium` | Create real EasyEDA connectivity for a pin: draws a short wire stub from its exact coordinate, tagged with netName. Same-netName wires merge globally, so this joins the pin to everything else on that net — visible to ERC, ratsnest, and autorouting.                                                                      |
-| `easyeda_schematic_connect_pins_by_net`            | `core`         | `medium` | Bulk variant of connect_pin_to_net: draws a real wire stub from each pin, tagged with netName, so all listed pins (and anything else already on that net) merge into one net. Visible to ERC, ratsnest, and autorouting. A pin that fails (e.g. collision) is reported in failures rather than aborting the batch.            |
-| `easyeda_schematic_connectivity_fingerprint`       | `pro`          | `low`    | Read a deterministic fingerprint of live schematic pin/net membership, wire endpoints, labels/ports and NoConnect state. Multiple geometric pin matches remain unresolved with candidatePinIds. Compare hashes in layout QA; equal hashes alone do not prove complete connectivity.                                           |
-| `easyeda_schematic_create_net_flag`                | `core`         | `medium` | Create a named net flag/label. With `identification` (Power/Ground/AnalogGround/ProtectGround) it places a power-flag symbol binding to a coincident pin (use for VCC/GND). Without it, a generic net label — cosmetic only; connect pins with add_wire stubs sharing one netName.                                            |
-| `easyeda_schematic_create_net_port`                | `core`         | `medium` | Place a hierarchical net port (off-sheet connector) on the schematic. Net ports create named connections that span multiple schematic sheets, appearing as real SCH_Net entries in the netlist.                                                                                                                               |
-| `easyeda_schematic_delete_primitive`               | `core`         | `medium` | Delete primitives by UUID. Single text deletion is supported only on EasyEDA Pro 4.1.105; unknown versions and mixed batches fail closed. Native success does not prove persistence: cold reopen to verify. Use projectId + transactionId for rollback-backed deletion. Without transactionId, deletion is standalone.        |
-| `easyeda_schematic_device_subparts`                | `core`         | `low`    | Read the exact sub-part names and declared footprint from a device library record. Use the UUIDs returned by search_device. This is read-only metadata: it does not place units, prove shared designators, pin connectivity, or a single BOM component.                                                                       |
-| `easyeda_schematic_layout_autofix`                 | `pro`          | `low`    | Preview cosmetic moves for title-block, boundary and component overlaps on verified native A4. Unknown frames are refused; missing component bounds are reported and block moves. Read-only. Apply requires confirmation and connectivity verification.                                                                       |
-| `easyeda_schematic_layout_autofix_apply`           | `pro`          | `high`   | Apply component moves with complete bounds and unambiguous pins; connected or whitespace-sensitive components may be refused. Checks position, properties, geometry and connectivity; failures roll back or report unverified recovery. dryRun:true previews only.                                                            |
-| `easyeda_schematic_layout_qa`                      | `pro`          | `low`    | Run a normalized post-write QA pass combining runtime DRC/ERC, expected component/pin topology, rendered primitive bounds, title-block and page constraints, wiring/grouping checks, and connectivity fingerprints, with optional full-page visual evidence. Critical geometry or connectivity findings always block commit.  |
-| `easyeda_schematic_modify_primitive`               | `core`         | `medium` | Modify a schematic primitive while preserving omitted fields. With transactionId and projectId, snapshot and restore after failed writes/read-back. Connected or unverified component moves fail closed before mutation.                                                                                                      |
-| `easyeda_schematic_net_detail`                     | `core`         | `low`    | Get full details for a specific net in the current schematic context including connected pins and components. Explicit focused scope is supported; page/all_pages scopes fail closed on EasyEDA Pro 3.2.149.                                                                                                                  |
-| `easyeda_schematic_nets`                           | `core`         | `low`    | List nets from the current schematic context. Explicit focused scope is supported; page/all_pages scopes fail closed on EasyEDA Pro 3.2.149.                                                                                                                                                                                  |
-| `easyeda_schematic_place_component`                | `core`         | `medium` | Place device from schematic_search_device (project-local IDs invalid). For multi-unit parts provide exact subPartName + shared designator and uniqueId; native readback checks linkage. On timeout inspect before retry. projectId + transactionId enables rollback; without transactionId the write is standalone.           |
-| `easyeda_schematic_plan_layout`                    | `pro`          | `low`    | Plan functional blocks from verified native A4 frame and rendered component bounds. Returns reservations, coordinates, occupancy, score and optional hypothetical A3 fallback. Unverified frames or missing component bounds are refused. Caller supplies roles/blockId/parentId. No writes.                                  |
-| `easyeda_schematic_plan_safe_region`               | `core`         | `low`    | Compute a safe schematic drawing region before placing components. Uses live sheet info when available, assumes EasyEDA bottom-left coordinates, reserves the default lower-right title-block keep-out, and returns an anchor/bounds plan that avoids title-block overlap.                                                    |
-| `easyeda_schematic_preview_imported_normalization` | `core`         | `low`    | Read the live schematic and produce a deterministic, read-only normalization plan with a stable plan ID, model hash, proposed net-name/reference/metadata operations, validation gates, warnings, and blockers. This tool never writes to EasyEDA.                                                                            |
-| `easyeda_schematic_primitive_bounds`               | `pro`          | `low`    | Read real rendered (sheet-space, rotation-aware) component bounding boxes from the live bridge, batched in one call. Origin is not a collision bound -- use combinedBounds for overlap/page/title-block checks. Reference/value text is not independently addressable here and reports not_available.                         |
-| `easyeda_schematic_search_device`                  | `core`         | `low`    | Search for schematic symbols/devices in the EasyEDA library by keywords. Full results carry the library's complete metadata object per device; pass minimal:true to get back only uuid/libraryUuid/name/pin_count/symbol_type when that is all you need.                                                                      |
-| `easyeda_schematic_set_pin_no_connect`             | `core`         | `medium` | Set or clear EasyEDA Pro's native No Connect marker on one exact component pin. This changes the component pin noConnected state; it does not create a net, label, power flag, or short-circuit flag. The bridge rejects missing/ambiguous pins and verifies the native readback after the write.                             |
-| `easyeda_schematic_set_title_block`                | `core`         | `medium` | Update schematic title block text fields (Company, Version, Drawn, Reviewed, Page Size). Only these 5 are exposed — writing Symbol/Border/Device/etc once corrupted a real title block; those are read-only natively and must be fixed via the EasyEDA Pro UI.                                                                |
-| `easyeda_schematic_sheet_info`                     | `core`         | `low`    | Return read-only schematic sheet metadata. Supports focused, pageUuid/page, and all_pages page-list reads without changing EasyEDA focus; aggregate geometry is never invented.                                                                                                                                               |
-| `easyeda_schematic_sync_to_pcb`                    | `core`         | `medium` | Request a schematic-to-PCB sync (SCH_Document.importChanges). CAUTION (live-verified): opens a confirmation dialog in EasyEDA Pro's UI a HUMAN must approve — success here only means the request was sent, not that components appeared. Ask the user to approve the dialog, then verify with pcb_components.                |
-| `easyeda_schematic_validate_netlist`               | `core`         | `low`    | Validate inferred nets/floating pins and cross-check native ERC. Only native noConnected=true excludes a pin; unavailable/malformed state stays visible. `valid` requires clean inference and zero native errors. Explicit focused is supported; page/all_pages fail closed on EasyEDA Pro 3.2.149.                           |
-| `easyeda_schematic_verify_write`                   | `core`         | `low`    | Read back schematic state after an agent-authored write. Returns component-count delta evidence and optional netlist validation so agents can confirm a placement or connection before continuing.                                                                                                                            |
-| `easyeda_schematic_wires`                          | `core`         | `low`    | List wire segments with primitiveId, coordinates, net, color, and style; paginate past 50 with offset. Explicit focused is supported; page/all_pages fail closed on EasyEDA Pro 3.2.149. primitiveId is required by delete_primitive/modify_primitive.                                                                        |
-| `easyeda_semantic_erc_auto`                        | `core`         | `low`    | Read LIVE nets, devices and pins for semantic ERC. Optional caller-declared datasheet rules compare pin/net identity without source authentication; UNKNOWN evidence never yields passed=true or electrical approval. Pin types remain inferred; incomplete inventories block datasheet review.                               |
-| `easyeda_semantic_erc_validate`                    | `core`         | `medium` | Run typed semantic ERC over caller-supplied pin/net metadata. Optional exact part/package/revision constraints report source-declared voltage, I/O supply-domain, intentional NC, support-part and headroom evidence; a requested but unverified datasheet review never yields passed=true or electrical approval.            |
-| `easyeda_simulate_operating_point`                 | `pro`          | `low`    | Translate a typed circuit description into a SPICE deck and run an offline ngspice operating-point (.op) simulation, optionally checking rail node voltages against a spec. Read-only, local-only. Reports a capability gap rather than failing when ngspice is absent.                                                       |
-| `easyeda_simulate_transient`                       | `pro`          | `low`    | Translate a typed circuit description into a SPICE deck and run an offline ngspice transient (.tran) simulation, optionally checking the final rail voltage against a spec. Read-only, local-only. Reports a capability gap rather than failing when ngspice is absent.                                                       |
-| `easyeda_wire_probe`                               | `dev`          | `low`    | Inspect live schematic wire objects, including line coordinates, net names, methods, and state getter values, to validate EasyEDA runtime mappings.                                                                                                                                                                           |
-| `easyeda_workflow_connector_breakout`              | `pro`          | `medium` | Place a connector, wire each declared pin to its net, and create a net port for each net so the breakout is accessible off-sheet — all as a single atomic transaction (confirmWrite required).                                                                                                                                |
-| `easyeda_workflow_decouple_ic`                     | `pro`          | `medium` | Place one decoupling capacitor per declared IC power pin and wire each to the pin's net and ground, in a single atomic transaction. Cites design-rules decoupling guidance (rule-of-thumb, not datasheet-specific) alongside the plan (confirmWrite required).                                                                |
-| `easyeda_workflow_layout_section`                  | `pro`          | `medium` | Compute and create a section rectangle + title sized from the real pin extents of the given already-placed components (or replace an existing rectangle/title pair). Reports overlap with other rectangles and page-size overflow as warnings; never resizes the page.                                                        |
-| `easyeda_workflow_led_blinker`                     | `pro`          | `medium` | Create a deterministic LED blinker workflow: a switch, current-limiting resistor, and indicator LED. Uses safe sheet-region planning, left-to-right layout, generic wire stubs, and optional post-write QA. Caller supplies resolved device items (confirmWrite required); simplest circuit for validating the MCP pipeline.  |
-| `easyeda_workflow_ne555_astable`                   | `pro`          | `medium` | Create a deterministic NE555 astable LED flasher workflow using safe sheet-region planning, component-level layout offsets, explicit pin-to-net connectivity, and optional post-write QA. Caller supplies already-resolved EasyEDA device items; this tool does not guess catalog parts (confirmWrite required).              |
-| `easyeda_workflow_place_block`                     | `pro`          | `medium` | Place a group of components, wire their pin-to-net connections (new and/or pre-existing components), and create net ports for block-external nets — all as a single atomic transaction with rollback on partial failure (confirmWrite required).                                                                              |
-| `easyeda_workflow_power_rail`                      | `pro`          | `medium` | Place a regulator and its supporting passives and wire them to input/output/ground nets in a single atomic transaction, instead of one primitive call per component. Caller supplies already-resolved device items and pin connections; this tool does not select parts (confirmWrite required).                              |
-| `easyeda_workflow_rp2040_servo_module`             | `pro`          | `medium` | Plan or apply an RP2040 servo-module scaffold: 56 BOM parts in seven visible rollback-backed sections with deterministic titles and completeness diagnostics. Exact pin-to-net wiring stays intentionally absent until later block netlists supply it (confirmWrite required).                                                |
+| Tool Name                                          | Profile        | Risk     | Description                                                                                                                                                                                                                                                                                                                  |
+| -------------------------------------------------- | -------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `easyeda_api_call`                                 | `full`         | `high`   | Controlled call to a documented EasyEDA class method by path, for example SCH_PrimitiveWire.getAll. Polygon-typed parameters use explicit $polygon/$complexPolygon tagged arguments. This is not raw JavaScript execution.                                                                                                   |
+| `easyeda_api_inventory`                            | `core`         | `low`    | Inspect the live EasyEDA extension runtime and list available documented API classes, runtime paths, and methods.                                                                                                                                                                                                            |
+| `easyeda_api_read`                                 | `full`         | `low`    | Read explicitly reviewed EasyEDA getters (some beta/version-sensitive) with independent server/extension allowlists and no design writes. PCB/SCH queries require matching document focus; wrong focus reports CONTEXT_UNAVAILABLE. Results omit __methods unless includeMethods is true.                                    |
+| `easyeda_board_design_rules`                       | `core`         | `low`    | Read the active EasyEDA DRC profile and its global safe-spacing matrix. Net-class membership and per-net overrides are reported separately and are not inferred.                                                                                                                                                             |
+| `easyeda_board_dimensions`                         | `core`         | `low`    | Get PCB outline dimensions, drilled-pad counts and minimum drill from verified pad/via inventories. Missing native drill evidence remains unknown; mounting-hole classification requires explicit evidence.                                                                                                                  |
+| `easyeda_board_features`                           | `core`         | `low`    | Get counts of board features. zones counts copper Pour boundaries only; native Fill and Region primitives are reported separately as fills and regions.                                                                                                                                                                      |
+| `easyeda_board_layers`                             | `core`         | `low`    | List all layers in the PCB design including signal, power, plane, and mechanical layers.                                                                                                                                                                                                                                     |
+| `easyeda_board_stackup`                            | `core`         | `low`    | Get the PCB layer stackup including thickness, material, and dielectric constants.                                                                                                                                                                                                                                           |
+| `easyeda_bom_export`                               | `core`         | `low`    | Export BOM to a local artifact file, or return downloadable CSV/JSON data directly to an MCP client in hosted Cloud mode. An inline payload is not automatically saved on the client device.                                                                                                                                 |
+| `easyeda_bom_generate`                             | `core`         | `low`    | Generate a bill of materials for the project with grouping and formatting options.                                                                                                                                                                                                                                           |
+| `easyeda_bom_quality_report`                       | `core`         | `medium` | Generate a BOM quality report that identifies unavailable, single-source, missing-MPN, missing-footprint, and low-stock items across configured suppliers.                                                                                                                                                                   |
+| `easyeda_bom_sourcing`                             | `core`         | `medium` | Retrieve pricing and availability information for all parts in the project BOM from specified suppliers.                                                                                                                                                                                                                     |
+| `easyeda_bom_validate`                             | `core`         | `medium` | Validate the project BOM against LCSC inventory to identify missing, obsolete, or alternate parts.                                                                                                                                                                                                                           |
+| `easyeda_bridge_probe_methods`                     | `dev`          | `medium` | Query the EasyEDA Pro bridge for available API methods. Requires bridge connection. (dev/pro only)                                                                                                                                                                                                                           |
+| `easyeda_bridge_status`                            | `core`         | `low`    | Check EasyEDA Pro bridge connection status, version, and capabilities.                                                                                                                                                                                                                                                       |
+| `easyeda_canvas_capture`                           | `core`         | `low`    | Capture the visible EasyEDA schematic/PCB canvas as PNG. Captures the given tab or last-focused tab. Oversized PNGs are downsampled without cropping and report original/final dimensions.                                                                                                                                   |
+| `easyeda_canvas_capture_region`                    | `core`         | `low`    | Zoom to a rectangular document/canvas region and capture it as PNG. This moves the visible viewport. Oversized PNGs are downsampled without cropping, preserving the complete requested region.                                                                                                                              |
+| `easyeda_canvas_locate`                            | `core`         | `low`    | Zoom canvas to x/y (PCB/footprint: mil; schematic/symbol: 0.01 inch). scaleRatio 200 means 200%. Returned viewport bounds use requested document units only when center-based 1x/10x scaling is verified; otherwise the unit is unverified. Changes the user's viewport.                                                     |
+| `easyeda_catalog_list`                             | `pro`          | `low`    | List devices cached by easyeda_catalog_verify_device, with their validation status and provenance. Optionally filter by status (resolved/partial/unresolved). This is a local cache only — never redistributed.                                                                                                              |
+| `easyeda_catalog_verify_device`                    | `pro`          | `medium` | Resolve an LCSC part number into a catalog device entry (keyless LCSC metadata plus an EasyEDA symbol/footprint reference, if already known locally), validate it, and write it to the local device cache (confirmWrite required). Does NOT verify pin/pad geometry — see docs/catalog-ingestion.md.                         |
+| `easyeda_component_probe`                          | `dev`          | `low`    | Inspect live schematic component objects, including available methods and state getter values, to validate EasyEDA runtime mappings.                                                                                                                                                                                         |
+| `easyeda_design_rules_lookup`                      | `core`         | `low`    | Look up bounded trace/current, clearance, routing, decoupling, bulk capacitance and DFM guidance. Source-declared isolation, creepage and ESD/EMC review reports warnings or UNKNOWN, never safety certification.                                                                                                            |
+| `easyeda_document_activate`                        | `core`         | `low`    | Open if needed and focus one schematic page or PCB of the active project by document UUID, then verify the focus by read-back. Changes only UI focus, never design data.                                                                                                                                                     |
+| `easyeda_drc_run`                                  | `core`         | `medium` | Run EasyEDA Pro's native PCB DRC and refresh its visible DRC panel. Requires a PCB document to be focused; otherwise returns an indeterminate not_available result with an actionable focus error. Returns coarse severity counts; per-violation detail stays in EasyEDA Pro.                                                |
+| `easyeda_engineering_review`                       | `core`         | `low`    | Read PCB inspection evidence and summarize existing constraint rules with stable findings, source provenance and explicit unknowns. Does not execute ERC, DRC, design writes or exports, and cannot approve fabrication.                                                                                                     |
+| `easyeda_erc_run`                                  | `core`         | `medium` | Run native schematic ERC and supplement aggregate counts with inferred_floating_pins. Requires a focused schematic. Explicit focused is supported; page/all_pages fail closed on EasyEDA Pro 3.2.149. Native counts remain authoritative; unavailable focus returns not_available.                                           |
+| `easyeda_export_3d`                                | `pro`          | `low`    | Export the focused PCB as STEP or OBJ (PCB_ManufactureData.get3DFile, beta) for mechanical integration. Only component models imported as STEP appear; others can be boxed by height.                                                                                                                                        |
+| `easyeda_export_design_file`                       | `experimental` | `low`    | Experimental: export IPC-2581C, IPC-D-356A, PCB info, test points or PADS (PCB focused) or schematic SVG (schematic focused) via beta EasyEDA APIs. Payloads are format-checked; file delivery writes to the server ARTIFACT_DIR, inline (Cloud) returns up to 1 MiB.                                                        |
+| `easyeda_export_fabrication_package`               | `pro`          | `medium` | Export the focused PCB as one folder inside ARTIFACT_DIR: the Gerber archive plus, for assembly, a JLCPCB-layout BOM and the placement file, with a checksummed manifest. Requires expectedPcbUuid and writes nothing unless every part is valid. No order is placed.                                                        |
+| `easyeda_export_gerbers`                           | `core`         | `medium` | Export the focused PCB of the project to Gerber files for PCB fabrication.                                                                                                                                                                                                                                                   |
+| `easyeda_export_netlist`                           | `pro`          | `low`    | Export the schematic netlist in a specified EDA tool format (PADS, Allegro, or Altium).                                                                                                                                                                                                                                      |
+| `easyeda_export_odb`                               | `experimental` | `low`    | Experimental ODB++ archive export using EasyEDA Pro BETA API. Returns an archive for inspection, not verified fabrication data. Do not use in production.                                                                                                                                                                    |
+| `easyeda_export_pdf`                               | `pro`          | `low`    | Export the focused schematic or PCB of the project to PDF. Each native PDF export covers one focused document.                                                                                                                                                                                                               |
+| `easyeda_export_pick_place`                        | `pro`          | `low`    | Export pick-and-place (centroid) file for PCB assembly. Contains component reference, position, rotation, and layer.                                                                                                                                                                                                         |
+| `easyeda_extension_call`                           | `experimental` | `high`   | Experimental: call a service another EasyEDA extension registered with sys_MessageBus.rpcServicePublic under an mcp. topic. Disabled unless the topic is listed in BRIDGE_EXTENSION_RPC_TOPICS. Sends JSON data only; the service, not this server, decides what it does. May mutate designs; requires confirmWrite=true.    |
+| `easyeda_get_capabilities`                         | `core`         | `low`    | Return server capabilities, including available profiles, enabled feature flags, and supported operations.                                                                                                                                                                                                                   |
+| `easyeda_get_feature_flags`                        | `core`         | `low`    | Return current feature flag values.                                                                                                                                                                                                                                                                                          |
+| `easyeda_get_server_config`                        | `core`         | `low`    | Return safe (redacted) server configuration. Secrets are never exposed.                                                                                                                                                                                                                                                      |
+| `easyeda_get_tool_profiles`                        | `core`         | `low`    | List available tool profiles and their descriptions.                                                                                                                                                                                                                                                                         |
+| `easyeda_health_check`                             | `core`         | `low`    | Return server health status in one call: runtime version, active profile, bridge state and whether another local server owns it, EasyEDA version, keyless sourcing state, and starter catalog size. Intended as the single actionable status check after first connecting the bridge extension.                              |
+| `easyeda_jlcpcb_quote_workflow`                    | `pro`          | `medium` | Prepare a non-binding JLCPCB quote workflow snapshot with explicit human-review gates and audit evidence. This tool never places orders or performs paid operations.                                                                                                                                                         |
+| `easyeda_library_create_device`                    | `full`         | `medium` | Create a device that references existing symbol, optional footprint and optional 3D model items. Preflight reads each reference. Apply needs confirmWrite true and verifies name, symbol, footprint and properties by read-back.                                                                                             |
+| `easyeda_library_create_footprint`                 | `full`         | `medium` | Create an empty footprint in a library by name. Preview makes no write; apply needs confirmWrite true, reads the item back by uuid and checks the name. Add pads afterwards with the footprint editor tools.                                                                                                                 |
+| `easyeda_library_create_symbol`                    | `full`         | `medium` | Create an empty symbol in a library by name and symbol type. Preview makes no write; apply needs confirmWrite true, reads the item back by uuid and checks name and type. Pin and body drawing is separate.                                                                                                                  |
+| `easyeda_library_editor_save`                      | `full`         | `medium` | Save the footprint or symbol open in the focused editor tab after a focus check. Preview first; apply requires confirmWrite. A true native result is only a save acknowledgment: persistence to disk or cloud is not verified.                                                                                               |
+| `easyeda_library_editor_state`                     | `full`         | `low`    | Read the focused EasyEDA footprint or symbol editor tab: document type, UUID, parent library and a primitive inventory (pads, lines, arcs, strings, regions, or pins, rectangles, texts, circles, polygons). Optionally reports whether it matches an expected target. Read-only.                                            |
+| `easyeda_library_footprint_add_primitives`         | `full`         | `high`   | Add pads, lines, arcs and text to the footprint open in the focused editor tab. Preview first; apply requires confirmWrite. Lengths in mil or mm, converted to mil. Checks focus before and after, reads back pad numbers and positions, and deletes created primitives on mismatch or failure.                              |
+| `easyeda_library_footprint_wizard`                 | `full`         | `high`   | Regenerate the footprint open in the focused editor tab with the native footprint wizard (all lengths in mm). Destructive: the wizard clears the canvas first. Preview first; apply requires confirmWrite. A false native result is reported as not applied; it may be deferred by a confirmation dialog.                    |
+| `easyeda_library_get_item`                         | `full`         | `low`    | Read one library item by kind, uuid and libraryUuid through the native get call. Optionally include footprint or symbol geometry. Read-only; reports not found instead of guessing.                                                                                                                                          |
+| `easyeda_library_link_3d_model`                    | `full`         | `medium` | Link an existing library 3D model to a footprint or device, or clear a device link. No offset or rotation API exists. Apply needs confirmWrite true; read-back checks the link and that name, symbol, footprint and thumbnail were preserved.                                                                                |
+| `easyeda_library_list_libraries`                   | `full`         | `low`    | List the personal, project and system library UUIDs plus all named libraries known to the editor, using native library list getters. Read-only; use the UUIDs as libraryUuid in other library tools.                                                                                                                         |
+| `easyeda_library_open_in_editor`                   | `full`         | `low`    | Open a library footprint or symbol in the editor, wait for the document to be ready and verify the focused document by read-back. Changes only editor tabs and focus, never library data.                                                                                                                                    |
+| `easyeda_library_symbol_add_primitives`            | `full`         | `high`   | Add pins, rectangles, text, circles and polygons to the symbol open in the focused editor tab. Coordinates are schematic canvas units, passed through unconverted. Preview first; apply requires confirmWrite. Checks focus before and after, reads back pin numbers, and deletes created primitives on mismatch.            |
+| `easyeda_library_symbol_wizard`                    | `full`         | `high`   | Regenerate the symbol open in the focused editor tab with the native DIP, QFP or SIP symbol wizard. Destructive: the wizard clears the current sub-part first. Preview first; apply requires confirmWrite. Success requires pins to be read back afterwards.                                                                 |
+| `easyeda_library_update_device_metadata`           | `core`         | `medium` | Preview/apply string-valued Personal Device properties with explicit thumbnail reinsertion. Requires preview fingerprint, image hash and confirmWrite. Verifies saved metadata, identical image bytes and preserved fields. Limited to exact EasyEDA versions 3.2.206 and 4.1.126; never infers engineering approval.        |
+| `easyeda_library_upload_3d_model`                  | `full`         | `high`   | Preview or upload a STEP, STL or OBJ model into a 3D model library from a file inside the artifact folder or base64 content. Apply needs confirmWrite, refuses oversized or hash-mismatched input, reads each created model back and never retries after a timeout.                                                          |
+| `easyeda_live_smoke_report`                        | `dev`          | `low`    | Run a read-only live smoke report against the connected EasyEDA bridge and return status, API inventory, components, wires, and schematic nets in one response.                                                                                                                                                              |
+| `easyeda_live_write_regression`                    | `dev`          | `medium` | Exercise real schematic (and optionally PCB) write paths against the bridge — place, connect, wire, delete — reporting pass/fail per step, then clean up its own scratch primitives. Needs a test device from schematic_search_device and the matching tab focused.                                                          |
+| `easyeda_observability_report`                     | `core`         | `low`    | Return latency budgets, runtime metrics, cache/vendor timing snapshot, and storage retention policy for performance diagnostics.                                                                                                                                                                                             |
+| `easyeda_pcb_3d_preview`                           | `pro`          | `low`    | Render the focused PCB native OBJ export as a CPU-rendered PNG without design edits. Beta export API; tested native format on EasyEDA Pro 4.1.105. Not a native screenshot. Models may be missing or placeholders; not clearance, dimension or manufacturing evidence. Requires export permission.                           |
+| `easyeda_pcb_add_arc`                              | `full`         | `medium` | Preview or add a two-point arc line on a PCB layer with the beta native arc create API. Coordinates and width are native mil; arcAngle is nonzero and below 360 degrees in magnitude. Apply requires confirmWrite and verifies the created arc by native read-back.                                                          |
+| `easyeda_pcb_add_custom_layer`                     | `full`         | `medium` | Preview or apply adding one custom PCB layer, optionally named. Apply needs confirmWrite and checks the layer list afterwards. Fails when the custom layer limit or the name is taken.                                                                                                                                       |
+| `easyeda_pcb_add_dimension`                        | `full`         | `medium` | Preview or add a length, radius or protractor dimension on a silkscreen, document, mechanical or custom layer. Coordinates are native mil. Apply requires confirmWrite and verifies type, coordinates and options by native read-back.                                                                                       |
+| `easyeda_pcb_add_region`                           | `full`         | `high`   | Create a native EasyEDA PCB Region/keepout from a typed polygon and documented rule values. This is not a copper pour/zone. Success requires getAll-backed read-back; unconfirmed optional name/lineWidth values cause rollback.                                                                                             |
+| `easyeda_pcb_add_silkscreen_line`                  | `full`         | `medium` | Draw a non-electrical line on the PCB (e.g. Top/Bottom Silkscreen) for section dividers or board art — reuses the same PCB_PrimitiveLine primitive as add_track but with an empty net name, so it never appears in the netlist or ratsnest.                                                                                  |
+| `easyeda_pcb_add_text`                             | `full`         | `medium` | Place a text primitive on a PCB layer (typically Top/Bottom Silkscreen) — reference labels, section titles, assembly notes. Signature recovered from PCB_PrimitiveString: fontFamily must be a name the runtime's font list actually contains — "default" (font 45, width 6, align 3) verified live in Web 3.2.209.          |
+| `easyeda_pcb_add_track`                            | `full`         | `medium` | Draw a copper track/trace on the PCB board. A multi-point path is written as one line segment per consecutive point pair (all sharing netName, so they form one electrical track — same coordinate/name merge model as schematic wires).                                                                                     |
+| `easyeda_pcb_add_via`                              | `full`         | `high`   | Place a through, blind/buried or stitching via to connect PCB copper layers. x, y, outerDiameter and holeSize are native mil and outerDiameter must exceed holeSize. blindViaRuleName is required only for blind_buried. Success requires the new via in pcb.listVias read-back.                                             |
+| `easyeda_pcb_add_zone`                             | `full`         | `high`   | Preview a strictly typed rectangular native copper-zone create plan without any bridge writes. Apply remains unavailable pending complete capability, approval, read-back and recovery gates. Existing zone write requests continue to fail closed.                                                                          |
+| `easyeda_pcb_autoroute`                            | `pro`          | `high`   | Drive EasyEDA Pro's native autorouter (PCB_Document.autoRouting, @beta) after a pre-flight check on the verified focused project and PCB (boardData merged over bridge evidence; errors block, unknown checks block unless gateMode is 'warn'), then attach DRC and a constraint report (confirmWrite required).             |
+| `easyeda_pcb_clear_routing`                        | `full`         | `high`   | Preview or apply removal of all routed tracks and vias on the focused PCB. Apply needs confirmWrite and acknowledgeRoutingLoss, and compares track and via totals before and after. Only the all scope is exposed; routing is not recoverable here.                                                                          |
+| `easyeda_pcb_components`                           | `core`         | `low`    | List native PCB components, designators, footprints and positions. Requires exact active project UUID and a focused PCB document; mismatched or missing focus returns not_available, not a successful empty list.                                                                                                            |
+| `easyeda_pcb_constraint_check`                     | `core`         | `low`    | Run PCB constraint validation against the board design. Checks board outline, layer stackup, net classes, clearance rules, keepout areas, placement zones, mounting holes, fiducials, and manufacturing constraints.                                                                                                         |
+| `easyeda_pcb_constraint_report`                    | `core`         | `low`    | Generate a human-readable report explaining which PCB constraints were applied and which require manual review.                                                                                                                                                                                                              |
+| `easyeda_pcb_delete_component`                     | `full`         | `high`   | Delete components, tracks, vias, or other PCB primitives by ID. Each id is routed to the PCB class that owns it and counts as deleted only when the native delete returns true and a fresh id list no longer contains it.                                                                                                    |
+| `easyeda_pcb_export_route_context`                 | `pro`          | `low`    | Export the board as a Specctra DSN file (PCB_ManufactureData.getDsnFile) — an open, vendor-neutral format supported by external autorouters such as FreeRouting. Re-import the routed result through EasyEDA Pro's own SES/DSN import, not through this server.                                                              |
+| `easyeda_pcb_fanout`                               | `full`         | `high`   | Preview or apply batch fanout of vias and stubs for listed PCB components. The native call only acknowledges a job, so read-back compares track and via totals. Apply needs confirmWrite; Remove deletes fanout copper.                                                                                                      |
+| `easyeda_pcb_fills`                                | `core`         | `low`    | List native PCB Fill primitives separately from copper pours/zones, including net/layer, fill mode, line width, lock state, and a bounded normalized polygon representation. Netless fills are returned explicitly with netless=true. Read-only; no Fill mutation is exposed.                                                |
+| `easyeda_pcb_floorplan`                            | `full`         | `high`   | Translate CircuitIR physical constraints (keepouts, top/bottom side, connector-edge, thermal spacing) into a component group placement plan, then optionally apply it. CircuitIR devices carry no physical dimensions, so widths/heights must be supplied per device (confirmWrite required).                                |
+| `easyeda_pcb_import_dxf_outline`                   | `pro`          | `high`   | Draw the closed contours of an ASCII DXF inside ARTIFACT_DIR as the board outline and its cutouts on the focused PCB when it has none, then verify the measured size. Requires confirmWrite and expectedPcbUuid; refuses open or unsupported geometry and rolls back on mismatch.                                            |
+| `easyeda_pcb_import_from_schematic`                | `pro`          | `high`   | Import schematic changes into the focused PCB of the active project without the confirmation dialog (PCB_Document.importChanges with force). Run DRC afterwards: new nets arrive unrouted.                                                                                                                                   |
+| `easyeda_pcb_manage_differential_pair`             | `full`         | `medium` | Preview or apply create, delete, rename or set_nets on a PCB differential pair. Net names are checked against the board first. Apply needs confirmWrite and compares the pair list afterwards.                                                                                                                               |
+| `easyeda_pcb_manage_equal_length_group`            | `full`         | `medium` | Preview or apply create, delete, rename, add_nets or remove_nets on a PCB equal-length net group. Net names are checked against the board first. Apply needs confirmWrite and compares the group list afterwards.                                                                                                            |
+| `easyeda_pcb_manage_net_class`                     | `full`         | `medium` | Preview or apply create, delete, rename, add_nets or remove_nets on a PCB net class. Net names are checked against the board first. Apply needs confirmWrite and compares the net class list afterwards.                                                                                                                     |
+| `easyeda_pcb_modify_component`                     | `full`         | `medium` | Preview or apply a PCB component transform for top/bottom side, native X/Y coordinates in mils, and rotation in degrees. Apply requires confirmation, captures a transaction snapshot, verifies fresh native read-back, and restores on mismatch. EasyEDA Pro has no independent component mirror field.                     |
+| `easyeda_pcb_place_batch`                          | `full`         | `high`   | Compact placement results for up to 64 existing PCB components. Each apply executes the existing transactional component transform and checks native read-back. Stops at the first failure; previous successful placements are NOT rolled back as a group. Use smaller batches as needed.                                    |
+| `easyeda_pcb_place_component`                      | `full`         | `high`   | Preview or place a library device or footprint on the active PCB (native mil, beta create API). Apply needs confirmWrite, lists parts before and after, and succeeds only for one new part at the requested x, y and layer. Create has hung on earlier runtimes: a timeout gets one read-back and an honest outcome.         |
+| `easyeda_pcb_place_component_group`                | `full`         | `high`   | Create a high-level, constraint-checked placement plan for a group of components and optionally apply it after explicit confirmation.                                                                                                                                                                                        |
+| `easyeda_pcb_placement_context`                    | `pro`          | `low`    | Read what a component placer needs from the focused PCB in one call: components with body box and pads (position, net), nets, board outline position and optional native ratlines. Native mil, Y up, counter-clockwise rotation, as the move tools write. Read-only; requires expectedPcbUuid; no partial context.           |
+| `easyeda_pcb_pours`                                | `core`         | `low`    | Read native copper Pour boundaries and associated Poured fills: IDs, net, layer, count and bounded unique fill record IDs when available. Distinguishes missing, unsupported and mismatched beta API results from verified associations. Requires exact focused project and PCB. Read-only; no rebuild, create, or edit.     |
+| `easyeda_pcb_preview_dxf_outline`                  | `pro`          | `low`    | Read an ASCII DXF inside ARTIFACT_DIR and report what it would become as a board outline: unit, layers, size, the outline and its cutouts, and anything that blocks the import. Reads the file only; EasyEDA is not contacted and no design is changed.                                                                      |
+| `easyeda_pcb_production_review`                    | `core`         | `medium` | Review PCB DFM/DFA/DFT findings with optional caller-declared manufacturer process limits. Missing native measurements remain UNKNOWN; no fabrication approval or ordering action.                                                                                                                                           |
+| `easyeda_pcb_rebuild_copper`                       | `full`         | `high`   | Rebuild existing copper with beta native API and Poured read-back. Requires confirmWrite; not transactional. Undefined after PCB edits? See per-pour recovery hint; save and reopen the PCB tab, verify IDs/geometry, never bypass reconciliation lock. PlaneZone unsupported.                                               |
+| `easyeda_pcb_regions`                              | `core`         | `low`    | List native PCB Region primitives separately from copper pours/zones, including layer, region rule types/name, line width, lock state, and a bounded normalized polygon representation. Read-only; no Region mutation is exposed.                                                                                            |
+| `easyeda_pcb_route_geometry_review`                | `core`         | `low`    | Read native PCB tracks/vias in 200-row pages, bounded at 1200 tracks and 600 vias, plus opt-in source-declared component-origin/pad-pair and exact native endpoint-chain observations. Incomplete/non-atomic evidence remains UNKNOWN; no DRC or fabrication approval.                                                       |
+| `easyeda_pcb_route_path_plan`                      | `full`         | `high`   | Create a high-level, constraint-checked route path plan for one net and optionally apply it after explicit confirmation.                                                                                                                                                                                                     |
+| `easyeda_pcb_set_board_outline`                    | `pro`          | `high`   | Draw a rectangular board outline (one board-outline polyline) on the focused PCB when it has none, then verify the measured size on the same PCB and project. Requires confirmWrite and expectedPcbUuid; refuses unknown geometry and verifies rollback before claiming removal.                                             |
+| `easyeda_pcb_set_copper_layer_count`               | `full`         | `high`   | Preview or apply the PCB copper layer count (even, 2 to 32) via pro-api-types@0.4.33. Lowering the count can discard inner copper and needs allowReduction. Apply needs confirmWrite, then compares layer read-back.                                                                                                         |
+| `easyeda_pcb_tracks`                               | `core`         | `low`    | List native copper track segments and net/layer geometry. Requires exact active project UUID and focused PCB; mismatched or missing focus returns not_available, not a successful empty list.                                                                                                                                |
+| `easyeda_pcb_vias`                                 | `core`         | `low`    | List native PCB vias, nets and dimensions. Requires exact active project UUID and focused PCB; mismatched or missing focus returns not_available, not a successful empty list. Units follow native PCB coordinate scale.                                                                                                     |
+| `easyeda_pcb_zone_preflight`                       | `full`         | `low`    | Verify the live EasyEDA Pro version, focused PCB, exact net membership, supported copper layer and native zone capabilities. This is a read-only diagnostic of supported rectangular or simple closed-polyline outlines, never proof of copper continuity or permission for zone writes.                                     |
+| `easyeda_post_write_qa`                            | `core`         | `medium` | Run and classify post-write schematic QA after generated edits. Combines native DRC/ERC results with policy-aware classification so duplicate net names, free networks, and unconnected pins are reported as pass/fail/inconclusive instead of raw warning counts.                                                           |
+| `easyeda_power_tree_analyze`                       | `core`         | `medium` | Analyze supply sources, regulators, loads, protection, bulk capacitance, current budget, dropout, and regulator thermal risk. Returns machine-readable issues and a human-readable summary.                                                                                                                                  |
+| `easyeda_production_qa_artifacts`                  | `pro`          | `low`    | Generate testpoint, assembly and bring-up QA handoff artifacts; explicit human review is required and generated files never certify fabrication approval.                                                                                                                                                                    |
+| `easyeda_project_begin_transaction`                | `core`         | `medium` | Reserve one document write lock for snapshot-backed schematic writes. Only tools with transactionId participate; standalone schematic writes are not auto-captured. Requires project-write authorization but does not change EasyEDA.                                                                                        |
+| `easyeda_project_close`                            | `core`         | `high`   | Default refuses when dirty status is unknown. Explicit confirmed save-and-close requires a trusted native save; schematic pages with unverified durable persistence fail closed instead of risking data loss. Explicit discard is destructive.                                                                               |
+| `easyeda_project_commit_transaction`               | `core`         | `medium` | Finalize a transaction after its writes and validation gates succeed. Commit removes rollback eligibility and releases the document transaction lock.                                                                                                                                                                        |
+| `easyeda_project_create`                           | `core`         | `medium` | Create a project and, by default, open it once EasyEDA has built its default board (schematic + PCB). Opening is refused while other documents may hold unsaved edits.                                                                                                                                                       |
+| `easyeda_project_create_document`                  | `full`         | `medium` | Preview or create a schematic, schematic page, PCB or board in the open project. Apply needs confirmWrite, checks referenced documents first, then lists project documents to confirm the new one. A timeout is reported as unknown and never retried.                                                                       |
+| `easyeda_project_get_transaction_status`           | `core`         | `low`    | Read transaction state, validation results, operation hashes, and rollback status without exposing captured primitive snapshots.                                                                                                                                                                                             |
+| `easyeda_project_list`                             | `core`         | `low`    | Read team-scoped EasyEDA projects and active identity. Only the active project can be verified open; unknown projects report open=null. No native project or document changes.                                                                                                                                               |
+| `easyeda_project_open`                             | `core`         | `medium` | Open an EasyEDA project by UUID only when no other document is open. Requires explicit write confirmation and read-back of active project. Never silently switches away from an open document.                                                                                                                               |
+| `easyeda_project_rollback_transaction`             | `core`         | `medium` | Controlled write: restore applied schematic primitive snapshots in reverse order, verify each restored hash, and report partial rollback explicitly instead of hiding inconsistencies.                                                                                                                                       |
+| `easyeda_project_save`                             | `core`         | `medium` | Save only the exact focused EasyEDA project/document. Native acknowledgment is NOT durable persistence: success=false until verified after cold reopen. On Pro 3.2.209, use GUI Ctrl+S then reopen the document to verify. Never blindly retry unverified writes.                                                            |
+| `easyeda_project_validate_transaction`             | `core`         | `low`    | Run transaction consistency gates before commit: bridge availability, pending/failed operation checks, optional expected operation count, and optional requirement for at least one applied write.                                                                                                                           |
+| `easyeda_rule_check_summary`                       | `core`         | `low`    | Get a summary of all design and electrical rule check results for the project.                                                                                                                                                                                                                                               |
+| `easyeda_run_self_test`                            | `core`         | `low`    | Run internal self-test to verify server integrity, config, and bridge connectivity.                                                                                                                                                                                                                                          |
+| `easyeda_schematic_add_bus`                        | `full`         | `medium` | Preview or add a named bus polyline to the focused schematic page. Segments must be horizontal or vertical and coordinates pass through unconverted. Apply needs confirmWrite and reads the buses back to confirm the new id and name.                                                                                       |
+| `easyeda_schematic_add_circle`                     | `core`         | `medium` | Draw a circle on the schematic sheet — decorative marker or custom symbol element. Cosmetic only, no electrical meaning. fillColor "none" leaves it unfilled.                                                                                                                                                                |
+| `easyeda_schematic_add_polygon`                    | `core`         | `medium` | Draw a closed polygon on the schematic sheet from 3+ vertices — custom decorative shapes, callout arrows, or block diagram elements. Cosmetic only, no electrical meaning.                                                                                                                                                   |
+| `easyeda_schematic_add_rectangle`                  | `core`         | `medium` | Draw a rectangle on the schematic sheet — section dividers/grouping boxes for organizing a busy schematic into labeled functional blocks (pair with add_text for the title). Cosmetic only. x/y is the top-left corner; fillColor "none" leaves it unfilled.                                                                 |
+| `easyeda_schematic_add_text`                       | `core`         | `medium` | Place free-standing text on the schematic sheet (section headers, notes, block labels) — cosmetic/organizational, not a net label. color must be a hex string and fontName a real font (e.g. "Arial") — untyped placeholders create nothing despite returning ok.                                                            |
+| `easyeda_schematic_add_wire`                       | `core`         | `medium` | Add a wire connecting schematic coordinates/pins — real native connectivity. Same `netName` connects pins globally: separate stubs sharing one name merge into one net (no label needed). NET_COLLISION guards touched points against a foreign net's wire, pin, or flag/port — not mid-segment crossings.                   |
+| `easyeda_schematic_audit_imported_design`          | `core`         | `low`    | Read the live schematic without modifying it, build a canonical model, and report imported net aliases, duplicate or missing references, unresolved metadata expressions, missing values/footprints, and ambiguous BOM classification. Includes a preview only; it never renames nets or changes components.                 |
+| `easyeda_schematic_batch_write`                    | `core`         | `high`   | Apply up to 200 schematic drawing creates/deletes, modifies or pin no-connect operations in a transaction. Creates require verified native scope, inventory and returned ID. Rollback only removes verified owned creates; inspect unresolved writes. Component and marker creates/deletes are not supported.                |
+| `easyeda_schematic_capture_full_page`              | `pro`          | `low`    | Frame and capture the complete schematic sheet with a sheet-to-image transform. Oversized PNGs are downsampled without cropping; transforms use final image dimensions. Guessed geometry is opt-in.                                                                                                                          |
+| `easyeda_schematic_check_collisions`               | `core`         | `low`    | Scan every component's real pin coordinates and report any (x,y) shared by two or more components — a silent-short risk the native NET_COLLISION guard misses for never-wired pins. Run after manual placement outside easyeda_workflow_* tools (which reconcile this automatically).                                        |
+| `easyeda_schematic_check_placement`                | `pro`          | `low`    | Check candidate bounds, clearances and conflicts or search a safe region when x/y are omitted. Requires a verified native A4 frame and bounds for all non-excluded components. Read-only, no writes.                                                                                                                         |
+| `easyeda_schematic_component_pins`                 | `core`         | `low`    | Get exact pin primitive IDs, numbers, names, coordinates, native no-connect state, and pinType for a schematic component by its primitive ID. pinType is EasyEDA's own symbol-library field and is unreliably authored (often "Undefined" even on real ICs) — treat it as a weak hint, not ground truth.                     |
+| `easyeda_schematic_components`                     | `core`         | `low`    | List schematic components with IDs, references, values, footprints, placement, and project-instance device IDs. Omitted scope preserves legacy all-pages; focused/all_pages are supported, pageUuid is not. Project-instance device IDs are not valid place_component deviceItem values; use schematic_search_device.        |
+| `easyeda_schematic_connect_pin_to_net`             | `core`         | `medium` | Create real EasyEDA connectivity for a pin: draws a short wire stub from its exact coordinate, tagged with netName. Same-netName wires merge globally, so this joins the pin to everything else on that net — visible to ERC, ratsnest, and autorouting.                                                                     |
+| `easyeda_schematic_connect_pins_by_net`            | `core`         | `medium` | Bulk variant of connect_pin_to_net: draws a real wire stub from each pin, tagged with netName, so all listed pins (and anything else already on that net) merge into one net. Visible to ERC, ratsnest, and autorouting. A pin that fails (e.g. collision) is reported in failures rather than aborting the batch.           |
+| `easyeda_schematic_connectivity_fingerprint`       | `pro`          | `low`    | Read a deterministic fingerprint of live schematic pin/net membership, wire endpoints, labels/ports and NoConnect state. Multiple geometric pin matches remain unresolved with candidatePinIds. Compare hashes in layout QA; equal hashes alone do not prove complete connectivity.                                          |
+| `easyeda_schematic_create_net_flag`                | `core`         | `medium` | Create a named net flag/label. With `identification` (Power/Ground/AnalogGround/ProtectGround) it places a power-flag symbol binding to a coincident pin (use for VCC/GND). Without it, a generic net label — cosmetic only; connect pins with add_wire stubs sharing one netName.                                           |
+| `easyeda_schematic_create_net_port`                | `core`         | `medium` | Place a hierarchical net port (off-sheet connector) on the schematic. Net ports create named connections that span multiple schematic sheets, appearing as real SCH_Net entries in the netlist.                                                                                                                              |
+| `easyeda_schematic_delete_primitive`               | `core`         | `medium` | Delete primitives by UUID. Single text deletion is supported only on EasyEDA Pro 4.1.105; unknown versions and mixed batches fail closed. Native success does not prove persistence: cold reopen to verify. Use projectId + transactionId for rollback-backed deletion. Without transactionId, deletion is standalone.       |
+| `easyeda_schematic_device_subparts`                | `core`         | `low`    | Read the exact sub-part names and declared footprint from a device library record. Use the UUIDs returned by search_device. This is read-only metadata: it does not place units, prove shared designators, pin connectivity, or a single BOM component.                                                                      |
+| `easyeda_schematic_layout_autofix`                 | `pro`          | `low`    | Preview cosmetic moves for title-block, boundary and component overlaps on verified native A4. Unknown frames are refused; missing component bounds are reported and block moves. Read-only. Apply requires confirmation and connectivity verification.                                                                      |
+| `easyeda_schematic_layout_autofix_apply`           | `pro`          | `high`   | Apply component moves with complete bounds and unambiguous pins; connected or whitespace-sensitive components may be refused. Checks position, properties, geometry and connectivity; failures roll back or report unverified recovery. dryRun:true previews only.                                                           |
+| `easyeda_schematic_layout_qa`                      | `pro`          | `low`    | Run a normalized post-write QA pass combining runtime DRC/ERC, expected component/pin topology, rendered primitive bounds, title-block and page constraints, wiring/grouping checks, and connectivity fingerprints, with optional full-page visual evidence. Critical geometry or connectivity findings always block commit. |
+| `easyeda_schematic_modify_primitive`               | `core`         | `medium` | Modify a schematic primitive while preserving omitted fields. With transactionId and projectId, snapshot and restore after failed writes/read-back. Connected or unverified component moves fail closed before mutation.                                                                                                     |
+| `easyeda_schematic_net_detail`                     | `core`         | `low`    | Get full details for a specific net in the current schematic context including connected pins and components. Explicit focused scope is supported; page/all_pages scopes fail closed on EasyEDA Pro 3.2.149.                                                                                                                 |
+| `easyeda_schematic_nets`                           | `core`         | `low`    | List nets from the current schematic context. Explicit focused scope is supported; page/all_pages scopes fail closed on EasyEDA Pro 3.2.149.                                                                                                                                                                                 |
+| `easyeda_schematic_place_component`                | `core`         | `medium` | Place device from schematic_search_device (project-local IDs invalid). For multi-unit parts provide exact subPartName + shared designator and uniqueId; native readback checks linkage. On timeout inspect before retry. projectId + transactionId enables rollback; without transactionId the write is standalone.          |
+| `easyeda_schematic_plan_layout`                    | `pro`          | `low`    | Plan functional blocks from verified native A4 frame and rendered component bounds. Returns reservations, coordinates, occupancy, score and optional hypothetical A3 fallback. Unverified frames or missing component bounds are refused. Caller supplies roles/blockId/parentId. No writes.                                 |
+| `easyeda_schematic_plan_safe_region`               | `core`         | `low`    | Compute a safe schematic drawing region before placing components. Uses live sheet info when available, assumes EasyEDA bottom-left coordinates, reserves the default lower-right title-block keep-out, and returns an anchor/bounds plan that avoids title-block overlap.                                                   |
+| `easyeda_schematic_preview_imported_normalization` | `core`         | `low`    | Read the live schematic and produce a deterministic, read-only normalization plan with a stable plan ID, model hash, proposed net-name/reference/metadata operations, validation gates, warnings, and blockers. This tool never writes to EasyEDA.                                                                           |
+| `easyeda_schematic_primitive_bounds`               | `pro`          | `low`    | Read real rendered (sheet-space, rotation-aware) component bounding boxes from the live bridge, batched in one call. Origin is not a collision bound -- use combinedBounds for overlap/page/title-block checks. Reference/value text is not independently addressable here and reports not_available.                        |
+| `easyeda_schematic_search_device`                  | `core`         | `low`    | Search for schematic symbols/devices in the EasyEDA library by keywords. Full results carry the library's complete metadata object per device; pass minimal:true to get back only uuid/libraryUuid/name/pin_count/symbol_type when that is all you need.                                                                     |
+| `easyeda_schematic_set_pin_no_connect`             | `core`         | `medium` | Set or clear EasyEDA Pro's native No Connect marker on one exact component pin. This changes the component pin noConnected state; it does not create a net, label, power flag, or short-circuit flag. The bridge rejects missing/ambiguous pins and verifies the native readback after the write.                            |
+| `easyeda_schematic_set_title_block`                | `core`         | `medium` | Update schematic title block text fields (Company, Version, Drawn, Reviewed, Page Size). Only these 5 are exposed — writing Symbol/Border/Device/etc once corrupted a real title block; those are read-only natively and must be fixed via the EasyEDA Pro UI.                                                               |
+| `easyeda_schematic_sheet_info`                     | `core`         | `low`    | Return read-only schematic sheet metadata. Supports focused, pageUuid/page, and all_pages page-list reads without changing EasyEDA focus; aggregate geometry is never invented.                                                                                                                                              |
+| `easyeda_schematic_sync_to_pcb`                    | `core`         | `medium` | Request a schematic-to-PCB sync (SCH_Document.importChanges). CAUTION (live-verified): opens a confirmation dialog in EasyEDA Pro's UI a HUMAN must approve — success here only means the request was sent, not that components appeared. Ask the user to approve the dialog, then verify with pcb_components.               |
+| `easyeda_schematic_validate_netlist`               | `core`         | `low`    | Validate inferred nets/floating pins and cross-check native ERC. Only native noConnected=true excludes a pin; unavailable/malformed state stays visible. `valid` requires clean inference and zero native errors. Explicit focused is supported; page/all_pages fail closed on EasyEDA Pro 3.2.149.                          |
+| `easyeda_schematic_verify_write`                   | `core`         | `low`    | Read back schematic state after an agent-authored write. Returns component-count delta evidence and optional netlist validation so agents can confirm a placement or connection before continuing.                                                                                                                           |
+| `easyeda_schematic_wires`                          | `core`         | `low`    | List wire segments with primitiveId, coordinates, net, color, and style; paginate past 50 with offset. Explicit focused is supported; page/all_pages fail closed on EasyEDA Pro 3.2.149. primitiveId is required by delete_primitive/modify_primitive.                                                                       |
+| `easyeda_semantic_erc_auto`                        | `core`         | `low`    | Read LIVE nets, devices and pins for semantic ERC. Optional caller-declared datasheet rules compare pin/net identity without source authentication; UNKNOWN evidence never yields passed=true or electrical approval. Pin types remain inferred; incomplete inventories block datasheet review.                              |
+| `easyeda_semantic_erc_validate`                    | `core`         | `medium` | Run typed semantic ERC over caller-supplied pin/net metadata. Optional exact part/package/revision constraints report source-declared voltage, I/O supply-domain, intentional NC, support-part and headroom evidence; a requested but unverified datasheet review never yields passed=true or electrical approval.           |
+| `easyeda_simulate_operating_point`                 | `pro`          | `low`    | Translate a typed circuit description into a SPICE deck and run an offline ngspice operating-point (.op) simulation, optionally checking rail node voltages against a spec. Read-only, local-only. Reports a capability gap rather than failing when ngspice is absent.                                                      |
+| `easyeda_simulate_transient`                       | `pro`          | `low`    | Translate a typed circuit description into a SPICE deck and run an offline ngspice transient (.tran) simulation, optionally checking the final rail voltage against a spec. Read-only, local-only. Reports a capability gap rather than failing when ngspice is absent.                                                      |
+| `easyeda_wire_probe`                               | `dev`          | `low`    | Inspect live schematic wire objects, including line coordinates, net names, methods, and state getter values, to validate EasyEDA runtime mappings.                                                                                                                                                                          |
+| `easyeda_workflow_connector_breakout`              | `pro`          | `medium` | Place a connector, wire each declared pin to its net, and create a net port for each net so the breakout is accessible off-sheet — all as a single atomic transaction (confirmWrite required).                                                                                                                               |
+| `easyeda_workflow_decouple_ic`                     | `pro`          | `medium` | Place one decoupling capacitor per declared IC power pin and wire each to the pin's net and ground, in a single atomic transaction. Cites design-rules decoupling guidance (rule-of-thumb, not datasheet-specific) alongside the plan (confirmWrite required).                                                               |
+| `easyeda_workflow_layout_section`                  | `pro`          | `medium` | Compute and create a section rectangle + title sized from the real pin extents of the given already-placed components (or replace an existing rectangle/title pair). Reports overlap with other rectangles and page-size overflow as warnings; never resizes the page.                                                       |
+| `easyeda_workflow_led_blinker`                     | `pro`          | `medium` | Create a deterministic LED blinker workflow: a switch, current-limiting resistor, and indicator LED. Uses safe sheet-region planning, left-to-right layout, generic wire stubs, and optional post-write QA. Caller supplies resolved device items (confirmWrite required); simplest circuit for validating the MCP pipeline. |
+| `easyeda_workflow_ne555_astable`                   | `pro`          | `medium` | Create a deterministic NE555 astable LED flasher workflow using safe sheet-region planning, component-level layout offsets, explicit pin-to-net connectivity, and optional post-write QA. Caller supplies already-resolved EasyEDA device items; this tool does not guess catalog parts (confirmWrite required).             |
+| `easyeda_workflow_place_block`                     | `pro`          | `medium` | Place a group of components, wire their pin-to-net connections (new and/or pre-existing components), and create net ports for block-external nets — all as a single atomic transaction with rollback on partial failure (confirmWrite required).                                                                             |
+| `easyeda_workflow_power_rail`                      | `pro`          | `medium` | Place a regulator and its supporting passives and wire them to input/output/ground nets in a single atomic transaction, instead of one primitive call per component. Caller supplies already-resolved device items and pin connections; this tool does not select parts (confirmWrite required).                             |
+| `easyeda_workflow_rp2040_servo_module`             | `pro`          | `medium` | Plan or apply an RP2040 servo-module scaffold: 56 BOM parts in seven visible rollback-backed sections with deterministic titles and completeness diagnostics. Exact pin-to-net wiring stays intentionally absent until later block netlists supply it (confirmWrite required).                                               |
 
 ---
 
@@ -1545,6 +1570,552 @@ Returns a JSON object matching the schema:
 
 ---
 
+## `easyeda_library_create_device`
+
+**Profile:** `full` | **Risk Level:** `medium`
+
+> Create a device that references existing symbol, optional footprint and optional 3D model items. Preflight reads each reference. Apply needs confirmWrite true and verifies name, symbol, footprint and properties by read-back.
+
+### Input Parameters
+
+| Parameter        | Type                                                          | Required | Description |
+| ---------------- | ------------------------------------------------------------- | -------- | ----------- |
+| `libraryUuid`    | `string`                                                      | Yes      |             |
+| `name`           | `string`                                                      | Yes      |             |
+| `description`    | `string (optional)`                                           | No       |             |
+| `classification` | `string[] (optional)`                                         | No       |             |
+| `mode`           | `'preview'` \| `'apply'`                                      | Yes      |             |
+| `confirmWrite`   | `boolean (optional)`                                          | No       |             |
+| `writeMode`      | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |             |
+| `symbol`         | `object`                                                      | Yes      |             |
+| `footprint`      | `object (optional)`                                           | No       |             |
+| `model3d`        | `object (optional)`                                           | No       |             |
+| `designator`     | `string (optional)`                                           | No       |             |
+| `addIntoBom`     | `boolean (optional)`                                          | No       |             |
+| `addIntoPcb`     | `boolean (optional)`                                          | No       |             |
+| `manufacturer`   | `string (optional)`                                           | No       |             |
+| `manufacturerId` | `string (optional)`                                           | No       |             |
+| `supplierId`     | `string (optional)`                                           | No       |             |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  success: boolean;
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  errorCode: string (optional);
+  warnings: string[];
+  plan: object (optional);
+  kind: 'footprint' | 'symbol' | 'device';
+  libraryUuid: string;
+  name: string;
+  uuid: string (optional);
+}
+```
+
+---
+
+## `easyeda_library_create_footprint`
+
+**Profile:** `full` | **Risk Level:** `medium`
+
+> Create an empty footprint in a library by name. Preview makes no write; apply needs confirmWrite true, reads the item back by uuid and checks the name. Add pads afterwards with the footprint editor tools.
+
+### Input Parameters
+
+| Parameter        | Type                                                          | Required | Description |
+| ---------------- | ------------------------------------------------------------- | -------- | ----------- |
+| `libraryUuid`    | `string`                                                      | Yes      |             |
+| `name`           | `string`                                                      | Yes      |             |
+| `description`    | `string (optional)`                                           | No       |             |
+| `classification` | `string[] (optional)`                                         | No       |             |
+| `mode`           | `'preview'` \| `'apply'`                                      | Yes      |             |
+| `confirmWrite`   | `boolean (optional)`                                          | No       |             |
+| `writeMode`      | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |             |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  success: boolean;
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  errorCode: string (optional);
+  warnings: string[];
+  plan: object (optional);
+  kind: 'footprint' | 'symbol' | 'device';
+  libraryUuid: string;
+  name: string;
+  uuid: string (optional);
+}
+```
+
+---
+
+## `easyeda_library_create_symbol`
+
+**Profile:** `full` | **Risk Level:** `medium`
+
+> Create an empty symbol in a library by name and symbol type. Preview makes no write; apply needs confirmWrite true, reads the item back by uuid and checks name and type. Pin and body drawing is separate.
+
+### Input Parameters
+
+| Parameter        | Type                                                          | Required | Description |
+| ---------------- | ------------------------------------------------------------- | -------- | ----------- |
+| `libraryUuid`    | `string`                                                      | Yes      |             |
+| `name`           | `string`                                                      | Yes      |             |
+| `description`    | `string (optional)`                                           | No       |             |
+| `classification` | `string[] (optional)`                                         | No       |             |
+| `mode`           | `'preview'` \| `'apply'`                                      | Yes      |             |
+| `confirmWrite`   | `boolean (optional)`                                          | No       |             |
+| `writeMode`      | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |             |
+| `symbolType`     | `number`                                                      | Yes      |             |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  success: boolean;
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  errorCode: string (optional);
+  warnings: string[];
+  plan: object (optional);
+  kind: 'footprint' | 'symbol' | 'device';
+  libraryUuid: string;
+  name: string;
+  uuid: string (optional);
+}
+```
+
+---
+
+## `easyeda_library_editor_save`
+
+**Profile:** `full` | **Risk Level:** `medium`
+
+> Save the footprint or symbol open in the focused editor tab after a focus check. Preview first; apply requires confirmWrite. A true native result is only a save acknowledgment: persistence to disk or cloud is not verified.
+
+### Input Parameters
+
+| Parameter      | Type                        | Required | Description |
+| -------------- | --------------------------- | -------- | ----------- |
+| `kind`         | `'footprint'` \| `'symbol'` | Yes      |             |
+| `uuid`         | `string`                    | Yes      |             |
+| `libraryUuid`  | `string`                    | Yes      |             |
+| `mode`         | `'preview'` \| `'apply'`    | Yes      |             |
+| `confirmWrite` | `boolean (optional)`        | No       |             |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  operation: 'add_primitives' | 'wizard' | 'save';
+  target: object;
+  planned: any (optional);
+  focus: any (optional);
+  createdIds: string[];
+  saveStatus: 'saved_ack' | 'not_saved' | 'unknown' (optional);
+  persistenceVerified: 'false' (optional);
+  warnings: string[];
+}
+```
+
+**Output field semantics:**
+
+- `createdIds`: Primitive ids created by this call; see rollback for whether they remain.
+
+---
+
+## `easyeda_library_editor_state`
+
+**Profile:** `full` | **Risk Level:** `low`
+
+> Read the focused EasyEDA footprint or symbol editor tab: document type, UUID, parent library and a primitive inventory (pads, lines, arcs, strings, regions, or pins, rectangles, texts, circles, polygons). Optionally reports whether it matches an expected target. Read-only.
+
+### Input Parameters
+
+| Parameter          | Type                | Required | Description |
+| ------------------ | ------------------- | -------- | ----------- |
+| `expected`         | `object (optional)` | No       |             |
+| `includeInventory` | `boolean`           | Yes      |             |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  document: Record<string, any> | null;
+  kind: 'footprint' | 'symbol' | null;
+  focusMatches: boolean (optional);
+  inventory: Record<string, Record<string, any>[] | null> (optional);
+  errors: string[];
+}
+```
+
+---
+
+## `easyeda_library_footprint_add_primitives`
+
+**Profile:** `full` | **Risk Level:** `high`
+
+> Add pads, lines, arcs and text to the footprint open in the focused editor tab. Preview first; apply requires confirmWrite. Lengths in mil or mm, converted to mil. Checks focus before and after, reads back pad numbers and positions, and deletes created primitives on mismatch or failure.
+
+### Input Parameters
+
+| Parameter       | Type                                                       | Required | Description |
+| --------------- | ---------------------------------------------------------- | -------- | ----------- |
+| `footprintUuid` | `string`                                                   | Yes      |             |
+| `libraryUuid`   | `string`                                                   | Yes      |             |
+| `unit`          | `'mil'` \| `'mm'`                                          | Yes      |             |
+| `primitives`    | `object` \| `object` \| `object` \| `object` \| `object[]` | Yes      |             |
+| `mode`          | `'preview'` \| `'apply'`                                   | Yes      |             |
+| `confirmWrite`  | `boolean (optional)`                                       | No       |             |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  operation: 'add_primitives' | 'wizard' | 'save';
+  target: object;
+  planned: any (optional);
+  focus: any (optional);
+  createdIds: string[];
+  saveStatus: 'saved_ack' | 'not_saved' | 'unknown' (optional);
+  persistenceVerified: 'false' (optional);
+  warnings: string[];
+}
+```
+
+**Output field semantics:**
+
+- `createdIds`: Primitive ids created by this call; see rollback for whether they remain.
+
+---
+
+## `easyeda_library_footprint_wizard`
+
+**Profile:** `full` | **Risk Level:** `high`
+
+> Regenerate the footprint open in the focused editor tab with the native footprint wizard (all lengths in mm). Destructive: the wizard clears the canvas first. Preview first; apply requires confirmWrite. A false native result is reported as not applied; it may be deferred by a confirmation dialog.
+
+### Input Parameters
+
+| Parameter       | Type                                                                                                     | Required | Description |
+| --------------- | -------------------------------------------------------------------------------------------------------- | -------- | ----------- |
+| `footprintUuid` | `string`                                                                                                 | Yes      |             |
+| `libraryUuid`   | `string`                                                                                                 | Yes      |             |
+| `params`        | `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` | Yes      |             |
+| `mode`          | `'preview'` \| `'apply'`                                                                                 | Yes      |             |
+| `confirmWrite`  | `boolean (optional)`                                                                                     | No       |             |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  operation: 'add_primitives' | 'wizard' | 'save';
+  target: object;
+  planned: any (optional);
+  focus: any (optional);
+  createdIds: string[];
+  saveStatus: 'saved_ack' | 'not_saved' | 'unknown' (optional);
+  persistenceVerified: 'false' (optional);
+  warnings: string[];
+}
+```
+
+**Output field semantics:**
+
+- `createdIds`: Primitive ids created by this call; see rollback for whether they remain.
+
+---
+
+## `easyeda_library_get_item`
+
+**Profile:** `full` | **Risk Level:** `low`
+
+> Read one library item by kind, uuid and libraryUuid through the native get call. Optionally include footprint or symbol geometry. Read-only; reports not found instead of guessing.
+
+### Input Parameters
+
+| Parameter         | Type                                                     | Required | Description |
+| ----------------- | -------------------------------------------------------- | -------- | ----------- |
+| `kind`            | `'footprint'` \| `'symbol'` \| `'device'` \| `'model3d'` | Yes      |             |
+| `uuid`            | `string`                                                 | Yes      |             |
+| `libraryUuid`     | `string`                                                 | Yes      |             |
+| `includeGeometry` | `boolean`                                                | Yes      |             |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  success: boolean;
+  errorCode: string (optional);
+  errors: string[];
+  warnings: string[];
+  evidence: object;
+  kind: 'footprint' | 'symbol' | 'device' | 'model3d';
+  uuid: string;
+  libraryUuid: string;
+  item: Record<string, any> (optional);
+  geometry: any (optional);
+}
+```
+
+---
+
+## `easyeda_library_link_3d_model`
+
+**Profile:** `full` | **Risk Level:** `medium`
+
+> Link an existing library 3D model to a footprint or device, or clear a device link. No offset or rotation API exists. Apply needs confirmWrite true; read-back checks the link and that name, symbol, footprint and thumbnail were preserved.
+
+### Input Parameters
+
+| Parameter      | Type                                                          | Required | Description |
+| -------------- | ------------------------------------------------------------- | -------- | ----------- |
+| `target`       | `'footprint'` \| `'device'`                                   | Yes      |             |
+| `uuid`         | `string`                                                      | Yes      |             |
+| `libraryUuid`  | `string`                                                      | Yes      |             |
+| `model3d`      | `object` \| `null`                                            | Yes      |             |
+| `mode`         | `'preview'` \| `'apply'`                                      | Yes      |             |
+| `confirmWrite` | `boolean (optional)`                                          | No       |             |
+| `writeMode`    | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |             |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  success: boolean;
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  errorCode: string (optional);
+  warnings: string[];
+  plan: object (optional);
+  target: 'footprint' | 'device';
+  uuid: string;
+  libraryUuid: string;
+  model3d: object | null;
+  preservationChecks: object[];
+}
+```
+
+---
+
+## `easyeda_library_list_libraries`
+
+**Profile:** `full` | **Risk Level:** `low`
+
+> List the personal, project and system library UUIDs plus all named libraries known to the editor, using native library list getters. Read-only; use the UUIDs as libraryUuid in other library tools.
+
+### Input Parameters
+
+No parameters required.
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  success: boolean;
+  errorCode: string (optional);
+  errors: string[];
+  warnings: string[];
+  evidence: object;
+  libraries: object[];
+}
+```
+
+---
+
+## `easyeda_library_open_in_editor`
+
+**Profile:** `full` | **Risk Level:** `low`
+
+> Open a library footprint or symbol in the editor, wait for the document to be ready and verify the focused document by read-back. Changes only editor tabs and focus, never library data.
+
+### Input Parameters
+
+| Parameter     | Type                        | Required | Description |
+| ------------- | --------------------------- | -------- | ----------- |
+| `kind`        | `'footprint'` \| `'symbol'` | Yes      |             |
+| `uuid`        | `string`                    | Yes      |             |
+| `libraryUuid` | `string`                    | Yes      |             |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  success: boolean;
+  status: 'verified' | 'opened_unverified' | 'failed' | 'not_attempted' | 'unknown';
+  kind: 'footprint' | 'symbol';
+  uuid: string;
+  libraryUuid: string;
+  tabId: string (optional);
+  ready: boolean (optional);
+  focused: any (optional);
+  errorCode: string (optional);
+  errors: string[];
+  evidence: object;
+}
+```
+
+---
+
+## `easyeda_library_symbol_add_primitives`
+
+**Profile:** `full` | **Risk Level:** `high`
+
+> Add pins, rectangles, text, circles and polygons to the symbol open in the focused editor tab. Coordinates are schematic canvas units, passed through unconverted. Preview first; apply requires confirmWrite. Checks focus before and after, reads back pin numbers, and deletes created primitives on mismatch.
+
+### Input Parameters
+
+| Parameter      | Type                                                       | Required | Description |
+| -------------- | ---------------------------------------------------------- | -------- | ----------- |
+| `symbolUuid`   | `string`                                                   | Yes      |             |
+| `libraryUuid`  | `string`                                                   | Yes      |             |
+| `primitives`   | `object` \| `object` \| `object` \| `object` \| `object[]` | Yes      |             |
+| `mode`         | `'preview'` \| `'apply'`                                   | Yes      |             |
+| `confirmWrite` | `boolean (optional)`                                       | No       |             |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  operation: 'add_primitives' | 'wizard' | 'save';
+  target: object;
+  planned: any (optional);
+  focus: any (optional);
+  createdIds: string[];
+  saveStatus: 'saved_ack' | 'not_saved' | 'unknown' (optional);
+  persistenceVerified: 'false' (optional);
+  warnings: string[];
+}
+```
+
+**Output field semantics:**
+
+- `createdIds`: Primitive ids created by this call; see rollback for whether they remain.
+
+---
+
+## `easyeda_library_symbol_wizard`
+
+**Profile:** `full` | **Risk Level:** `high`
+
+> Regenerate the symbol open in the focused editor tab with the native DIP, QFP or SIP symbol wizard. Destructive: the wizard clears the current sub-part first. Preview first; apply requires confirmWrite. Success requires pins to be read back afterwards.
+
+### Input Parameters
+
+| Parameter      | Type                             | Required | Description |
+| -------------- | -------------------------------- | -------- | ----------- |
+| `symbolUuid`   | `string`                         | Yes      |             |
+| `libraryUuid`  | `string`                         | Yes      |             |
+| `params`       | `object` \| `object` \| `object` | Yes      |             |
+| `mode`         | `'preview'` \| `'apply'`         | Yes      |             |
+| `confirmWrite` | `boolean (optional)`             | No       |             |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  operation: 'add_primitives' | 'wizard' | 'save';
+  target: object;
+  planned: any (optional);
+  focus: any (optional);
+  createdIds: string[];
+  saveStatus: 'saved_ack' | 'not_saved' | 'unknown' (optional);
+  persistenceVerified: 'false' (optional);
+  warnings: string[];
+}
+```
+
+**Output field semantics:**
+
+- `createdIds`: Primitive ids created by this call; see rollback for whether they remain.
+
+---
+
 ## `easyeda_library_update_device_metadata`
 
 **Profile:** `core` | **Risk Level:** `medium`
@@ -1585,6 +2156,51 @@ Returns a JSON object matching the schema:
   changedFields: string[];
   preservationChecks: object[];
   errors: object[];
+}
+```
+
+---
+
+## `easyeda_library_upload_3d_model`
+
+**Profile:** `full` | **Risk Level:** `high`
+
+> Preview or upload a STEP, STL or OBJ model into a 3D model library from a file inside the artifact folder or base64 content. Apply needs confirmWrite, refuses oversized or hash-mismatched input, reads each created model back and never retries after a timeout.
+
+### Input Parameters
+
+| Parameter        | Type                                                          | Required | Description                                                                  |
+| ---------------- | ------------------------------------------------------------- | -------- | ---------------------------------------------------------------------------- |
+| `libraryUuid`    | `string`                                                      | Yes      | UUID of the target 3D model library.                                         |
+| `filePath`       | `string (optional)`                                           | No       | Model file inside ARTIFACT_DIR, as a path relative to it. Local server only. |
+| `contentBase64`  | `string (optional)`                                           | No       | Model bytes as standard base64. Use instead of filePath.                     |
+| `fileName`       | `string`                                                      | Yes      | Model file name including extension; must match format.                      |
+| `format`         | `'step'` \| `'stl'` \| `'obj'`                                | Yes      | Model file format.                                                           |
+| `unit`           | `'mm'` \| `'cm'` \| `'m'` \| `'mil'` \| `'inch'`              | Yes      | Length unit the model geometry is authored in.                               |
+| `expectedSha256` | `string (optional)`                                           | No       | SHA-256 of the model bytes; the upload is refused on mismatch.               |
+| `mode`           | `'preview'` \| `'apply'`                                      | Yes      | preview validates locally with no bridge call; apply uploads.                |
+| `confirmWrite`   | `boolean (optional)`                                          | No       | Must be true for mode=apply.                                                 |
+| `writeMode`      | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |                                                                              |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  success: boolean;
+  status: 'preview' | 'applied' | 'unverified' | 'rejected' | 'not_applied' | 'unknown';
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  errorCode: string (optional);
+  source: object;
+  models: object[] (optional);
+  hint: string (optional);
 }
 ```
 
@@ -1723,6 +2339,135 @@ Returns a JSON object matching the schema:
 
 ---
 
+## `easyeda_pcb_add_arc`
+
+**Profile:** `full` | **Risk Level:** `medium`
+
+> Preview or add a two-point arc line on a PCB layer with the beta native arc create API. Coordinates and width are native mil; arcAngle is nonzero and below 360 degrees in magnitude. Apply requires confirmWrite and verifies the created arc by native read-back.
+
+### Input Parameters
+
+| Parameter                   | Type                     | Required | Description                                                                            |
+| --------------------------- | ------------------------ | -------- | -------------------------------------------------------------------------------------- |
+| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview returns the native plan without any bridge write; apply writes and reads back. |
+| `layer`                     | `number`                 | Yes      | Line layer id: TOP=1, BOTTOM=2, inner 15-44, silkscreen 3/4, document 13, etc.         |
+| `startX`                    | `number`                 | Yes      | Arc start X in native PCB mil (1 mil = 0.0254 mm).                                     |
+| `startY`                    | `number`                 | Yes      | Arc start Y in native PCB mil (1 mil = 0.0254 mm).                                     |
+| `endX`                      | `number`                 | Yes      | Arc end X in native PCB mil (1 mil = 0.0254 mm).                                       |
+| `endY`                      | `number`                 | Yes      | Arc end Y in native PCB mil (1 mil = 0.0254 mm).                                       |
+| `arcAngle`                  | `number`                 | Yes      | Arc sweep angle in degrees, 0 < \|arcAngle\| < 360.                                    |
+| `width`                     | `number (optional)`      | No       | Line width in mil; omitted uses the layer default width.                               |
+| `netName`                   | `string`                 | Yes      | Net name; empty string means no net.                                                   |
+| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true when mode is apply.                                   |
+| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.     |
+| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.  |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  success: boolean;
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  primitiveId: string (optional);
+  plan: object (optional);
+  targetDocument: object (optional);
+}
+```
+
+---
+
+## `easyeda_pcb_add_custom_layer`
+
+**Profile:** `full` | **Risk Level:** `medium`
+
+> Preview or apply adding one custom PCB layer, optionally named. Apply needs confirmWrite and checks the layer list afterwards. Fails when the custom layer limit or the name is taken.
+
+### Input Parameters
+
+| Parameter                   | Type                     | Required | Description                                                                           |
+| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------- |
+| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
+| `name`                      | `string (optional)`      | No       | Optional name for the new layer.                                                      |
+| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true to allow mode=apply.                                 |
+| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
+| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  plan: object[];
+  preflight: object;
+  targetDocument: object (optional);
+}
+```
+
+**Output field semantics:**
+
+- `plan`: Ordered native calls this request maps to (placeholders for dependent values).
+
+---
+
+## `easyeda_pcb_add_dimension`
+
+**Profile:** `full` | **Risk Level:** `medium`
+
+> Preview or add a length, radius or protractor dimension on a silkscreen, document, mechanical or custom layer. Coordinates are native mil. Apply requires confirmWrite and verifies type, coordinates and options by native read-back.
+
+### Input Parameters
+
+| Parameter                   | Type                                               | Required | Description                                                                                                                                                                                                            |
+| --------------------------- | -------------------------------------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `mode`                      | `'preview'` \| `'apply'`                           | Yes      | preview returns the native plan without any bridge write; apply writes and reads back.                                                                                                                                 |
+| `type`                      | `'length'` \| `'radius'` \| `'protractor'`         | Yes      | EPCB_PrimitiveDimensionType: length, radius or protractor (angle).                                                                                                                                                     |
+| `coordinates`               | `number[]`                                         | Yes      | Native mil coordinate set. length: 8 numbers (measured point 1, arrow end 1, arrow end 2, measured point 2). radius: 6 (point on arc, leader end, label corner). protractor: 6 (edge 1 end, angle centre, edge 2 end). |
+| `layer`                     | `number (optional)`                                | No       | Dimension layer: TOP_SILKSCREEN=3, BOTTOM_SILKSCREEN=4, DOCUMENT=13, MECHANICAL=14, custom 71-100.                                                                                                                     |
+| `unit`                      | `'mm'` \| `'cm'` \| `'inch'` \| `'mil' (optional)` | No       | Display unit of the label.                                                                                                                                                                                             |
+| `lineWidth`                 | `number (optional)`                                | No       | Line width in mil.                                                                                                                                                                                                     |
+| `precision`                 | `number (optional)`                                | No       | Label decimal places, 0-4.                                                                                                                                                                                             |
+| `confirmWrite`              | `'true' (optional)`                                | No       | Must be the literal boolean true when mode is apply.                                                                                                                                                                   |
+| `expectedPcbUuid`           | `string (optional)`                                | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                                                                                  |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  success: boolean;
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  primitiveId: string (optional);
+  plan: object (optional);
+  targetDocument: object (optional);
+}
+```
+
+---
+
 ## `easyeda_pcb_add_region`
 
 **Profile:** `full` | **Risk Level:** `high`
@@ -1773,11 +2518,11 @@ Returns a JSON object matching the schema:
 | Parameter                   | Type                | Required | Description                                                                           |
 | --------------------------- | ------------------- | -------- | ------------------------------------------------------------------------------------- |
 | `layer`                     | `number`            | Yes      | Layer id, e.g. 3 = Top Silkscreen, 4 = Bottom Silkscreen                              |
-| `startX`                    | `number`            | Yes      |                                                                                       |
-| `startY`                    | `number`            | Yes      |                                                                                       |
-| `endX`                      | `number`            | Yes      |                                                                                       |
-| `endY`                      | `number`            | Yes      |                                                                                       |
-| `lineWidth`                 | `number (optional)` | No       |                                                                                       |
+| `startX`                    | `number`            | Yes      | Line start X in native PCB mil.                                                       |
+| `startY`                    | `number`            | Yes      | Line start Y in native PCB mil.                                                       |
+| `endX`                      | `number`            | Yes      | Line end X in native PCB mil.                                                         |
+| `endY`                      | `number`            | Yes      | Line end Y in native PCB mil.                                                         |
+| `lineWidth`                 | `number (optional)` | No       | Line width in native PCB mil; defaults to 8 mil (about 0.2 mm).                       |
 | `confirmWrite`              | `'true'`            | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
 | `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
 | `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
@@ -1808,12 +2553,12 @@ Returns a JSON object matching the schema:
 | Parameter                   | Type                 | Required | Description                                                                           |
 | --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------- |
 | `layer`                     | `number`             | Yes      | Layer id, e.g. 3 = Top Silkscreen, 4 = Bottom Silkscreen                              |
-| `x`                         | `number`             | Yes      |                                                                                       |
-| `y`                         | `number`             | Yes      |                                                                                       |
+| `x`                         | `number`             | Yes      | Text anchor X in native PCB mil.                                                      |
+| `y`                         | `number`             | Yes      | Text anchor Y in native PCB mil.                                                      |
 | `text`                      | `string`             | Yes      |                                                                                       |
 | `fontFamily`                | `string (optional)`  | No       |                                                                                       |
-| `fontSize`                  | `number (optional)`  | No       |                                                                                       |
-| `lineWidth`                 | `number (optional)`  | No       |                                                                                       |
+| `fontSize`                  | `number (optional)`  | No       | Font height in native PCB mil; defaults to 45 mil.                                    |
+| `lineWidth`                 | `number (optional)`  | No       | Stroke width in native PCB mil; defaults to 6 mil.                                    |
 | `alignMode`                 | `number (optional)`  | No       |                                                                                       |
 | `rotation`                  | `number (optional)`  | No       |                                                                                       |
 | `reverse`                   | `boolean (optional)` | No       |                                                                                       |
@@ -1849,10 +2594,10 @@ Returns a JSON object matching the schema:
 
 | Parameter                   | Type                | Required | Description                                                                           |
 | --------------------------- | ------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `points`                    | `object[]`          | Yes      |                                                                                       |
-| `layer`                     | `number`            | Yes      |                                                                                       |
-| `width`                     | `number`            | Yes      |                                                                                       |
-| `netName`                   | `string (optional)` | No       |                                                                                       |
+| `points`                    | `object[]`          | Yes      | Track vertices in native PCB mil; one line segment per consecutive pair.              |
+| `layer`                     | `number`            | Yes      | Copper layer id: TOP=1, BOTTOM=2, INNER_1..30=15..44.                                 |
+| `width`                     | `number`            | Yes      | Track width in native PCB mil.                                                        |
+| `netName`                   | `string`            | Yes      | Net name; empty string means no net.                                                  |
 | `confirmWrite`              | `'true'`            | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
 | `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
 | `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
@@ -1866,6 +2611,8 @@ Returns a JSON object matching the schema:
   success: boolean;
   primitiveId: string (optional);
   primitiveIds: string[] (optional);
+  createdPrimitiveIds: string[] (optional);
+  rolledBack: boolean (optional);
   error: string (optional);
   targetDocument: object (optional);
 }
@@ -1877,20 +2624,22 @@ Returns a JSON object matching the schema:
 
 **Profile:** `full` | **Risk Level:** `high`
 
-> Place a via to connect different copper layers on the PCB board. outerDiameter/holeSize are passed through to the native API unconverted (same native unit as x/y) — their real-world scale was not independently verified against a known physical dimension, so confirm the resulting via size visually before trusting it.
+> Place a through, blind/buried or stitching via to connect PCB copper layers. x, y, outerDiameter and holeSize are native mil and outerDiameter must exceed holeSize. blindViaRuleName is required only for blind_buried. Success requires the new via in pcb.listVias read-back.
 
 ### Input Parameters
 
-| Parameter                   | Type                | Required | Description                                                                           |
-| --------------------------- | ------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `x`                         | `number`            | Yes      |                                                                                       |
-| `y`                         | `number`            | Yes      |                                                                                       |
-| `outerDiameter`             | `number`            | Yes      |                                                                                       |
-| `holeSize`                  | `number`            | Yes      |                                                                                       |
-| `netName`                   | `string (optional)` | No       |                                                                                       |
-| `confirmWrite`              | `'true'`            | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                                             | Required | Description                                                                           |
+| --------------------------- | ------------------------------------------------ | -------- | ------------------------------------------------------------------------------------- |
+| `x`                         | `number`                                         | Yes      | Via centre X in native PCB mil.                                                       |
+| `y`                         | `number`                                         | Yes      | Via centre Y in native PCB mil.                                                       |
+| `outerDiameter`             | `number`                                         | Yes      | Via outer diameter in native PCB mil; must exceed holeSize.                           |
+| `holeSize`                  | `number`                                         | Yes      | Drill hole diameter in native PCB mil.                                                |
+| `netName`                   | `string`                                         | Yes      | Net name; empty string means no net.                                                  |
+| `viaType`                   | `'through'` \| `'blind_buried'` \| `'stitching'` | Yes      | EPCB_PrimitiveViaType: through=0, blind_buried=1, stitching=2.                        |
+| `blindViaRuleName`          | `string (optional)`                              | No       | Blind/buried via design rule name (start and end layers); only for blind_buried.      |
+| `confirmWrite`              | `'true'`                                         | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
+| `expectedPcbUuid`           | `string (optional)`                              | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
+| `expectedSchematicPageUuid` | `string (optional)`                              | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
 
 ### Output Format
 
@@ -1900,6 +2649,8 @@ Returns a JSON object matching the schema:
 {
   success: boolean;
   primitiveId: string(optional);
+  verified: boolean(optional);
+  readBack: object(optional);
   error: string(optional);
   targetDocument: object(optional);
 }
@@ -2010,6 +2761,48 @@ Returns a JSON object matching the schema:
 
 ---
 
+## `easyeda_pcb_clear_routing`
+
+**Profile:** `full` | **Risk Level:** `high`
+
+> Preview or apply removal of all routed tracks and vias on the focused PCB. Apply needs confirmWrite and acknowledgeRoutingLoss, and compares track and via totals before and after. Only the all scope is exposed; routing is not recoverable here.
+
+### Input Parameters
+
+| Parameter                   | Type                     | Required | Description                                                                                |
+| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.          |
+| `scope`                     | `'all'`                  | Yes      | Only all is exposed: the native net and connection scopes act on a prior editor selection. |
+| `acknowledgeRoutingLoss`    | `'true' (optional)`      | No       | Must be true for mode=apply: all routed tracks and vias may be removed.                    |
+| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true to allow mode=apply.                                      |
+| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.         |
+| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.      |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  plan: object[];
+  preflight: object;
+  targetDocument: object (optional);
+}
+```
+
+**Output field semantics:**
+
+- `plan`: Ordered native calls this request maps to (placeholders for dependent values).
+
+---
+
 ## `easyeda_pcb_components`
 
 **Profile:** `core` | **Risk Level:** `low`
@@ -2104,7 +2897,7 @@ Returns a JSON object matching the schema:
 
 **Profile:** `full` | **Risk Level:** `high`
 
-> Delete components, tracks, vias, or other PCB primitives by ID. Checks each id against every deletable PCB class instead of assuming component, since PCB_PrimitiveComponent.delete() reports success for ids it does not own without deleting them.
+> Delete components, tracks, vias, or other PCB primitives by ID. Each id is routed to the PCB class that owns it and counts as deleted only when the native delete returns true and a fresh id list no longer contains it.
 
 ### Input Parameters
 
@@ -2159,6 +2952,58 @@ Returns a JSON object matching the schema:
   error: string(optional);
 }
 ```
+
+---
+
+## `easyeda_pcb_fanout`
+
+**Profile:** `full` | **Risk Level:** `high`
+
+> Preview or apply batch fanout of vias and stubs for listed PCB components. The native call only acknowledges a job, so read-back compares track and via totals. Apply needs confirmWrite; Remove deletes fanout copper.
+
+### Input Parameters
+
+| Parameter                   | Type                                                                                                                                                                                        | Required | Description                                                                           |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
+| `mode`                      | `'preview'` \| `'apply'`                                                                                                                                                                    | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
+| `componentIds`              | `string[]`                                                                                                                                                                                  | Yes      | PCB component primitive ids from the PCB component list.                              |
+| `fanoutType`                | `'BGA'` \| `'ViaInPad'` \| `'Top'` \| `'Bottom'` \| `'Left'` \| `'Right'` \| `'UpperLeft'` \| `'LowerLeft'` \| `'UpperRight'` \| `'LowerRight'` \| `'Outward'` \| `'Inward'` \| `'OutOrIn'` | Yes      |                                                                                       |
+| `operationType`             | `'Add'` \| `'Remove' (optional)`                                                                                                                                                            | No       | Native default is Add.                                                                |
+| `bgaFanoutDirect`           | `'45'` \| `'90' (optional)`                                                                                                                                                                 | No       |                                                                                       |
+| `viaPadSpacingType`         | `'PadCenter'` \| `'Custom' (optional)`                                                                                                                                                      | No       |                                                                                       |
+| `viaPadSpacing`             | `number (optional)`                                                                                                                                                                         | No       | Native units; for Custom spacing.                                                     |
+| `minChannelSpace`           | `number (optional)`                                                                                                                                                                         | No       |                                                                                       |
+| `includeNoNet`              | `boolean (optional)`                                                                                                                                                                        | No       |                                                                                       |
+| `fanoutOuter2Rows`          | `boolean (optional)`                                                                                                                                                                        | No       |                                                                                       |
+| `ignoreDRC`                 | `boolean (optional)`                                                                                                                                                                        | No       |                                                                                       |
+| `track`                     | `object (optional)`                                                                                                                                                                         | No       |                                                                                       |
+| `via`                       | `object (optional)`                                                                                                                                                                         | No       |                                                                                       |
+| `confirmWrite`              | `'true' (optional)`                                                                                                                                                                         | No       | Must be the literal boolean true to allow mode=apply.                                 |
+| `expectedPcbUuid`           | `string (optional)`                                                                                                                                                                         | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
+| `expectedSchematicPageUuid` | `string (optional)`                                                                                                                                                                         | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  plan: object[];
+  preflight: object;
+  targetDocument: object (optional);
+}
+```
+
+**Output field semantics:**
+
+- `plan`: Ordered native calls this request maps to (placeholders for dependent values).
 
 ---
 
@@ -2236,6 +3081,8 @@ Returns a JSON object matching the schema:
   placements: object[];
   operations: object[];
   apply_results: object[] (optional);
+  write_outcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown' (optional);
+  compensation: object[] (optional);
   issues: object[];
   floorplan_notes: string[];
   summary: string;
@@ -2331,6 +3178,141 @@ Returns a JSON object matching the schema:
 
 ---
 
+## `easyeda_pcb_manage_differential_pair`
+
+**Profile:** `full` | **Risk Level:** `medium`
+
+> Preview or apply create, delete, rename or set_nets on a PCB differential pair. Net names are checked against the board first. Apply needs confirmWrite and compares the pair list afterwards.
+
+### Input Parameters
+
+| Parameter                   | Type                                                   | Required | Description                                                                           |
+| --------------------------- | ------------------------------------------------------ | -------- | ------------------------------------------------------------------------------------- |
+| `mode`                      | `'preview'` \| `'apply'`                               | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
+| `action`                    | `'create'` \| `'delete'` \| `'rename'` \| `'set_nets'` | Yes      |                                                                                       |
+| `name`                      | `string`                                               | Yes      |                                                                                       |
+| `newName`                   | `string (optional)`                                    | No       | Required for rename.                                                                  |
+| `positiveNet`               | `string (optional)`                                    | No       |                                                                                       |
+| `negativeNet`               | `string (optional)`                                    | No       |                                                                                       |
+| `confirmWrite`              | `'true' (optional)`                                    | No       | Must be the literal boolean true to allow mode=apply.                                 |
+| `expectedPcbUuid`           | `string (optional)`                                    | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
+| `expectedSchematicPageUuid` | `string (optional)`                                    | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  plan: object[];
+  preflight: object;
+  targetDocument: object (optional);
+}
+```
+
+**Output field semantics:**
+
+- `plan`: Ordered native calls this request maps to (placeholders for dependent values).
+
+---
+
+## `easyeda_pcb_manage_equal_length_group`
+
+**Profile:** `full` | **Risk Level:** `medium`
+
+> Preview or apply create, delete, rename, add_nets or remove_nets on a PCB equal-length net group. Net names are checked against the board first. Apply needs confirmWrite and compares the group list afterwards.
+
+### Input Parameters
+
+| Parameter                   | Type                                                                      | Required | Description                                                                           |
+| --------------------------- | ------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
+| `mode`                      | `'preview'` \| `'apply'`                                                  | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
+| `action`                    | `'create'` \| `'delete'` \| `'rename'` \| `'add_nets'` \| `'remove_nets'` | Yes      |                                                                                       |
+| `name`                      | `string`                                                                  | Yes      | Existing group name (new name for create).                                            |
+| `newName`                   | `string (optional)`                                                       | No       | Required for rename.                                                                  |
+| `nets`                      | `string[] (optional)`                                                     | No       | Net names: members for create, nets to add or remove otherwise.                       |
+| `color`                     | `object` \| `null (optional)`                                             | No       | Display color for create; omitted means no color.                                     |
+| `confirmWrite`              | `'true' (optional)`                                                       | No       | Must be the literal boolean true to allow mode=apply.                                 |
+| `expectedPcbUuid`           | `string (optional)`                                                       | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
+| `expectedSchematicPageUuid` | `string (optional)`                                                       | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  plan: object[];
+  preflight: object;
+  targetDocument: object (optional);
+}
+```
+
+**Output field semantics:**
+
+- `plan`: Ordered native calls this request maps to (placeholders for dependent values).
+
+---
+
+## `easyeda_pcb_manage_net_class`
+
+**Profile:** `full` | **Risk Level:** `medium`
+
+> Preview or apply create, delete, rename, add_nets or remove_nets on a PCB net class. Net names are checked against the board first. Apply needs confirmWrite and compares the net class list afterwards.
+
+### Input Parameters
+
+| Parameter                   | Type                                                                      | Required | Description                                                                           |
+| --------------------------- | ------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
+| `mode`                      | `'preview'` \| `'apply'`                                                  | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
+| `action`                    | `'create'` \| `'delete'` \| `'rename'` \| `'add_nets'` \| `'remove_nets'` | Yes      |                                                                                       |
+| `name`                      | `string`                                                                  | Yes      | Existing group name (new name for create).                                            |
+| `newName`                   | `string (optional)`                                                       | No       | Required for rename.                                                                  |
+| `nets`                      | `string[] (optional)`                                                     | No       | Net names: members for create, nets to add or remove otherwise.                       |
+| `color`                     | `object` \| `null (optional)`                                             | No       | Display color for create; omitted means no color.                                     |
+| `confirmWrite`              | `'true' (optional)`                                                       | No       | Must be the literal boolean true to allow mode=apply.                                 |
+| `expectedPcbUuid`           | `string (optional)`                                                       | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
+| `expectedSchematicPageUuid` | `string (optional)`                                                       | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  plan: object[];
+  preflight: object;
+  targetDocument: object (optional);
+}
+```
+
+**Output field semantics:**
+
+- `plan`: Ordered native calls this request maps to (placeholders for dependent values).
+
+---
+
 ## `easyeda_pcb_modify_component`
 
 **Profile:** `full` | **Risk Level:** `medium`
@@ -2421,20 +3403,22 @@ Returns a JSON object matching the schema:
 
 **Profile:** `full` | **Risk Level:** `high`
 
-> Direct PCB component creation is unavailable because the verified EasyEDA runtime does not complete PCB_PrimitiveComponent.create(). This tool fails closed. Place the part in the schematic, sync to PCB, confirm the native dialog, then reposition it with easyeda_pcb_modify_component.
+> Preview or place a library device or footprint on the active PCB (native mil, beta create API). Apply needs confirmWrite, lists parts before and after, and succeeds only for one new part at the requested x, y and layer. Create has hung on earlier runtimes: a timeout gets one read-back and an honest outcome.
 
 ### Input Parameters
 
-| Parameter                   | Type                | Required | Description                                                                           |
-| --------------------------- | ------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `footprint`                 | `string`            | Yes      |                                                                                       |
-| `x`                         | `number`            | Yes      |                                                                                       |
-| `y`                         | `number`            | Yes      |                                                                                       |
-| `rotation`                  | `number`            | Yes      |                                                                                       |
-| `layer`                     | `number`            | Yes      |                                                                                       |
-| `confirmWrite`              | `'true'`            | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                     | Required | Description                                                                            |
+| --------------------------- | ------------------------ | -------- | -------------------------------------------------------------------------------------- |
+| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview returns the native plan without any bridge write; apply writes and reads back. |
+| `component`                 | `object (optional)`      | No       | Library item to place: libraryUuid plus the device or footprint uuid.                  |
+| `footprint`                 | `string (optional)`      | No       | Legacy v2 field; always rejected. Use component instead.                               |
+| `layer`                     | `'1'` \| `'2'`           | Yes      | Component side: TOP=1, BOTTOM=2.                                                       |
+| `x`                         | `number`                 | Yes      | Placement X in native PCB mil (1 mil = 0.0254 mm).                                     |
+| `y`                         | `number`                 | Yes      | Placement Y in native PCB mil (1 mil = 0.0254 mm).                                     |
+| `rotation`                  | `number`                 | Yes      | Rotation in degrees.                                                                   |
+| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true when mode is apply.                                   |
+| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.     |
+| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.  |
 
 ### Output Format
 
@@ -2443,10 +3427,20 @@ Returns a JSON object matching the schema:
 ```ts
 {
   success: boolean;
-  not_available: boolean(optional);
-  error: string(optional);
-  remediation: string(optional);
-  targetDocument: object(optional);
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown' | 'applied_unacknowledged';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  primitiveId: string (optional);
+  plan: object (optional);
+  libraryItem: object (optional);
+  not_available: boolean (optional);
+  error: string (optional);
+  remediation: string (optional);
+  targetDocument: object (optional);
 }
 ```
 
@@ -2491,6 +3485,8 @@ Returns a JSON object matching the schema:
   placements: object[];
   operations: object[];
   apply_results: object[] (optional);
+  write_outcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown' (optional);
+  compensation: object[] (optional);
   issues: object[];
   summary: string;
   error: string (optional);
@@ -2865,6 +3861,48 @@ Returns a JSON object matching the schema:
 
 ---
 
+## `easyeda_pcb_set_copper_layer_count`
+
+**Profile:** `full` | **Risk Level:** `high`
+
+> Preview or apply the PCB copper layer count (even, 2 to 32) via pro-api-types@0.4.33. Lowering the count can discard inner copper and needs allowReduction. Apply needs confirmWrite, then compares layer read-back.
+
+### Input Parameters
+
+| Parameter                   | Type                     | Required | Description                                                                           |
+| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------- |
+| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
+| `layerCount`                | `number`                 | Yes      | Target copper layer count: an even number from 2 to 32.                               |
+| `allowReduction`            | `boolean`                | Yes      | Must be true to lower the count; reducing can discard inner copper layers.            |
+| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true to allow mode=apply.                                 |
+| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
+| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  plan: object[];
+  preflight: object;
+  targetDocument: object (optional);
+}
+```
+
+**Output field semantics:**
+
+- `plan`: Ordered native calls this request maps to (placeholders for dependent values).
+
+---
+
 ## `easyeda_pcb_tracks`
 
 **Profile:** `core` | **Risk Level:** `low`
@@ -3211,6 +4249,48 @@ Returns a JSON object matching the schema:
 
 ---
 
+## `easyeda_project_create_document`
+
+**Profile:** `full` | **Risk Level:** `medium`
+
+> Preview or create a schematic, schematic page, PCB or board in the open project. Apply needs confirmWrite, checks referenced documents first, then lists project documents to confirm the new one. A timeout is reported as unknown and never retried.
+
+### Input Parameters
+
+| Parameter       | Type                                                          | Required | Description                                                                    |
+| --------------- | ------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------ |
+| `kind`          | `'schematic'` \| `'schematic_page'` \| `'pcb'` \| `'board'`   | Yes      | Document kind to create in the open project.                                   |
+| `boardName`     | `string (optional)`                                           | No       | Existing board that will own a new schematic or PCB. Omit for a free document. |
+| `schematicUuid` | `string (optional)`                                           | No       | Schematic entity UUID (not a page UUID): parent of a new page or board link.   |
+| `pcbUuid`       | `string (optional)`                                           | No       | Existing PCB UUID to link to a board.                                          |
+| `mode`          | `'preview'` \| `'apply'`                                      | Yes      | preview makes no bridge call; apply writes and requires confirmWrite=true.     |
+| `confirmWrite`  | `boolean (optional)`                                          | No       | Must be true for mode=apply.                                                   |
+| `writeMode`     | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |                                                                                |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  success: boolean;
+  status: 'preview' | 'applied' | 'unverified' | 'rejected' | 'not_applied' | 'unknown';
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  kind: 'schematic' | 'schematic_page' | 'pcb' | 'board';
+  errorCode: string (optional);
+  created: object (optional);
+  hint: string (optional);
+}
+```
+
+---
+
 ## `easyeda_project_get_transaction_status`
 
 **Profile:** `core` | **Risk Level:** `low`
@@ -3437,6 +4517,51 @@ Returns a JSON object matching the schema:
 {
   passed: boolean;
   checks: object[];
+}
+```
+
+---
+
+## `easyeda_schematic_add_bus`
+
+**Profile:** `full` | **Risk Level:** `medium`
+
+> Preview or add a named bus polyline to the focused schematic page. Segments must be horizontal or vertical and coordinates pass through unconverted. Apply needs confirmWrite and reads the buses back to confirm the new id and name.
+
+### Input Parameters
+
+| Parameter                   | Type                                                          | Required | Description                                                                        |
+| --------------------------- | ------------------------------------------------------------- | -------- | ---------------------------------------------------------------------------------- |
+| `busName`                   | `string`                                                      | Yes      | Bus name, for example DATA[0..7].                                                  |
+| `points`                    | `object[]`                                                    | Yes      | Connected polyline vertices; each segment must be horizontal or vertical.          |
+| `color`                     | `string (optional)`                                           | No       | Hex color such as #FF0000. Omit for the default.                                   |
+| `lineWidth`                 | `number (optional)`                                           | No       |                                                                                    |
+| `expectedSchematicPageUuid` | `string (optional)`                                           | No       | Expected focused schematic page UUID; the write is refused on any other page.      |
+| `mode`                      | `'preview'` \| `'apply'`                                      | Yes      | preview makes no bridge call; apply writes and requires confirmWrite=true.         |
+| `confirmWrite`              | `boolean (optional)`                                          | No       | Must be true for mode=apply.                                                       |
+| `writeMode`                 | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |                                                                                    |
+| `expectedPcbUuid`           | `string (optional)`                                           | No       | Expected focused PCB document UUID; reject a different focused PCB before a write. |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  success: boolean;
+  status: 'preview' | 'applied' | 'unverified' | 'rejected' | 'not_applied' | 'unknown';
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  errorCode: string (optional);
+  busName: string;
+  primitiveId: string (optional);
+  hint: string (optional);
+  targetDocument: object (optional);
 }
 ```
 
