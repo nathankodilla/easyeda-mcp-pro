@@ -7,6 +7,14 @@ import { getLogger } from '../utils/logger.js';
 import { EasyedaApiMethodSchema } from './types.js';
 import { isAllowedApiPath, withClassNameVariants } from './api-path-policy.js';
 import {
+  CDP_API_PAGE_HELPERS,
+  assertCdpApiArguments,
+  assertCdpApiPathSupported,
+  cdpBinaryResultBudget,
+  cdpRequestInvalid,
+  clampCdpApiResultDepth,
+} from './cdp-api-contract.js';
+import {
   BRIDGE_CONTRACT_VERSION,
   SUPPORTED_PROTOCOL_VERSIONS,
   type BridgeHello,
@@ -187,11 +195,6 @@ function unwrapCdpSheetResult(value: unknown): unknown {
 
 /** Dotted identifiers only: the path is embedded in a page expression. */
 const API_PATH_RE = /^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)+$/;
-
-/** Refused before Runtime.evaluate: nothing reached EasyEDA (a not-sent code). */
-function cdpRequestInvalid(message: string): Error {
-  return Object.assign(new Error(message), { code: 'BRIDGE_REQUEST_INVALID' });
-}
 
 interface CdpDocumentGuard {
   uuid: string;
@@ -673,7 +676,11 @@ export class CdpBridgeManager extends EventEmitter {
    * the `{ path, resolvedPath, result }` envelope callNative reads. The focused-document guard
    * (expectedPcbUuid / expectedSchematicPageUuid / expectedProjectUuid) is enforced in the
    * page before the native call. Invalid requests are refused before anything is sent with
-   * code BRIDGE_REQUEST_INVALID, so writes classify them as not attempted.
+   * code BRIDGE_REQUEST_INVALID, so writes classify them as not attempted. Arguments and
+   * results follow the extension's contract (cdp-api-contract.ts): `$polygon` /
+   * `$complexPolygon` tags are materialized with PCB_MathPolygon, `$file` is refused before
+   * sending, primitives are normalized with their `getState_*` state, and Blob/File results
+   * return as a budgeted base64 `$file`.
    */
   private apiCallExpression(params: unknown): string {
     const record = (params && typeof params === 'object' ? params : {}) as Record<string, unknown>;
@@ -681,6 +688,7 @@ export class CdpBridgeManager extends EventEmitter {
     if (typeof target !== 'string' || !target) {
       throw cdpRequestInvalid('api.call requires path (or legacy method/name).');
     }
+    assertCdpApiPathSupported(target);
     if (!API_PATH_RE.test(target)) {
       throw cdpRequestInvalid(`api.call path is not a dotted API identifier: ${target}`);
     }
@@ -693,7 +701,18 @@ export class CdpBridgeManager extends EventEmitter {
     }
     const args = record.args ?? record.params ?? [];
     if (!Array.isArray(args)) throw cdpRequestInvalid('api.call args must be an array.');
+    assertCdpApiArguments(args);
     const guard = cdpDocumentGuard(record, target);
+    const resultOptions = {
+      depth: clampCdpApiResultDepth(record.maxDepth),
+      includeMethods: record.includeMethods === true,
+      binaryBudget: cdpBinaryResultBudget(this.config.BRIDGE_MAX_PAYLOAD_SIZE),
+      fallbackName: `${target.split('.')[1]}.bin`,
+    };
+    const polygonBuilders = {
+      $polygon: withClassNameVariants(['PCB_MathPolygon.createPolygon']),
+      $complexPolygon: withClassNameVariants(['PCB_MathPolygon.createComplexPolygon']),
+    };
     return `(async () => {
       const roots = [];
       try { if (typeof eda !== 'undefined' && eda) roots.push(['eda', eda]); } catch {}
@@ -728,8 +747,21 @@ export class CdpBridgeManager extends EventEmitter {
       const path = ${JSON.stringify(target)};
       const found = resolve(${JSON.stringify(withClassNameVariants([target]))});
       if (!found) return refuse('METHOD_NOT_FOUND', 'No EasyEDA API implementation found for ' + path);
-      const result = await found.fn.apply(found.owner, ${JSON.stringify(args)});
-      return { path, resolvedPath: found.resolvedPath, result };
+      ${CDP_API_PAGE_HELPERS}
+      const options = ${JSON.stringify(resultOptions)};
+      try {
+        // JSON.parse keeps a "__proto__" key as data instead of a prototype assignment.
+        const args = await materializeArg(JSON.parse(${JSON.stringify(JSON.stringify(args))}), ${JSON.stringify(polygonBuilders)});
+        const raw = await found.fn.apply(found.owner, args);
+        // Blob/File results would serialise to {}; return them as a budgeted base64 $file.
+        const result = isBlobLike(raw)
+          ? { $file: await binaryResult(raw, options.fallbackName, options.binaryBudget) }
+          : normalizeResult(raw, options.depth, options.includeMethods);
+        return { path, resolvedPath: found.resolvedPath, result };
+      } catch (error) {
+        if (error && typeof error === 'object' && error.__easyedaBridgeError) return error;
+        throw error;
+      }
     })()`;
   }
 
