@@ -657,7 +657,14 @@ function copperUnchanged(r: Record<string, unknown>, results: Record<string, unk
   );
 }
 
+const NATIVE_REBUILD_TIMEOUT_HINT =
+  'Native rebuild timed out and may still be running; outcome unknown. Inspect copper before any retry.';
+
 function rebuildErrors(r: Record<string, unknown>, accepted: boolean): string[] {
+  if (r.nativeStatus === 'timeout') {
+    const text = typeof r.error === 'string' ? `Native rebuild error: ${r.error}` : undefined;
+    return [...(text ? [text] : []), NATIVE_REBUILD_TIMEOUT_HINT];
+  }
   if (typeof r.error === 'string') return [`Native rebuild error: ${r.error}`];
   if (!accepted) return ['Native rebuild returned no Poured array; acceptance is unproven.'];
   return [];
@@ -667,13 +674,14 @@ function rebuildErrors(r: Record<string, unknown>, accepted: boolean): string[] 
  * applied/verified only for an accepted native return with a readable post-state. A
  * rejected native call is not_applied only when the read post-state equals the pre-state;
  * otherwise (or when unreadable) unknown. Existing fill is never reported as rebuilt then.
+ * A native timeout is always unknown: the rebuild may still be running after the read-back.
  */
 function rebuildOutcome(
   r: Record<string, unknown>,
   results: Record<string, unknown>[],
   accepted: boolean,
 ): WriteOutcome {
-  if (r.complete !== true) return 'unknown';
+  if (r.complete !== true || r.nativeStatus === 'timeout') return 'unknown';
   if (accepted) return 'applied';
   return copperUnchanged(r, results) ? 'not_applied' : 'unknown';
 }

@@ -289,7 +289,11 @@ describe('pcb.addPour verification and rollback', () => {
     const result = (await world.operations.addPour(PARAMS)) as PourResult;
     expect(world.pour.delete).toHaveBeenCalledWith(['p-new1']);
     expect(result.outcome).toBe('rolled_back');
-    expect(result.rollbackReadBack).toEqual({ pourAbsent: true, layerCopperMatchesBaseline: true });
+    expect(result.rollbackReadBack).toEqual({
+      pourAbsent: true,
+      baselineIntact: true,
+      layerCopperMatchesBaseline: true,
+    });
   });
 
   it('reports a partial rollback and latches when rollbackCommandGroup returns false', async () => {
@@ -600,5 +604,141 @@ describe('pcb.addPour attribution by pourName nonce (F6)', () => {
     const result = (await world.operations.addPour(PARAMS)) as PourResult;
     expect(result.outcome).toBe('created_filled');
     expect(result.pourId).toBe('p-new1');
+  });
+});
+
+describe('pcb.addPour / pcb.rebuildPours target continuity and timeouts (r3)', () => {
+  const PINNED = { ...PARAMS, expectedPcbUuid: 'pcb-A', expectedProjectUuid: 'prj-1' };
+  const timeout = () => Object.assign(new Error('native call timed out'), { code: 'TIMEOUT' });
+
+  function addFocus(classes: Record<string, unknown>) {
+    const focus = { pcb: 'pcb-A' };
+    classes.DMT_Project = { getCurrentProjectInfo: async () => ({ uuid: 'prj-1' }) };
+    classes.DMT_SelectControl = {
+      getCurrentDocumentInfo: async () => ({
+        uuid: focus.pcb,
+        parentProjectUuid: 'prj-1',
+        documentType: 3,
+      }),
+    };
+    return focus;
+  }
+
+  it('refuses before any write when focus switches during preflight reads', async () => {
+    const latch = createCopperWriteLatch();
+    const world = makeWorld({ latch });
+    const focus = addFocus(world.classes);
+    (
+      world.classes.PCB_Net as { getAllNetsName: ReturnType<typeof vi.fn> }
+    ).getAllNetsName.mockImplementationOnce(async () => {
+      focus.pcb = 'pcb-B';
+      return ['GND'];
+    });
+    await expect(world.operations.addPour(PINNED)).rejects.toMatchObject({
+      code: 'TARGET_DOCUMENT_MISMATCH',
+    });
+    expect(world.document.beginCommandGroup).not.toHaveBeenCalled();
+    expect(world.pour.create).not.toHaveBeenCalled();
+    expect(latch.requiresReconciliation).toBe(false);
+  });
+
+  it('stops after create on a focus switch: no rebuild, commit, rollback or delete', async () => {
+    const latch = createCopperWriteLatch();
+    const world = makeWorld({ latch });
+    const focus = addFocus(world.classes);
+    const create = world.pour.create as ReturnType<typeof vi.fn>;
+    const original = create.getMockImplementation()!;
+    create.mockImplementationOnce(async (...args: unknown[]) => {
+      const created = await original(...args);
+      focus.pcb = 'pcb-B';
+      return created;
+    });
+    const result = (await world.operations.addPour(PINNED)) as PourResult;
+    expect(result.outcome).toBe('unknown');
+    expect(result.commandGroup.state).toBe('dangling');
+    expect(result.errors.join(' ')).toContain('focused PCB changed');
+    expect(world.pour.rebuildCopperRegions).not.toHaveBeenCalled();
+    expect(world.document.commitCommandGroup).not.toHaveBeenCalled();
+    expect(world.document.rollbackCommandGroup).not.toHaveBeenCalled();
+    expect(world.pour.delete).not.toHaveBeenCalled();
+    expect(latch.requiresReconciliation).toBe(true);
+  });
+
+  it('keeps a pinned pour create working while focus holds', async () => {
+    const world = makeWorld();
+    addFocus(world.classes);
+    const result = (await world.operations.addPour(PINNED)) as PourResult;
+    expect(result.outcome).toBe('created_filled');
+  });
+
+  it('keeps a create timeout unknown with unchanged inventory and no rollback', async () => {
+    const latch = createCopperWriteLatch();
+    const world = makeWorld({ latch });
+    (world.pour.create as ReturnType<typeof vi.fn>).mockRejectedValueOnce(timeout());
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.outcome).toBe('unknown');
+    expect(result.commandGroup.state).toBe('dangling');
+    expect(result.errors.join(' ')).toContain('timed out');
+    expect(world.document.rollbackCommandGroup).not.toHaveBeenCalled();
+    expect(world.pour.getAllPrimitiveId).toHaveBeenCalledTimes(2);
+    expect(latch.requiresReconciliation).toBe(true);
+  });
+
+  it('does not fall back to a layer rebuild or roll back after a timed-out id rebuild', async () => {
+    const latch = createCopperWriteLatch();
+    const world = makeWorld({ latch, rebuildByLayer: true, fill: 'layer' });
+    (world.pour.rebuildCopperRegions as ReturnType<typeof vi.fn>).mockRejectedValueOnce(timeout());
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.outcome).toBe('unknown');
+    expect(result.rebuild).toEqual([
+      expect.objectContaining({ strategy: 'ids', timedOut: true, fillCount: 0 }),
+    ]);
+    expect(world.pour.rebuildCopperRegionsByLayer).not.toHaveBeenCalled();
+    expect(world.document.rollbackCommandGroup).not.toHaveBeenCalled();
+    expect(world.pour.delete).not.toHaveBeenCalled();
+    expect(latch.requiresReconciliation).toBe(true);
+  });
+
+  it('reports partial, not compensated, when a baseline pour disappeared during rollback', async () => {
+    const world = makeWorld({ commandGroup: false, fill: 'never' });
+    const remove = world.pour.delete as ReturnType<typeof vi.fn>;
+    const original = remove.getMockImplementation()!;
+    remove.mockImplementationOnce(async (ids: string[]) => original([...ids, 'p-old']));
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.rollbackReadBack).toMatchObject({ pourAbsent: true, baselineIntact: false });
+    expect(result.rollback).toBe('partial');
+    expect(result.outcome).toBe('unknown');
+  });
+
+  it('classifies a class-level rebuild timeout and keeps the latch', async () => {
+    const latch = createCopperWriteLatch();
+    const world = makeWorld({ latch });
+    (world.pour.rebuildCopperRegions as ReturnType<typeof vi.fn>).mockRejectedValueOnce(timeout());
+    const result = (await world.operations.rebuildPours({
+      strategy: 'ids',
+      pourIds: ['p-old'],
+    })) as PourResult;
+    expect(result).toMatchObject({ nativeStatus: 'timeout', complete: true });
+    expect(result.results[0].status).toBe('unverified');
+    expect(latch.requiresReconciliation).toBe(true);
+  });
+
+  it('does not read back or release the latch when focus switches during a class rebuild', async () => {
+    const latch = createCopperWriteLatch();
+    const world = makeWorld({ latch });
+    const focus = addFocus(world.classes);
+    (world.pour.rebuildCopperRegions as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      async () => {
+        focus.pcb = 'pcb-B';
+        return [];
+      },
+    );
+    const result = (await world.operations.rebuildPours({
+      strategy: 'ids',
+      pourIds: ['p-old'],
+      expectedPcbUuid: 'pcb-A',
+    })) as PourResult;
+    expect(result).toMatchObject({ complete: false, focusChanged: true });
+    expect(latch.requiresReconciliation).toBe(true);
   });
 });
