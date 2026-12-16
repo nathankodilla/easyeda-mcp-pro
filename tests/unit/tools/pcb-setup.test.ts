@@ -6,6 +6,11 @@ import {
   type StepRun,
 } from '../../../src/tools/L1_pcb_setup.js';
 import type { ToolContext } from '../../../src/tools/types.js';
+import {
+  getOpenGroup,
+  recordBegin,
+  resetPcbCommandGroupsForTests,
+} from '../../../src/tools/pcb-command-group.js';
 
 type Json = Record<string, unknown>;
 type Fault = 'timeout' | 'unavailable' | 'false' | 'noop' | 'not_connected' | 'throw';
@@ -42,6 +47,10 @@ class FakeBoard {
   calls: Array<{ path: string; args: unknown[]; timeoutMs?: number }> = [];
   pairsAsRecord = false;
   nextCustomId = 71;
+  /** When set, addCustomLayer returns this without creating a layer (stale/malformed id). */
+  addCustomLayerResult?: unknown;
+  /** Test hook run after every native write (e.g. corrupt the layer list). */
+  afterWrite?: (path: string) => void;
   /** Focused EasyEDA document (3 = PCB, 4 = footprint editor, 1 = schematic page). */
   focus: { uuid: string; documentType: number } = { uuid: 'pcb-setup', documentType: 3 };
   focusReads = 0;
@@ -159,6 +168,7 @@ class FakeBoard {
     const table: Record<string, () => unknown> = {
       'PCB_Layer.setTheNumberOfCopperLayers': () => this.setCopper(first as number),
       'PCB_Layer.addCustomLayer': () => {
+        if (this.addCustomLayerResult !== undefined) return this.addCustomLayerResult;
         const id = this.nextCustomId++;
         this.layers.push({ id, name: `Custom${id}`, type: 'CUSTOM', layerStatus: 1 });
         return id;
@@ -235,7 +245,9 @@ class FakeBoard {
     const fault = this.faults.get(path);
     if (fault === 'noop') return { result: true };
     if (fault === 'false') return { result: false };
-    return { result: this.mutating(path, args) };
+    const result = this.mutating(path, args);
+    this.afterWrite?.(path);
+    return { result };
   }
 
   bridge(method: string, params: Json, opts?: { timeoutMs?: number }): unknown {
@@ -292,6 +304,8 @@ describe('PCB setup tools', () => {
   const apply = { mode: 'apply', confirmWrite: true };
 
   beforeEach(() => {
+    // An unknown verdict leaves a session-scoped ungrouped-write dangling marker.
+    resetPcbCommandGroupsForTests();
     registry = new ToolRegistry();
     registerPcbSetupTools(registry);
     board = new FakeBoard();
@@ -431,12 +445,12 @@ describe('PCB setup tools', () => {
       });
     });
 
-    it('falls back to the layer list when the native counter returns garbage', async () => {
+    it('refuses a malformed native counter reply instead of falling back (codex-r6 #18)', async () => {
       board.nativeCopperCount = 0;
-      const out = await run(name, { layerCount: 4 });
-      expect(out.readBack).toMatchObject({
-        before: { copperLayerCount: 2, copperLayerCountSource: 'getAllLayers' },
-      });
+      const out = await run(name, { ...apply, layerCount: 4 });
+      expect(out).toMatchObject({ writeOutcome: 'not_attempted', verified: false });
+      expect((out.errors as string[])[0]).toContain('NATIVE_RESULT_INVALID');
+      expect(board.writes()).toEqual([]);
     });
 
     it('rejects a no-op change', async () => {
@@ -1263,6 +1277,123 @@ describe('PCB setup tools', () => {
       expect(out).toMatchObject({ writeOutcome: 'not_attempted' });
       expect((out.errors as string[])[0]).toContain('NATIVE_RESULT_INVALID');
       expect(board.writes()).toEqual([]);
+    });
+  });
+  describe('codex-r6 #8: a stale or malformed custom layer id is never renamed', () => {
+    const name = 'easyeda_pcb_add_custom_layer';
+
+    beforeEach(() => {
+      board.layers.push({ id: 71, name: 'old', type: 'CUSTOM', layerStatus: 1 });
+      board.nextCustomId = 72;
+    });
+
+    it('stops before modifyLayer when addCustomLayer returns a baseline id', async () => {
+      board.addCustomLayerResult = 71;
+      const out = await run(name, { ...apply, name: 'New' });
+      expect(board.writes()).toEqual(['PCB_Layer.addCustomLayer']);
+      expect(board.layers.find((l) => l.id === 71)?.name).toBe('old');
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect((out.errors as string[])[0]).toContain('WRITE_STOPPED');
+      expect((out.errors as string[])[0]).toContain('CREATE_NOT_FRESH');
+    });
+
+    it.each([5, 72.5, 'x', null])('stops before modifyLayer on a malformed id %s', async (id) => {
+      board.addCustomLayerResult = id;
+      const out = await run(name, { ...apply, name: 'New' });
+      expect(board.writes()).toEqual(['PCB_Layer.addCustomLayer']);
+      expect(out.writeOutcome).not.toBe('applied');
+      expect(out.verified).toBe(false);
+    });
+
+    it('requires the new layer to read back before the rename', async () => {
+      board.addCustomLayerResult = 72; // fresh, well-formed, but no layer was created
+      const out = await run(name, { ...apply, name: 'New' });
+      expect(board.writes()).toEqual(['PCB_Layer.addCustomLayer']);
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect((out.errors as string[])[0]).toContain('CREATED_LAYER_UNREADABLE');
+    });
+
+    it('a timed-out pre-rename layer read stops with one diagnostic read', async () => {
+      board.afterWrite = () => board.faults.set('PCB_Layer.getAllLayers', 'timeout');
+      const out = await run(name, { ...apply, name: 'New' });
+      expect(board.writes()).toEqual(['PCB_Layer.addCustomLayer']);
+      const addAt = board.calls.findIndex((c) => c.path === 'PCB_Layer.addCustomLayer');
+      expect(board.calls.slice(addAt + 1).map((c) => c.path)).toEqual([
+        'PCB_Layer.getAllLayers',
+        'PCB_Layer.getAllLayers',
+      ]);
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect((out.errors as string[])[0]).toContain('BRIDGE_TIMEOUT');
+    });
+
+    it('still renames a fresh layer that reads back', async () => {
+      const out = await run(name, { ...apply, name: 'New' });
+      expect(out).toMatchObject({ writeOutcome: 'applied', verified: true });
+      expect(board.layers.find((l) => l.id === 72)?.name).toBe('New');
+      expect(board.layers.find((l) => l.id === 71)?.name).toBe('old');
+    });
+  });
+
+  describe('codex-r6 #18: copper-layer count evidence', () => {
+    const name = 'easyeda_pcb_set_copper_layer_count';
+
+    it('refuses a null native count instead of falling back to the layer list', async () => {
+      board.nativeCopperCount = null as unknown as number;
+      board.afterWrite = () => board.layers.push(...board.layers.slice(0, 2));
+      const out = await run(name, { ...apply, layerCount: 4 });
+      expect(out).toMatchObject({ writeOutcome: 'not_attempted', verified: false });
+      expect(board.writes()).toEqual([]);
+    });
+
+    it('never verifies from a duplicated layer inventory in the fallback', async () => {
+      // Native counter absent (METHOD_NOT_FOUND): the layer list is the only evidence.
+      board.afterWrite = () => {
+        board.layers = board.layers.filter((l) => l.id < 15);
+        board.layers.push(...board.layers.filter((l) => l.id === 1 || l.id === 2));
+      };
+      const out = await run(name, { ...apply, layerCount: 4 });
+      expect(out.verified).toBe(false);
+      expect((out.errors as string[]).join(' ')).toContain('NATIVE_RESULT_INVALID');
+    });
+
+    it('rejects a layer list with a duplicate id before writing', async () => {
+      board.layers.push({ id: 1, name: 'Top again', type: 'SIGNAL', layerStatus: 1 });
+      const out = await run(name, { ...apply, layerCount: 4 });
+      expect(out).toMatchObject({ writeOutcome: 'not_attempted' });
+      expect(board.writes()).toEqual([]);
+    });
+  });
+
+  describe('codex-r6 #1: setup writes take the shared PCB writer admission', () => {
+    it('refuses (nothing sent) while another writer owns an internal group on the PCB', async () => {
+      recordBegin('pcb-setup', 'g-internal', 'other writer', 'internal');
+      const out = await run('easyeda_pcb_add_custom_layer', apply);
+      expect(out).toMatchObject({ writeOutcome: 'not_attempted', verified: false });
+      expect((out.errors as string[])[0]).toContain('COMMAND_GROUP_BUSY');
+      expect(board.writes()).toEqual([]);
+    });
+
+    it('leaves an ungrouped-write dangling marker after a timed-out write', async () => {
+      board.faults.set('PCB_Drc.createNetClass', 'timeout');
+      const out = await run('easyeda_pcb_manage_net_class', {
+        ...apply,
+        action: 'create',
+        name: 'HS',
+        nets: ['CLK'],
+      });
+      expect(out).toMatchObject({ writeOutcome: 'unknown' });
+      expect((out.errors as string[]).join(' ')).toContain('COMMAND_GROUP_DANGLING');
+      expect(getOpenGroup('pcb-setup')).toMatchObject({ owner: 'ungrouped-write' });
+      const next = await run('easyeda_pcb_add_custom_layer', apply);
+      expect(next).toMatchObject({ writeOutcome: 'not_attempted' });
+      expect(board.writes()).toEqual(['PCB_Drc.createNetClass']);
+    });
+
+    it('joins an open user group and leaves no marker on success', async () => {
+      recordBegin('pcb-setup', 'g-user', 'user batch', 'external');
+      const out = await run('easyeda_pcb_add_custom_layer', apply);
+      expect(out).toMatchObject({ writeOutcome: 'applied', verified: true });
+      expect(getOpenGroup('pcb-setup')).toMatchObject({ owner: 'external', state: 'open' });
     });
   });
 });

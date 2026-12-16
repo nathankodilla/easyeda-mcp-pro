@@ -8,6 +8,7 @@ import {
   checkNetGroupReadBack,
   countCopperLayers,
   countCopperTrackRows,
+  freshCustomLayerProblems,
   isCopperLayerId,
   normalizeCopperLayerCount,
   normalizeDiffPairs,
@@ -257,5 +258,43 @@ describe('fanout and routing helpers', () => {
         null,
       ]),
     ).toBe(5);
+  });
+});
+
+describe('codex-r6 #8/#18: layer and group inventory evidence', () => {
+  const top = { id: 1, name: 'Top', type: 'SIGNAL', layerStatus: 1 };
+  const bottom = { id: 2, name: 'Bottom', type: 'SIGNAL', layerStatus: 1 };
+
+  it('rejects duplicate, non-integer or status-less layer entries', () => {
+    expect(normalizeLayers([top, bottom])).toHaveLength(2);
+    expect(normalizeLayers([top, bottom, top, bottom])).toBeUndefined();
+    expect(normalizeLayers([{ ...top, id: 1.5 }])).toBeUndefined();
+    expect(normalizeLayers([{ id: 1, name: 'Top', type: 'SIGNAL' }])).toBeUndefined();
+  });
+
+  it('rejects blank or repeated group and pair names', () => {
+    expect(normalizeNetGroups([{ name: 'A', nets: [] }])).toHaveLength(1);
+    expect(
+      normalizeNetGroups([
+        { name: 'A', nets: [] },
+        { name: 'A', nets: ['X'] },
+      ]),
+    ).toBeUndefined();
+    expect(normalizeNetGroups([{ name: ' ', nets: [] }])).toBeUndefined();
+    const pair = { name: 'P', positiveNet: 'a', negativeNet: 'b' };
+    expect(normalizeDiffPairs([pair, pair])).toBeUndefined();
+  });
+
+  it('judges a returned custom layer id against the baseline before any read', () => {
+    const before = normalizeLayers([top, { id: 71, name: 'old', type: 'CUSTOM', layerStatus: 1 }])!;
+    expect(freshCustomLayerProblems(before, 71)[0]).toContain('already existed');
+    for (const bad of [5, 101, 72.5, '72', null, undefined]) {
+      expect(freshCustomLayerProblems(before, bad)[0]).toContain('not a custom layer id');
+    }
+    expect(freshCustomLayerProblems(before, 72)).toEqual([]);
+    expect(freshCustomLayerProblems(before, 72, before)[0]).toContain('not present');
+    const after = [...before, { id: 72, name: 'Custom72', type: 'CUSTOM', layerStatus: 1 }];
+    expect(freshCustomLayerProblems(before, 72, after)).toEqual([]);
+    expect(checkCustomLayerReadBack(before, after, 71, undefined)[0]).toContain('already existed');
   });
 });

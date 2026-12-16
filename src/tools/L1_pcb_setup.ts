@@ -14,6 +14,13 @@ import {
 } from './native-call.js';
 import { currentPcbProjectId } from './L1_pcb_primitives.js';
 import {
+  DANGLING_GROUP_HINT,
+  UNGROUPED_DANGLING_HINT,
+  admitPcbWriter,
+  isPcbCommandGroupError,
+  type PcbWriterAdmission,
+} from './pcb-command-group.js';
+import {
   isTargetDocumentError,
   pinTargetDocument,
   pinnedNativeOptions,
@@ -34,6 +41,7 @@ import {
   copperLayerState,
   countCopperTrackRows,
   customLayers,
+  freshCustomLayerProblems,
   normalizeDiffPairs,
   normalizeCopperLayerCount,
   normalizeLayers,
@@ -88,12 +96,18 @@ const confirmField = z
 /** The PCB every native call of one tool invocation is pinned to. */
 type PinTarget = Pick<PinnedTargetDocument, 'uuid' | 'documentType'>;
 
-interface SetupStep {
+interface SetupStep<S = unknown> {
   path: string;
   args: (previous: unknown[]) => unknown[];
   /** True when the native return value counts as acknowledged (false/undefined never does). */
   accept: (result: unknown) => boolean;
   timeoutMs?: number;
+  /**
+   * Optional check run before this step is dispatched (after the earlier steps were
+   * acknowledged). A returned problem, or any throw (a timeout stays typed), stops the run
+   * with nothing sent for this step: a dependent mutation never runs on unproven input.
+   */
+  gate?: (ctx: ToolContext, target: PinTarget, previous: unknown[], before: S) => Promise<string[]>;
 }
 
 interface SetupOp<S> {
@@ -109,13 +123,13 @@ interface SetupOp<S> {
   timeoutReadState?: (ctx: ToolContext, target: PinTarget) => Promise<S>;
   /** Problems detectable from the before-state. */
   preflight: (before: S) => string[];
-  steps: SetupStep[];
+  steps: SetupStep<S>[];
   /** Read-back mismatches between the request and the after-state (empty = verified). */
   check: (before: S, after: S, results: unknown[]) => string[];
   summarize: (state: S) => unknown;
 }
 
-function renderPlan(steps: readonly SetupStep[]): NativeStepPlan[] {
+function renderPlan<S>(steps: readonly SetupStep<S>[]): NativeStepPlan[] {
   return steps.map((step) => ({ path: step.path, args: step.args([]) }));
 }
 
@@ -159,16 +173,38 @@ function buildOutput(
 
 export interface StepRun {
   results: unknown[];
-  failure?: { index: number; kind: 'rejected' | 'threw'; error: unknown };
+  /** 'gated': the step's gate stopped the run before it was dispatched. */
+  failure?: { index: number; kind: 'rejected' | 'threw' | 'gated'; error: unknown };
 }
 
-async function executeSteps(
+/** The gate's verdict: undefined to proceed, otherwise the error that stopped the run. */
+async function runGate<S>(
   ctx: ToolContext,
-  steps: readonly SetupStep[],
+  step: SetupStep<S>,
   target: PinTarget,
+  results: unknown[],
+  before: S,
+): Promise<unknown> {
+  if (!step.gate) return undefined;
+  try {
+    const problems = await step.gate(ctx, target, results, before);
+    return problems.length > 0 ? problems.join(' ') : undefined;
+  } catch (error) {
+    return error;
+  }
+}
+
+async function executeSteps<S>(
+  ctx: ToolContext,
+  steps: readonly SetupStep<S>[],
+  target: PinTarget,
+  before: S,
 ): Promise<StepRun> {
   const results: unknown[] = [];
   for (const [index, step] of steps.entries()) {
+    const stopped = await runGate(ctx, step, target, results, before);
+    if (stopped !== undefined)
+      return { results, failure: { index, kind: 'gated', error: stopped } };
     try {
       const result = await callNative(
         ctx,
@@ -221,7 +257,8 @@ function readAfterRun<S>(
 ): Promise<ReadAfter<S>> {
   if (notSent(run)) return Promise.resolve({});
   const failure = run.failure;
-  if (failure?.kind !== 'threw' || !isBridgeTimeout(failure.error)) {
+  // A timed-out write or gate read stops all further multi-call reads.
+  if (failure === undefined || failure.kind === 'rejected' || !isBridgeTimeout(failure.error)) {
     return readAfter(ctx, op.readState, target);
   }
   return op.timeoutReadState
@@ -229,10 +266,17 @@ function readAfterRun<S>(
     : Promise.resolve({ error: SETUP_TIMEOUT_READ_SKIPPED });
 }
 
-function failureMessage(step: SetupStep, run: StepRun): string {
+function failureMessage<S>(step: SetupStep<S>, run: StepRun): string {
   const failure = run.failure;
   if (!failure) return '';
   if (failure.kind === 'threw') return describeError(failure.error, step.path);
+  if (failure.kind === 'gated') {
+    const why =
+      typeof failure.error === 'string'
+        ? failure.error
+        : describeError(failure.error, `the check before ${step.path}`);
+    return `WRITE_STOPPED: ${step.path} was not sent: ${why}`;
+  }
   return `NATIVE_REJECTED: ${step.path} returned ${JSON.stringify(failure.error) ?? 'undefined'} instead of an acknowledgement.`;
 }
 
@@ -269,7 +313,7 @@ function applyFailure<S>(
   plan: NativeStepPlan[],
 ): SetupOutput {
   const failure = run.failure as NonNullable<StepRun['failure']>;
-  const step = op.steps[failure.index] as SetupStep;
+  const step = op.steps[failure.index] as SetupStep<S>;
   const errors = [failureMessage(step, run)];
   if (failure.index > 0) {
     errors.push(
@@ -320,6 +364,38 @@ function applySuccess<S>(
   });
 }
 
+async function runAndVerify<S>(
+  ctx: ToolContext,
+  op: SetupOp<S>,
+  before: S,
+  plan: NativeStepPlan[],
+  target: PinTarget,
+): Promise<SetupOutput> {
+  const run = await executeSteps(ctx, op.steps, target, before);
+  // One read-back, never a retry: a timeout or native error may follow a committed write.
+  const after = await readAfterRun(ctx, op, target, run);
+  return run.failure
+    ? applyFailure(op, run, before, after, plan)
+    : applySuccess(op, run, before, after, plan);
+}
+
+/**
+ * An unknown verdict leaves the joined user group dangling, or (ungrouped) records an
+ * 'ungrouped-write' dangling marker so no begin can absorb a late write.
+ */
+function settleSetup(admission: PcbWriterAdmission, out: SetupOutput, what: string): SetupOutput {
+  if (out.writeOutcome !== 'unknown') return out;
+  if (!admission.settleAmbiguous(`${what} outcome unknown`)) return out;
+  const hint = admission.mechanism === 'none' ? UNGROUPED_DANGLING_HINT : DANGLING_GROUP_HINT;
+  return { ...out, errors: [...out.errors, `COMMAND_GROUP_DANGLING: ${hint}`] };
+}
+
+/**
+ * Shared PCB writer admission (pcb-command-group.ts), taken synchronously right before the
+ * first native write and held through the read-back and the settlement of an ambiguous
+ * verdict. Refused (nothing sent) while a dangling, internal, closing or in-flight group
+ * holds the PCB; joins an open user group under a reservation of that generation.
+ */
 async function applyOp<S>(
   ctx: ToolContext,
   op: SetupOp<S>,
@@ -327,12 +403,22 @@ async function applyOp<S>(
   plan: NativeStepPlan[],
   target: PinTarget,
 ): Promise<SetupOutput> {
-  const run = await executeSteps(ctx, op.steps, target);
-  // One read-back, never a retry: a timeout or native error may follow a committed write.
-  const after = await readAfterRun(ctx, op, target, run);
-  return run.failure
-    ? applyFailure(op, run, before, after, plan)
-    : applySuccess(op, run, before, after, plan);
+  let admission: PcbWriterAdmission;
+  try {
+    admission = admitPcbWriter(target.uuid);
+  } catch (error) {
+    if (!isPcbCommandGroupError(error)) throw error;
+    return refusal(op, plan, [`${error.code}: ${error.message}`]);
+  }
+  const what = op.steps[0]?.path ?? 'PCB setup write';
+  try {
+    return settleSetup(admission, await runAndVerify(ctx, op, before, plan, target), what);
+  } catch (error) {
+    admission.settleAmbiguous(`${what} failed: ${errorText(error)}`);
+    throw error;
+  } finally {
+    admission.release();
+  }
 }
 
 function refusal<S>(
@@ -401,27 +487,27 @@ async function readLayers(ctx: ToolContext, target: PinTarget): Promise<LayerIte
   return layers;
 }
 
-/** `getTheNumberOfCopperLayers` is @alpha: a missing method or odd shape falls back to
- * counting enabled SIGNAL/PLANE copper layers from the layer list. A timeout, guard refusal
- * or native throw propagates typed: it is never a capability gap, so no further native call
- * (and, in preflight, no write) follows it. */
+const COPPER_COUNT_PATH = 'PCB_Layer.getTheNumberOfCopperLayers';
+
+/** `getTheNumberOfCopperLayers` is @alpha: ONLY a genuinely missing method (capability
+ * unavailable) falls back to counting enabled SIGNAL/PLANE copper layers from the layer
+ * list. A malformed reply (null, non-integer, out of range) is NATIVE_RESULT_INVALID, and a
+ * timeout, guard refusal or native throw propagates typed: none is a capability gap, so no
+ * fallback, no further native call and (in preflight) no write follows it. */
 async function readNativeCopperCount(
   ctx: ToolContext,
   target: PinTarget,
 ): Promise<number | undefined> {
+  let raw: unknown;
   try {
-    return normalizeCopperLayerCount(
-      await callNative(
-        ctx,
-        'PCB_Layer.getTheNumberOfCopperLayers',
-        [],
-        pinnedNativeOptions(target),
-      ),
-    );
+    raw = await callNative(ctx, COPPER_COUNT_PATH, [], pinnedNativeOptions(target));
   } catch (error) {
     if (!isNativeUnavailable(error)) throw error;
     return undefined;
   }
+  const count = normalizeCopperLayerCount(raw);
+  if (count === undefined) throw invalidResult(COPPER_COUNT_PATH);
+  return count;
 }
 
 async function readCopperLayerState(
@@ -582,8 +668,27 @@ const customLayerInput = z.object({
   confirmWrite: confirmField,
 });
 
-function customLayerSteps(name: string | undefined): SetupStep[] {
-  const steps: SetupStep[] = [
+/**
+ * Before the rename touches the id addCustomLayer returned: the id must be a well-formed
+ * custom layer id absent from the baseline (checked first, with no native call), and a
+ * fresh layer read must show it as a CUSTOM layer. A stale or malformed id is never renamed.
+ */
+async function freshCustomLayerGate(
+  ctx: ToolContext,
+  target: PinTarget,
+  previous: unknown[],
+  before: LayerItem[],
+): Promise<string[]> {
+  const stale = freshCustomLayerProblems(before, previous[0]);
+  if (stale.length > 0) return stale.map((p) => `CREATE_NOT_FRESH: ${p}`);
+  const current = await readLayers(ctx, target);
+  return freshCustomLayerProblems(before, previous[0], current).map(
+    (p) => `CREATED_LAYER_UNREADABLE: ${p}`,
+  );
+}
+
+function customLayerSteps(name: string | undefined): SetupStep<LayerItem[]>[] {
+  const steps: SetupStep<LayerItem[]>[] = [
     {
       path: 'PCB_Layer.addCustomLayer',
       args: () => [],
@@ -596,6 +701,7 @@ function customLayerSteps(name: string | undefined): SetupStep[] {
       args: (prev) => [prev[0] ?? '<new layer id>', { name }],
       // The d.ts types the return as boolean, its doc text as the modified item.
       accept: (r) => r !== false && r !== null && r !== undefined,
+      gate: freshCustomLayerGate,
     });
   }
   return steps;
@@ -610,7 +716,7 @@ function customLayerOp(input: z.infer<typeof customLayerInput>): SetupOp<LayerIt
     preflight: (layers) => preflightCustomLayer(input.name, layers),
     steps: customLayerSteps(input.name),
     check: (before, after, results) =>
-      checkCustomLayerReadBack(before, after, Number(results[0]), input.name),
+      checkCustomLayerReadBack(before, after, results[0], input.name),
     summarize: (layers) => ({
       layerCount: layers.length,
       customLayers: customLayers(layers).map((l) => ({ id: l.id, name: l.name })),
