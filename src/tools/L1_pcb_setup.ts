@@ -102,6 +102,11 @@ interface SetupOp<S> {
   staticProblems: string[];
   /** Every read carries the pinned PCB UUID (extension focused-document guard). */
   readState: (ctx: ToolContext, target: PinTarget) => Promise<S>;
+  /**
+   * Optional diagnostic read after a bridge timeout. It must issue exactly ONE native call;
+   * without it a timed-out write gets no read-back at all (the outcome is unknown anyway).
+   */
+  timeoutReadState?: (ctx: ToolContext, target: PinTarget) => Promise<S>;
   /** Problems detectable from the before-state. */
   preflight: (before: S) => string[];
   steps: SetupStep[];
@@ -187,14 +192,34 @@ async function executeSteps(
 
 async function readAfter<S>(
   ctx: ToolContext,
-  op: SetupOp<S>,
+  read: (ctx: ToolContext, target: PinTarget) => Promise<S>,
   target: PinTarget,
 ): Promise<{ state?: S; error?: string }> {
   try {
-    return { state: await op.readState(ctx, target) };
+    return { state: await read(ctx, target) };
   } catch (error) {
     return { error: describeError(error, 'read-back') };
   }
+}
+
+export const SETUP_TIMEOUT_READ_SKIPPED =
+  'READ_BACK_SKIPPED: the write timed out, so no multi-call read-back was made; read the state before any retry.';
+
+/** One read-back, never a retry; a timeout gets at most one single-call diagnostic read. */
+function readAfterRun<S>(
+  ctx: ToolContext,
+  op: SetupOp<S>,
+  target: PinTarget,
+  run: StepRun,
+): Promise<{ state?: S; error?: string }> {
+  if (notSent(run)) return Promise.resolve({});
+  const failure = run.failure;
+  if (failure?.kind !== 'threw' || !isBridgeTimeout(failure.error)) {
+    return readAfter(ctx, op.readState, target);
+  }
+  return op.timeoutReadState
+    ? readAfter(ctx, op.timeoutReadState, target)
+    : Promise.resolve({ error: SETUP_TIMEOUT_READ_SKIPPED });
 }
 
 function failureMessage(step: SetupStep, run: StepRun): string {
@@ -296,7 +321,7 @@ async function applyOp<S>(
 ): Promise<SetupOutput> {
   const run = await executeSteps(ctx, op.steps, target);
   // One read-back, never a retry: a timeout or native error may follow a committed write.
-  const after = notSent(run) ? {} : await readAfter(ctx, op, target);
+  const after = await readAfterRun(ctx, op, target, run);
   return run.failure
     ? applyFailure(op, run, before, after, plan)
     : applySuccess(op, run, before, after, plan);
@@ -396,6 +421,14 @@ async function readCopperLayerState(
 ): Promise<CopperLayerState> {
   const layers = await readLayers(ctx, target);
   return copperLayerState(layers, await readNativeCopperCount(ctx, target));
+}
+
+/** Single-call diagnostic after a timeout: the count derived from the layer list only. */
+async function readCopperLayerStateAfterTimeout(
+  ctx: ToolContext,
+  target: PinTarget,
+): Promise<CopperLayerState> {
+  return copperLayerState(await readLayers(ctx, target), undefined);
 }
 
 async function readNetNames(ctx: ToolContext, target: PinTarget): Promise<string[]> {
@@ -512,6 +545,7 @@ function copperLayerOp(input: z.infer<typeof copperLayerInput>): SetupOp<CopperL
       ...applyGate(input.mode, input.confirmWrite),
     ],
     readState: readCopperLayerState,
+    timeoutReadState: readCopperLayerStateAfterTimeout,
     preflight: (state) =>
       preflightCopperLayerChange(state.copperLayerCount, target, input.allowReduction),
     steps: [
@@ -563,6 +597,7 @@ function customLayerOp(input: z.infer<typeof customLayerInput>): SetupOp<LayerIt
     mode: input.mode,
     staticProblems: applyGate(input.mode, input.confirmWrite),
     readState: readLayers,
+    timeoutReadState: readLayers,
     preflight: (layers) => preflightCustomLayer(input.name, layers),
     steps: customLayerSteps(input.name),
     check: (before, after, results) =>

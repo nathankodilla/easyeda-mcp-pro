@@ -1144,4 +1144,70 @@ describe('PCB setup tools', () => {
       expect(out.readBack).toMatchObject({ before: { layerCount: 5 }, after: { layerCount: 6 } });
     });
   });
+
+  describe('codex-r4 #16: bounded read-back after a timeout', () => {
+    /** Every bridge request (api.call path or pcb.list* method) after the timed-out write. */
+    function callsAfter(write: string): string[] {
+      const all = (ctx.bridge.call as unknown as ReturnType<typeof vi.fn>).mock.calls.map(
+        ([method, params]) =>
+          method === 'api.call' ? String((params as Json).path) : String(method),
+      );
+      return all.slice(all.indexOf(write) + 1);
+    }
+
+    it('fanout: skips the multi-call read-back after a timeout', async () => {
+      board.faults.set('PCB_Document.fanout', 'timeout');
+      const out = await run('easyeda_pcb_fanout', {
+        ...apply,
+        componentIds: ['comp-1'],
+        fanoutType: 'BGA',
+      });
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect(callsAfter('PCB_Document.fanout')).toEqual([]);
+      expect((out.errors as string[]).join(' ')).toContain('READ_BACK_SKIPPED');
+    });
+
+    it('clear routing: skips the paged read-back after a timeout', async () => {
+      board.faults.set('PCB_Document.clearRouting', 'timeout');
+      const out = await run('easyeda_pcb_clear_routing', {
+        ...apply,
+        acknowledgeRoutingLoss: true,
+      });
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect(callsAfter('PCB_Document.clearRouting')).toEqual([]);
+    });
+
+    it('net class: skips the two-call read-back after a timeout', async () => {
+      board.faults.set('PCB_Drc.createNetClass', 'timeout');
+      await run('easyeda_pcb_manage_net_class', {
+        ...apply,
+        action: 'create',
+        name: 'Power',
+        nets: ['VCC'],
+      });
+      expect(callsAfter('PCB_Drc.createNetClass')).toEqual([]);
+    });
+
+    it('copper layers: one getAllLayers diagnostic call after a timeout', async () => {
+      board.faults.set('PCB_Layer.setTheNumberOfCopperLayers', 'timeout');
+      const out = await run('easyeda_pcb_set_copper_layer_count', { ...apply, layerCount: 4 });
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect(callsAfter('PCB_Layer.setTheNumberOfCopperLayers')).toEqual([
+        'PCB_Layer.getAllLayers',
+      ]);
+    });
+
+    it('custom layer: one getAllLayers diagnostic call after a timeout', async () => {
+      board.faults.set('PCB_Layer.addCustomLayer', 'timeout');
+      const out = await run('easyeda_pcb_add_custom_layer', { ...apply });
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect(callsAfter('PCB_Layer.addCustomLayer')).toEqual(['PCB_Layer.getAllLayers']);
+    });
+
+    it('still reads the full state back after a non-timeout failure', async () => {
+      board.faults.set('PCB_Document.clearRouting', 'throw');
+      await run('easyeda_pcb_clear_routing', { ...apply, acknowledgeRoutingLoss: true });
+      expect(callsAfter('PCB_Document.clearRouting').length).toBeGreaterThan(1);
+    });
+  });
 });

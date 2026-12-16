@@ -187,7 +187,10 @@ async function listIds(
 ): Promise<string[]> {
   const path = `${spec.readClass}.getAllPrimitiveId`;
   const ids = await pinnedCall(ctx, pin, path, spec.listArgs);
-  if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) throw invalidResult(path);
+  // A non-string or repeated id makes the whole inventory unreadable, never shorter.
+  if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string' && id !== ''))
+    throw invalidResult(path);
+  if (new Set(ids).size !== ids.length) throw invalidResult(path);
   return ids as string[];
 }
 
@@ -339,9 +342,27 @@ async function applyCreate(
     run.error = error;
   }
   const id = run.error === undefined ? nativePrimitiveId(run.result) : undefined;
-  return id !== undefined
-    ? verifyCreated(ctx, frame, input, pin, id)
-    : unresolvedCreate(ctx, frame, spec, pin, before, run);
+  if (id === undefined) return unresolvedCreate(ctx, frame, spec, pin, before, run);
+  return before.includes(id)
+    ? staleCreate(frame, spec, id, before)
+    : verifyCreated(ctx, frame, input, pin, id);
+}
+
+/** A returned id already listed before the write is not attributable to this call. */
+function staleCreate(
+  frame: OpFrame,
+  spec: ConnectorSpec,
+  id: string,
+  before: string[],
+): NativeOpOutput {
+  return buildOpOutput(frame, [], {
+    writeOutcome: 'unknown',
+    verified: false,
+    readBack: { primitiveId: id, beforeCount: before.length },
+    errors: [
+      `CREATE_NOT_FRESH: ${spec.create} returned ${id}, which was listed before the write; no new primitive is proven.`,
+    ],
+  });
 }
 
 async function runConnector(

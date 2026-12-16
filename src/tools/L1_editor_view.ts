@@ -87,6 +87,11 @@ interface LocalOp<S> {
   steps: LocalStep[];
   /** Native getter for before/after state; absent when the API has none. */
   read?: (ctx: ToolContext) => Promise<S>;
+  /**
+   * Diagnostic read after a bridge timeout. It must issue exactly ONE native call; without it a
+   * timed-out step gets no read-back at all (the outcome is unknown anyway).
+   */
+  timeoutRead?: (ctx: ToolContext) => Promise<S>;
   preflight?: (before: S) => string[];
   /** Read-back mismatches (empty = verified). Absent = the write cannot be verified. */
   check?: (after: S) => string[];
@@ -163,13 +168,30 @@ interface ReadResult<S> {
   error?: string;
 }
 
-async function readSafe<S>(ctx: ToolContext, op: LocalOp<S>): Promise<ReadResult<S>> {
-  if (!op.read) return {};
+async function readSafe<S>(
+  ctx: ToolContext,
+  read: ((ctx: ToolContext) => Promise<S>) | undefined,
+): Promise<ReadResult<S>> {
+  if (!read) return {};
   try {
-    return { state: await op.read(ctx) };
+    return { state: await read(ctx) };
   } catch (err) {
     return { error: describeError(err, 'read-back') };
   }
+}
+
+export const LOCAL_TIMEOUT_READ_SKIPPED =
+  'READ_BACK_SKIPPED: the call timed out, so no multi-call read-back was made; read the state before any retry.';
+
+/** One read-back, never a retry; a timeout gets at most one single-call diagnostic read. */
+function readAfterRun<S>(ctx: ToolContext, op: LocalOp<S>, run: StepRun): Promise<ReadResult<S>> {
+  if (notSent(run)) return Promise.resolve({});
+  const failure = run.failure;
+  if (!failure || failure.rejected || !isBridgeTimeout(failure.error)) {
+    return readSafe(ctx, op.read);
+  }
+  if (op.timeoutRead) return readSafe(ctx, op.timeoutRead);
+  return Promise.resolve(op.read ? { error: LOCAL_TIMEOUT_READ_SKIPPED } : {});
 }
 
 function unchanged<S>(op: LocalOp<S>, before: S | undefined, after: ReadResult<S>): boolean {
@@ -280,7 +302,7 @@ export async function runLocalOp<S>(
   if (problems.length > 0) return { ...refused(problems), readBack: readBackOf(op, before, {}) };
   const run = await executeSteps(ctx, pinned, op.steps);
   // One read-back, never a retry.
-  const after = notSent(run) ? {} : await readSafe(ctx, op);
+  const after = await readAfterRun(ctx, op, run);
   return run.failure
     ? failedOutcome(op, run, before, after)
     : acknowledgedOutcome(op, run, before, after);
@@ -361,8 +383,28 @@ export async function resolveSelectionTarget(
 async function readSelectedIds(ctx: ToolContext, pinned: PinnedTargetDocument): Promise<string[]> {
   const path = `${SELECT_CONTROL[domainOf(pinned)]}.getAllSelectedPrimitives_PrimitiveId`;
   const ids = await callNative(ctx, path, [], pinnedNativeOptions(pinned));
-  if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) throw invalidResult(path);
+  if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string' && id !== ''))
+    throw invalidResult(path);
   return ids as string[];
+}
+
+/**
+ * Selection read-back for action=select. With clearFirst the selection must equal the requested
+ * set exactly (a leftover id is a mismatch); otherwise every requested id must be selected.
+ */
+export function checkSelection(
+  after: readonly string[],
+  requested: readonly string[],
+  exact: boolean,
+): string[] {
+  const missing = requested.filter((id) => !after.includes(id));
+  const extra = exact ? sortedUnique(after).filter((id) => !requested.includes(id)) : [];
+  return [
+    ...(missing.length > 0 ? [`${missing.length} requested primitive(s) are not selected.`] : []),
+    ...(extra.length > 0
+      ? [`${extra.length} unrequested primitive(s) remain selected after clearing.`]
+      : []),
+  ];
 }
 
 function sortedUnique(ids: readonly string[]): string[] {
@@ -529,12 +571,8 @@ function selectOp(input: SelectInput, pinned: PinnedTargetDocument): LocalOp<str
       { path: `${control}.doSelectPrimitives`, args: [requested], accept: isTrue },
     ],
     read: (ctx) => readSelectedIds(ctx, pinned),
-    check: (after) => {
-      const missing = requested.filter((id) => !after.includes(id));
-      return missing.length === 0
-        ? []
-        : [`${missing.length} requested primitive(s) are not selected.`];
-    },
+    timeoutRead: (ctx) => readSelectedIds(ctx, pinned),
+    check: (after) => checkSelection(after, requested, input.clearFirst),
     summarize: sortedUnique,
     comparable: true,
   };
@@ -545,6 +583,7 @@ function clearOp(pinned: PinnedTargetDocument): LocalOp<string[]> {
   return {
     steps: [{ path: `${control}.clearSelected`, args: [], accept: isTrue }],
     read: (ctx) => readSelectedIds(ctx, pinned),
+    timeoutRead: (ctx) => readSelectedIds(ctx, pinned),
     check: (after) =>
       after.length === 0 ? [] : [`${after.length} primitive(s) are still selected.`],
     summarize: sortedUnique,
@@ -569,6 +608,7 @@ function crossProbeOp(input: SelectInput, pinned: PinnedTargetDocument): LocalOp
   return {
     steps: [{ path: `${control}.doCrossProbeSelect`, args, accept: isTrue }],
     read: async (ctx) => readSelectedIds(ctx, pinned),
+    timeoutRead: async (ctx) => readSelectedIds(ctx, pinned),
     preflight: (state) => {
       before = sortedUnique(state);
       return [];
@@ -759,13 +799,24 @@ interface LayerItem {
   layerStatus: number;
 }
 
-async function readLayers(ctx: ToolContext, pinned: PinnedTargetDocument): Promise<LayerItem[]> {
-  const raw = await callNative(ctx, 'PCB_Layer.getAllLayers', [], pinnedNativeOptions(pinned));
+/** Every IPCB_LayerItem carries id and layerStatus: a malformed or repeated row makes the
+ * whole listing unreadable instead of silently shorter. */
+export function parseLayerItems(raw: unknown): LayerItem[] {
   if (!Array.isArray(raw)) throw invalidResult('PCB_Layer.getAllLayers');
-  return raw.flatMap((item) =>
+  const items = raw.map((item) =>
     isRecord(item) && typeof item.id === 'number' && typeof item.layerStatus === 'number'
-      ? [{ id: item.id, layerStatus: item.layerStatus }]
-      : [],
+      ? { id: item.id, layerStatus: item.layerStatus }
+      : undefined,
+  );
+  const ids = new Set(items.map((item) => item?.id));
+  if (items.some((item) => item === undefined) || ids.size !== items.length)
+    throw invalidResult('PCB_Layer.getAllLayers');
+  return items as LayerItem[];
+}
+
+async function readLayers(ctx: ToolContext, pinned: PinnedTargetDocument): Promise<LayerItem[]> {
+  return parseLayerItems(
+    await callNative(ctx, 'PCB_Layer.getAllLayers', [], pinnedNativeOptions(pinned)),
   );
 }
 
@@ -791,32 +842,51 @@ export function layerPreflight(
   ];
 }
 
+/** Layers a visibility change must touch, fixed from the pre-change read. */
+export interface AffectedLayers {
+  /** Layers that must end with the requested status. */
+  targets: number[];
+  /** Layers that must end with the opposite status (exclusive mode). */
+  others: number[];
+}
+
 /**
- * Read-back for layer_visibility: every requested layer must appear in the post-read with the
- * requested status (a requested layer that is missing, malformed or unused afterwards is a
- * mismatch, codex-r3 #18); other used layers flip when exclusive.
+ * The full affected layer set, captured at preflight: the requested layers, or every used
+ * selectable layer for show/hide-all; exclusive adds every other used selectable layer.
+ */
+export function affectedLayers(
+  before: readonly LayerItem[],
+  requested: readonly number[] | undefined,
+  exclusive: boolean,
+): AffectedLayers {
+  const used = usedSelectable(before).map((l) => l.id);
+  const targets = requested ? [...new Set(requested)] : used;
+  const others = requested && exclusive ? used.filter((id) => !targets.includes(id)) : [];
+  return { targets, others };
+}
+
+/**
+ * Read-back for layer_visibility: every affected layer from the preflight set must appear in
+ * the post-read with the right status. A layer missing afterwards is a mismatch, never skipped
+ * (codex-r4 #15); targets are not re-derived from the surviving post-read rows.
  */
 export function checkLayerVisibility(
   after: readonly LayerItem[],
-  targets: readonly number[] | undefined,
+  affected: AffectedLayers,
   visible: boolean,
-  exclusive: boolean,
 ): string[] {
-  const used = usedSelectable(after);
-  const targetSet = new Set(targets ?? used.map((l) => l.id));
   const want = visible ? LAYER_STATUS.show : LAYER_STATUS.hidden;
   const other = visible ? LAYER_STATUS.hidden : LAYER_STATUS.show;
   const status = new Map(after.map((l) => [l.id, l.layerStatus]));
-  const missing = [...targetSet].filter((id) => !status.has(id));
+  const all = [...affected.targets, ...affected.others];
+  const missing = all.filter((id) => !status.has(id));
   const wrong = [
-    ...[...targetSet].filter((id) => status.has(id) && status.get(id) !== want),
-    ...used
-      .filter((l) => exclusive && !targetSet.has(l.id) && l.layerStatus !== other)
-      .map((l) => l.id),
+    ...affected.targets.filter((id) => status.has(id) && status.get(id) !== want),
+    ...affected.others.filter((id) => status.has(id) && status.get(id) !== other),
   ];
   return [
     ...(missing.length > 0
-      ? [`requested layer(s) ${missing.join(', ')} missing from the read-back.`]
+      ? [`affected layer(s) ${missing.join(', ')} missing from the read-back.`]
       : []),
     ...(wrong.length > 0 ? [`layer status differs for layer(s) ${wrong.join(', ')}.`] : []),
   ];
@@ -830,11 +900,17 @@ function layerVisibilityOp(input: ViewInput, pinned: PinnedTargetDocument): Loca
   const visible = input.visible === true;
   const path = visible ? 'PCB_Layer.setLayerVisible' : 'PCB_Layer.setLayerInvisible';
   const args = input.layers ? [input.layers, input.exclusive] : [];
+  let affected: AffectedLayers | undefined;
   return {
     steps: [{ path, args, accept: isTrue }],
     read: (ctx) => readLayers(ctx, pinned),
-    preflight: (before) => layerPreflight(before, input.layers ?? []),
-    check: (after) => checkLayerVisibility(after, input.layers, visible, input.exclusive),
+    timeoutRead: (ctx) => readLayers(ctx, pinned),
+    preflight: (before) => {
+      affected = affectedLayers(before, input.layers, input.exclusive);
+      return layerPreflight(before, input.layers ?? []);
+    },
+    check: (after) =>
+      affected ? checkLayerVisibility(after, affected, visible) : ['no preflight layer set.'],
     summarize: layerSummary,
     comparable: true,
   };
@@ -845,19 +921,35 @@ interface ActiveLayerState {
   current?: number;
 }
 
-async function readActiveLayer(
+async function readCurrentLayer(
   ctx: ToolContext,
   pinned: PinnedTargetDocument,
-): Promise<ActiveLayerState> {
-  const layers = await readLayers(ctx, pinned);
+): Promise<number | undefined> {
   const current = await callNative(
     ctx,
     'PCB_Layer.getCurrentLayer',
     [],
     pinnedNativeOptions(pinned),
   );
-  const id = isRecord(current) && typeof current.id === 'number' ? current.id : undefined;
+  return isRecord(current) && typeof current.id === 'number' ? current.id : undefined;
+}
+
+async function readActiveLayer(
+  ctx: ToolContext,
+  pinned: PinnedTargetDocument,
+): Promise<ActiveLayerState> {
+  const layers = await readLayers(ctx, pinned);
+  const id = await readCurrentLayer(ctx, pinned);
   return { layers, ...(id !== undefined ? { current: id } : {}) };
+}
+
+/** Single-call diagnostic after a selectLayer timeout: the current layer only. */
+async function readActiveLayerAfterTimeout(
+  ctx: ToolContext,
+  pinned: PinnedTargetDocument,
+): Promise<ActiveLayerState> {
+  const id = await readCurrentLayer(ctx, pinned);
+  return { layers: [], ...(id !== undefined ? { current: id } : {}) };
 }
 
 function activeLayerOp(input: ViewInput, pinned: PinnedTargetDocument): LocalOp<ActiveLayerState> {
@@ -865,6 +957,7 @@ function activeLayerOp(input: ViewInput, pinned: PinnedTargetDocument): LocalOp<
   return {
     steps: [{ path: 'PCB_Layer.selectLayer', args: [layer], accept: isTrue }],
     read: (ctx) => readActiveLayer(ctx, pinned),
+    timeoutRead: (ctx) => readActiveLayerAfterTimeout(ctx, pinned),
     preflight: (before) => layerPreflight(before.layers, [layer]),
     check: (after) =>
       after.current === layer ? [] : [`active layer is ${String(after.current)}, not ${layer}.`],
@@ -909,6 +1002,7 @@ function netOp(input: ViewInput, pinned: PinnedTargetDocument): LocalOp<string[]
       ? {}
       : {
           read: (ctx: ToolContext) => readNetNames(ctx, pinned),
+          timeoutRead: (ctx: ToolContext) => readNetNames(ctx, pinned),
           preflight: (nets: string[]) =>
             nets.includes(input.net as string) ? [] : [`NET_NOT_FOUND: ${String(input.net)}`],
         }),
@@ -983,6 +1077,7 @@ function setCameraOp(
   return {
     steps: [{ path: 'PCB_3DPreview.setCamera', args: [camera], accept: (r) => r !== false }],
     read: (ctx) => readCamera(ctx, pinned),
+    timeoutRead: (ctx) => readCamera(ctx, pinned),
     check: (after) => cameraMismatches(after, camera),
     summarize: (state) => state,
     comparable: true,

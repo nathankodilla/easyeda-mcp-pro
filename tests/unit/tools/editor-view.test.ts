@@ -6,8 +6,11 @@ import {
   remoteRiskForTool,
 } from '../../../src/tools/registry.js';
 import {
+  affectedLayers,
   cameraMismatches,
   checkLayerVisibility,
+  checkSelection,
+  parseLayerItems,
   layerPreflight,
   registerEditorViewTools,
 } from '../../../src/tools/L1_editor_view.js';
@@ -391,7 +394,7 @@ describe('editor selection and view tools', () => {
         visible: false,
       });
       expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
-      expect((out.errors as string[]).join(' ')).toMatch(/requested layer\(s\) 2 missing/);
+      expect((out.errors as string[]).join(' ')).toMatch(/affected layer\(s\) 2 missing/);
     });
 
     it('refuses unused layers and validates action fields', async () => {
@@ -525,18 +528,26 @@ describe('editor selection and view tools', () => {
         'LAYER_NOT_FOUND: 99',
         'LAYER_NOT_USED: 15 are not used on this board.',
       ]);
-      expect(checkLayerVisibility(layers, [1], true, false)).toEqual([]);
-      expect(checkLayerVisibility(layers, [1], true, true)).toEqual([]);
-      expect(checkLayerVisibility(layers, undefined, true, false)).toHaveLength(1);
+      const check = (after: typeof layers, req: number[] | undefined, excl: boolean) =>
+        checkLayerVisibility(after, affectedLayers(layers, req, excl), true);
+      expect(check(layers, [1], false)).toEqual([]);
+      // Exclusive: the other used layer (2) is already hidden.
+      expect(check(layers, [1], true)).toEqual([]);
+      expect(check(layers, undefined, false)).toHaveLength(1);
       // codex-r3 #18: every requested layer must be present with the requested status.
-      expect(checkLayerVisibility(layers, [1, 2], true, false)).toEqual([
-        'layer status differs for layer(s) 2.',
+      expect(check(layers, [1, 2], false)).toEqual(['layer status differs for layer(s) 2.']);
+      expect(check([{ id: 1, layerStatus: 1 }], [1, 2], false)).toEqual([
+        'affected layer(s) 2 missing from the read-back.',
       ]);
-      expect(checkLayerVisibility([{ id: 1, layerStatus: 1 }], [1, 2], true, false)).toEqual([
-        'requested layer(s) 2 missing from the read-back.',
+      expect(check(layers, [1, 15], false)).toEqual(['layer status differs for layer(s) 15.']);
+      // codex-r4 #15: implicit (show-all) and exclusive targets come from the preflight set.
+      expect(affectedLayers(layers, undefined, false)).toEqual({ targets: [1, 2], others: [] });
+      expect(affectedLayers(layers, [1], true)).toEqual({ targets: [1], others: [2] });
+      expect(check([{ id: 1, layerStatus: 1 }], undefined, false)).toEqual([
+        'affected layer(s) 2 missing from the read-back.',
       ]);
-      expect(checkLayerVisibility(layers, [1, 15], true, false)).toEqual([
-        'layer status differs for layer(s) 15.',
+      expect(check([{ id: 1, layerStatus: 1 }], [1], true)).toEqual([
+        'affected layer(s) 2 missing from the read-back.',
       ]);
     });
 
@@ -548,6 +559,114 @@ describe('editor selection and view tools', () => {
       expect(cameraMismatches({ position: { x: 1.1, y: 2, z: 3 }, scale: 1 }, wanted)[0]).toContain(
         'position',
       );
+    });
+  });
+
+  describe('codex-r4 #15/#16: exact selection, full layer set, bounded timeout reads', () => {
+    const afterWrite = (write: string) => {
+      const index = editor.calls.findIndex((c) => c.path === write);
+      return editor.calls.slice(index + 1).map((c) => c.path);
+    };
+
+    it('does not verify clearFirst when an old id stays selected', async () => {
+      editor.faults.set('PCB_SelectControl.clearSelected', 'noop');
+      const out = await run('easyeda_select', { action: 'select', primitiveIds: ['p1'] });
+      expect(out).toMatchObject({ verified: false });
+      expect((out.errors as string[]).join(' ')).toMatch(/unrequested primitive\(s\) remain/);
+      // Without clearFirst the old selection may stay.
+      editor.selected.PCB = ['p0'];
+      const keep = await run('easyeda_select', {
+        action: 'select',
+        primitiveIds: ['p1'],
+        clearFirst: false,
+      });
+      expect(keep).toMatchObject({ writeOutcome: 'applied', verified: true });
+    });
+
+    it('checkSelection requires exact membership only when clearing first', () => {
+      expect(checkSelection(['p0', 'p1'], ['p1'], true)).toHaveLength(1);
+      expect(checkSelection(['p0', 'p1'], ['p1'], false)).toEqual([]);
+      expect(checkSelection(['p1'], ['p1'], true)).toEqual([]);
+    });
+
+    it('does not verify show-all when a used layer is malformed in the read-back', async () => {
+      const realBridge = editor.bridge.bind(editor);
+      let wrote = false;
+      editor.bridge = (method: string, params: Json) => {
+        if (params.path === 'PCB_Layer.setLayerVisible') wrote = true;
+        if (wrote && params.path === 'PCB_Layer.getAllLayers') {
+          return { result: [{ id: 1, layerStatus: 1 }, null] };
+        }
+        return realBridge(method, params);
+      };
+      const out = await run('easyeda_pcb_view', { action: 'layer_visibility', visible: true });
+      expect(out).toMatchObject({ verified: false });
+    });
+
+    it('does not verify show-all when a used layer disappears from the read-back', async () => {
+      editor.layers[1]!.layerStatus = 2;
+      const realBridge = editor.bridge.bind(editor);
+      editor.bridge = (method: string, params: Json) => {
+        const out = realBridge(method, params);
+        if (params.path === 'PCB_Layer.setLayerVisible') {
+          editor.layers = editor.layers.filter((l) => l.id !== 2);
+        }
+        return out;
+      };
+      const out = await run('easyeda_pcb_view', { action: 'layer_visibility', visible: true });
+      expect(out).toMatchObject({ verified: false });
+      expect((out.errors as string[]).join(' ')).toMatch(/affected layer\(s\) 2 missing/);
+    });
+
+    it('does not verify exclusive visibility when an other layer disappears', async () => {
+      const realBridge = editor.bridge.bind(editor);
+      editor.bridge = (method: string, params: Json) => {
+        const out = realBridge(method, params);
+        if (params.path === 'PCB_Layer.setLayerVisible') {
+          editor.layers = editor.layers.filter((l) => l.id !== 3);
+        }
+        return out;
+      };
+      const out = await run('easyeda_pcb_view', {
+        action: 'layer_visibility',
+        layers: [1],
+        visible: true,
+        exclusive: true,
+      });
+      expect(out).toMatchObject({ verified: false });
+      expect((out.errors as string[]).join(' ')).toMatch(/affected layer\(s\) 3 missing/);
+    });
+
+    it('treats a malformed or repeated layer row as an unreadable listing', () => {
+      expect(() => parseLayerItems([{ id: 1, layerStatus: 1 }, null])).toThrow();
+      expect(() =>
+        parseLayerItems([
+          { id: 1, layerStatus: 1 },
+          { id: 1, layerStatus: 2 },
+        ]),
+      ).toThrow();
+      expect(parseLayerItems([{ id: 1, layerStatus: 1, name: 'x' }])).toEqual([
+        { id: 1, layerStatus: 1 },
+      ]);
+    });
+
+    it('makes one getCurrentLayer call after a selectLayer timeout (#16)', async () => {
+      editor.faults.set('PCB_Layer.selectLayer', 'timeout');
+      const out = await run('easyeda_pcb_view', { action: 'active_layer', layer: 2 });
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect(afterWrite('PCB_Layer.selectLayer')).toEqual(['PCB_Layer.getCurrentLayer']);
+      expect(editor.calls.filter((c) => c.path === 'PCB_Layer.selectLayer')).toHaveLength(1);
+    });
+
+    it('makes one getAllLayers call after a layer visibility timeout (#16)', async () => {
+      editor.faults.set('PCB_Layer.setLayerVisible', 'timeout');
+      const out = await run('easyeda_pcb_view', {
+        action: 'layer_visibility',
+        layers: [1],
+        visible: true,
+      });
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect(afterWrite('PCB_Layer.setLayerVisible')).toEqual(['PCB_Layer.getAllLayers']);
     });
   });
 });
