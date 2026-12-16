@@ -3,6 +3,7 @@ import { ToolRegistry } from '../../../src/tools/registry.js';
 import { registerPcbPanelizeTools } from '../../../src/tools/L1_pcb_panelize.js';
 import {
   getOpenGroup,
+  recordBegin,
   resetPcbCommandGroupsForTests,
 } from '../../../src/tools/pcb-command-group.js';
 import type { ToolContext } from '../../../src/tools/types.js';
@@ -12,6 +13,8 @@ const NAME = 'easyeda_pcb_panelize';
 const APPLY = { mode: 'apply', confirmWrite: true };
 const CREATE = { action: 'create', params: { rows: 2, columns: 3, rowSpacing: 78.74 } };
 const BASELINE = ['line-1', 'pad-1', 'comp-1'];
+const GET_ONE = 'PCB_Primitive.getPrimitiveByPrimitiveId';
+const GET_MANY = 'PCB_Primitive.getPrimitivesByPrimitiveId';
 
 describe('easyeda_pcb_panelize', () => {
   let registry: ToolRegistry;
@@ -30,6 +33,8 @@ describe('easyeda_pcb_panelize', () => {
   const errorsOf = (out: Json) => (out.errors as string[]).join('\n');
   const warningsOf = (out: Json) => (out.warnings as string[]).join('\n');
   const countPath = (path: string) => pcb.paths().filter((p) => p === path).length;
+  /** Native calls sent after the first call to `path`. */
+  const callsAfter = (path: string) => pcb.paths().slice(pcb.paths().indexOf(path) + 1);
 
   beforeEach(() => {
     registry = new ToolRegistry();
@@ -119,17 +124,19 @@ describe('easyeda_pcb_panelize', () => {
       expect(pcb.writes()).toEqual([]);
     });
 
-    it('creates inside a command group and verifies fresh ids by read-back', async () => {
+    it('creates inside a command group and reads fresh ids back, render freshness unproven', async () => {
       const out = await run({ ...APPLY, ...CREATE });
       expect(out).toMatchObject({
         writeOutcome: 'applied',
-        verified: true,
+        // No native inventory lists render primitives: the render id is never proven fresh.
+        verified: false,
         renderPrimitiveId: 'render-1',
         primitiveIdCount: 10,
         commandGroup: { mechanism: 'command-group', groupId: 'g1' },
-        ownership: { baselineComplete: true, freshCount: 11, notFresh: [], unproven: [] },
+        ownership: { baselineComplete: true, freshCount: 10, notFresh: [], unproven: ['render-1'] },
         presence: { renderPrimitive: 'present', presentCount: 10, absent: [], unreadable: [] },
       });
+      expect(warningsOf(out)).toContain('RENDER_FRESHNESS_UNPROVEN');
       const create = pcb.calls.find((c) => c.path === 'PCB_Document.createPanelize')!;
       expect(create.args).toEqual([{ row: 2, column: 3, rowSpacing: 78.74 }]);
       expect(create.timeoutMs).toBe(120_000);
@@ -278,10 +285,9 @@ describe('easyeda_pcb_panelize', () => {
       expect(countPath('PCB_Document.createPanelize')).toBe(1);
       expect(pcb.paths()).not.toContain('PCB_Document.rollbackCommandGroup');
       expect(pcb.deletes()).toEqual([]);
-      // At most one read-back sweep after the timeout.
-      const after = pcb.paths().slice(pcb.paths().indexOf('PCB_Document.createPanelize') + 1);
-      expect(after.every((p) => p.endsWith('.getAllPrimitiveId'))).toBe(true);
-      expect(after.length).toBeLessThanOrEqual(13);
+      // At most ONE diagnostic native call after the timeout; create sends none (no sweep).
+      expect(callsAfter('PCB_Document.createPanelize')).toEqual([]);
+      expect(errorsOf(out)).toContain('POST_STATE_UNREAD');
     });
 
     it('reports unknown on a timeout without a group and never compensates', async () => {
@@ -299,6 +305,88 @@ describe('easyeda_pcb_panelize', () => {
       const out = await run({ ...APPLY, ...CREATE });
       expect(out).toMatchObject({ writeOutcome: 'not_applied', rollback: 'compensated' });
       expect(errorsOf(out)).toContain('COMMAND_GROUP_ROLLED_BACK');
+    });
+
+    it.each([
+      ['Attribute', 'PCB_PrimitiveAttribute'],
+      ['Poured', 'PCB_PrimitivePoured'],
+    ])('never deletes a pre-existing %s id that create returns', async (type, cls) => {
+      pcb.groupSupported = false;
+      pcb.primitives.set('old-1', type);
+      pcb.staleId = 'old-1';
+      pcb.faults.set('PCB_Document.createPanelize', 'stale');
+      const out = await run({ ...APPLY, ...CREATE });
+      expect(pcb.paths()).toContain(`${cls}.getAllPrimitiveId`);
+      expect(out).toMatchObject({ writeOutcome: 'unknown', ownership: { notFresh: ['old-1'] } });
+      expect(pcb.deletes().flatMap((d) => d.ids)).not.toContain('old-1');
+      expect(pcb.deletes().map((d) => d.path)).not.toContain(`${cls}.delete`);
+      expect(pcb.primitives.get('old-1')).toBe(type);
+    });
+
+    it.each([
+      ['a duplicate', ['line-1', 'line-1']],
+      ['a blank', ['line-1', '']],
+      ['an untrimmed', ['line-1', ' pad-9']],
+    ])('treats an inventory with %s id as incomplete and deletes nothing', async (_what, reply) => {
+      pcb.groupSupported = false;
+      pcb.inventoryReply.set('PCB_PrimitiveLine', reply);
+      // A ghost id forces compensation: without a valid baseline nothing is provably fresh.
+      pcb.faults.set('PCB_Document.createPanelize', 'ghost');
+      const out = await run({ ...APPLY, ...CREATE });
+      expect(out).toMatchObject({
+        writeOutcome: 'unknown',
+        ownership: { baselineComplete: false, freshCount: 0 },
+      });
+      expect(pcb.deletes()).toEqual([]);
+    });
+
+    it('refuses to create when a baseline inventory read times out', async () => {
+      pcb.faults.set('PCB_PrimitiveVia.getAllPrimitiveId', 'timeout');
+      const out = await run({ ...APPLY, ...CREATE });
+      expect(out).toMatchObject({ writeOutcome: 'not_attempted' });
+      expect(errorsOf(out)).toContain('PREFLIGHT_TIMEOUT');
+      expect(errorsOf(out)).toContain('BRIDGE_TIMEOUT');
+      expect(pcb.writes()).toEqual([]);
+      expect(callsAfter('PCB_PrimitiveVia.getAllPrimitiveId')).toEqual([]);
+    });
+
+    it.each([
+      ['presence', GET_MANY],
+      ['render', GET_ONE],
+    ])(
+      'stops after a %s read-back timeout: unknown, dangling, never committed',
+      async (_s, path) => {
+        pcb.faults.set(path, 'timeout');
+        const out = await run({ ...APPLY, ...CREATE });
+        expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+        expect(errorsOf(out)).toContain('COMMAND_GROUP_DANGLING');
+        expect(errorsOf(out)).toContain('BRIDGE_TIMEOUT');
+        expect(getOpenGroup(PCB_UUID)?.state).toBe('dangling');
+        expect(callsAfter(path)).toEqual([]);
+        expect(pcb.paths()).not.toContain('PCB_Document.commitCommandGroup');
+        expect(out).toMatchObject({ renderPrimitiveId: 'render-1', primitiveIdCount: 10 });
+      },
+    );
+
+    it('stops after a compensating delete times out, marking an external group dangling', async () => {
+      recordBegin(PCB_UUID, 'ext-1', 'user batch', 'external');
+      pcb.faults.set('PCB_Document.createPanelize', 'stale');
+      pcb.faults.set('PCB_PrimitiveLine.delete', 'timeout');
+      const out = await run({ ...APPLY, ...CREATE });
+      expect(out).toMatchObject({
+        writeOutcome: 'unknown',
+        commandGroup: { mechanism: 'external-group', groupId: 'ext-1' },
+      });
+      expect(errorsOf(out)).toContain('BRIDGE_TIMEOUT');
+      expect(callsAfter('PCB_PrimitiveLine.delete')).toEqual([]);
+      expect(getOpenGroup(PCB_UUID)?.state).toBe('dangling');
+    });
+
+    it('never verifies a reused render id even when every generated id reads back', async () => {
+      pcb.renders.set('render-1', { PrimitiveId: 'render-1', Row: 1, Column: 1 });
+      const out = await run({ ...APPLY, ...CREATE });
+      expect(out).toMatchObject({ writeOutcome: 'applied', verified: false });
+      expect(warningsOf(out)).toContain('RENDER_FRESHNESS_UNPROVEN: no native inventory');
     });
 
     it('refuses when the focused document is not a PCB', async () => {
@@ -336,6 +424,8 @@ describe('easyeda_pcb_panelize', () => {
       await run({ ...APPLY, ...CREATE });
       renderId = 'render-1';
       pcb.calls = [];
+      // Opt in to optional runtime render getters (the d.ts does not guarantee them).
+      pcb.renderFieldsExposed = true;
     });
 
     it('previews with the before state and no writes', async () => {
@@ -429,6 +519,50 @@ describe('easyeda_pcb_panelize', () => {
       const after = pcb.paths().slice(pcb.paths().indexOf('PCB_Document.modifyPanelize') + 1);
       expect(after).toEqual(['PCB_Primitive.getPrimitiveByPrimitiveId']);
       expect(countPath('PCB_Document.modifyPanelize')).toBe(1);
+    });
+
+    it('refuses to modify when the preflight render read times out', async () => {
+      pcb.faults.set(GET_ONE, 'timeout');
+      const out = await run({ ...APPLY, ...modify({ columns: 4 }) });
+      expect(out).toMatchObject({ writeOutcome: 'not_attempted' });
+      expect(errorsOf(out)).toContain('PREFLIGHT_TIMEOUT');
+      expect(pcb.writes()).toEqual([]);
+      expect(callsAfter(GET_ONE)).toEqual([]);
+    });
+
+    it('stops after the post-write render read times out: unknown, dangling, never committed', async () => {
+      pcb.faults.set(GET_ONE, 'timeout');
+      pcb.faultSkip.set(GET_ONE, 1);
+      const out = await run({ ...APPLY, ...modify({ columns: 4 }) });
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect(errorsOf(out)).toContain('COMMAND_GROUP_DANGLING');
+      expect(getOpenGroup(PCB_UUID)?.state).toBe('dangling');
+      expect(callsAfter('PCB_Document.modifyPanelize')).toEqual([GET_ONE]);
+    });
+
+    it('never calls a rejected modify not_applied when the requested fields are not observable', async () => {
+      pcb.renderFieldsExposed = false;
+      pcb.faults.set('PCB_Document.modifyPanelize', 'false');
+      const out = await run({ ...APPLY, ...modify({ columns: 4 }) });
+      expect(out).toMatchObject({
+        writeOutcome: 'unknown',
+        comparison: [{ property: 'column', verdict: 'unverifiable' }],
+      });
+    });
+
+    it('stays unverified on true when the requested fields are not observable', async () => {
+      pcb.renderFieldsExposed = false;
+      const out = await run({ ...APPLY, ...modify({ columns: 4 }) });
+      expect(out).toMatchObject({ writeOutcome: 'applied', verified: false });
+      expect(warningsOf(out)).toContain('APPLIED_UNVERIFIED');
+    });
+
+    it('never trusts a render read-back without the requested identity', async () => {
+      pcb.renderIdentity = 'missing';
+      pcb.faults.set('PCB_Document.modifyPanelize', 'false');
+      const out = await run({ ...APPLY, ...modify({ columns: 4 }) });
+      expect(out).toMatchObject({ writeOutcome: 'unknown', readBack: { before: null } });
+      expect(warningsOf(out)).toContain('RENDER_STATE_UNREADABLE');
     });
 
     it('refuses when the focused document is not a PCB', async () => {

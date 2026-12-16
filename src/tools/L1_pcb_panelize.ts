@@ -39,7 +39,6 @@ import { type ToolRegistry } from './registry.js';
 import { type ToolContext } from './types.js';
 import {
   PANELIZE_INVENTORY_CLASSES,
-  PRIMITIVE_TYPE_CLASS,
   classifyOwnership,
   compareRequested,
   judgeModify,
@@ -47,9 +46,11 @@ import {
   panelizeParamWarnings,
   panelizeParamsSchema,
   parsePanelizeCreateResult,
+  planDeletion,
+  provesUnchanged,
   returnedIds,
   toNativePanelizeParams,
-  valuesEqual,
+  validateIdInventory,
   type FieldComparison,
   type ModifyJudgement,
   type NativePanelizeParams,
@@ -208,44 +209,94 @@ function listText(ids: readonly string[]): string {
 
 // ── shared native reads ─────────────────────────────────────────────────────
 
-interface Inventory {
-  ids: Set<string>;
-  complete: boolean;
-  errors: string[];
-}
-
-async function addClassIds(
-  ctx: ToolContext,
-  cls: string,
-  opts: NativeCallOptions,
-  into: Set<string>,
-): Promise<string | undefined> {
-  const where = `${cls}.getAllPrimitiveId`;
-  try {
-    const ids = await callNative(ctx, where, [], { ...opts, maxDepth: ID_DEPTH });
-    if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) {
-      return `NATIVE_RESULT_INVALID: ${where} returned an unexpected shape.`;
-    }
-    for (const id of ids as string[]) into.add(id);
-    return undefined;
-  } catch (err) {
-    return describeEditError(err, where);
+/**
+ * Thrown inside the command group after dispatch when a native call timed out: it carries a
+ * BRIDGE_TIMEOUT code, so the group runner leaves the matching group dangling, and the handler
+ * sends no further native call (not even a diagnostic read).
+ */
+class PanelizeStop extends Error {
+  readonly code = 'BRIDGE_TIMEOUT';
+  constructor(readonly detail: string) {
+    super(`${detail} Panelize stopped after this timeout; no further native call was sent.`);
+    this.name = 'PanelizeStop';
   }
 }
 
-/** Union of every primitive class inventory; incomplete when any class read fails. */
+function stopOf(err: unknown): PanelizeStop | undefined {
+  if (err instanceof PanelizeStop) return err;
+  const cause = isPcbCommandGroupError(err) ? err.cause : undefined;
+  return cause instanceof PanelizeStop ? cause : undefined;
+}
+
+/** A timed-out read inside the group: stop here instead of treating it as missing state. */
+function haltOnTimeout(read: { timedOut: boolean; errors: string[] }): void {
+  if (read.timedOut) throw new PanelizeStop(read.errors.at(-1) ?? 'BRIDGE_TIMEOUT.');
+}
+
+/** Baseline evidence: union of ids plus each class read that was complete and valid. */
+interface Inventory {
+  ids: Set<string>;
+  classes: Map<string, Set<string>>;
+  complete: boolean;
+  timedOut: boolean;
+  errors: string[];
+}
+
+type ClassRead = { ids: string[] } | { error: string; timedOut: boolean };
+
+async function readClassIds(
+  ctx: ToolContext,
+  cls: string,
+  opts: NativeCallOptions,
+): Promise<ClassRead> {
+  const where = `${cls}.getAllPrimitiveId`;
+  try {
+    const reply = await callNative(ctx, where, [], { ...opts, maxDepth: ID_DEPTH });
+    const valid = validateIdInventory(reply);
+    if ('problem' in valid) {
+      return { error: `NATIVE_RESULT_INVALID: ${where} ${valid.problem}.`, timedOut: false };
+    }
+    return valid;
+  } catch (err) {
+    return { error: describeEditError(err, where), timedOut: isBridgeTimeout(err) };
+  }
+}
+
+/** Add one valid class read; an id another class also lists makes the class unusable. */
+function mergeClass(inventory: Inventory, cls: string, ids: string[]): string | undefined {
+  const shared = ids.find((id) => inventory.ids.has(id));
+  for (const id of ids) inventory.ids.add(id);
+  if (shared !== undefined) {
+    return `NATIVE_RESULT_INVALID: ${cls}.getAllPrimitiveId listed ${shared}, which another class also lists.`;
+  }
+  inventory.classes.set(cls, new Set(ids));
+  return undefined;
+}
+
+/**
+ * Every primitive class inventory; incomplete when any class read fails or is invalid. A timeout
+ * stops the sweep at once (timedOut); stopOnError stops at the first failure of any kind.
+ */
 async function readInventory(
   ctx: ToolContext,
   opts: NativeCallOptions,
   stopOnError: boolean,
 ): Promise<Inventory> {
-  const inventory: Inventory = { ids: new Set(), complete: true, errors: [] };
+  const inventory: Inventory = {
+    ids: new Set(),
+    classes: new Map(),
+    complete: true,
+    timedOut: false,
+    errors: [],
+  };
   for (const cls of PANELIZE_INVENTORY_CLASSES) {
-    const error = await addClassIds(ctx, cls, opts, inventory.ids);
+    const read = await readClassIds(ctx, cls, opts);
+    const error = 'error' in read ? read.error : mergeClass(inventory, cls, read.ids);
     if (error === undefined) continue;
     inventory.complete = false;
     inventory.errors.push(error);
-    if (stopOnError) break;
+    inventory.timedOut = 'timedOut' in read && read.timedOut;
+    if (stopOnError || inventory.timedOut) break;
   }
   return inventory;
 }
@@ -264,6 +315,21 @@ function primitiveType(item: unknown): string | undefined {
   return typeof type === 'string' ? type : undefined;
 }
 
+/** Each returned item must be one requested id, once: else the chunk proves nothing. */
+function identifiedItems(
+  reply: unknown[],
+  chunk: readonly string[],
+): Map<string, string | undefined> | undefined {
+  const wanted = new Set(chunk);
+  const found = new Map<string, string | undefined>();
+  for (const item of reply) {
+    const id = nativePrimitiveId(item);
+    if (id === undefined || !wanted.has(id) || found.has(id)) return undefined;
+    found.set(id, primitiveType(item));
+  }
+  return found;
+}
+
 async function readChunk(
   ctx: ToolContext,
   opts: NativeCallOptions,
@@ -271,13 +337,12 @@ async function readChunk(
 ): Promise<ChunkRead> {
   try {
     const reply = await callNative(ctx, GET_MANY, [chunk], { ...opts, maxDepth: ID_DEPTH });
-    if (!Array.isArray(reply)) {
-      return { error: `NATIVE_RESULT_INVALID: ${GET_MANY} returned no array.`, timedOut: false };
-    }
-    const found = new Map<string, string | undefined>();
-    for (const item of reply) {
-      const id = nativePrimitiveId(item);
-      if (id !== undefined) found.set(id, primitiveType(item));
+    const found = Array.isArray(reply) ? identifiedItems(reply, chunk) : undefined;
+    if (found === undefined) {
+      return {
+        error: `NATIVE_RESULT_INVALID: ${GET_MANY} returned no array, an unidentified item, or an id that was not requested.`,
+        timedOut: false,
+      };
     }
     return { found };
   } catch (err) {
@@ -285,20 +350,27 @@ async function readChunk(
   }
 }
 
-/** Type-agnostic presence read-back; a timeout stops further reads (rest unreadable). */
+type PresenceRead = Presence & { errors: string[]; timedOut: boolean };
+
+/** Type-agnostic presence read-back; a timeout stops further reads (timedOut, rest unreadable). */
 async function readPresence(
   ctx: ToolContext,
   opts: NativeCallOptions,
   ids: readonly string[],
-): Promise<Presence & { errors: string[] }> {
-  const presence = { types: new Map(), absent: [], unreadable: [], errors: [] } as Presence & {
-    errors: string[];
+): Promise<PresenceRead> {
+  const presence: PresenceRead = {
+    types: new Map(),
+    absent: [],
+    unreadable: [],
+    errors: [],
+    timedOut: false,
   };
   for (let i = 0; i < ids.length; i += GET_CHUNK) {
     const chunk = ids.slice(i, i + GET_CHUNK);
     const read = await readChunk(ctx, opts, chunk);
     if ('error' in read) {
       presence.errors.push(read.error);
+      presence.timedOut = read.timedOut;
       presence.unreadable.push(...(read.timedOut ? ids.slice(i) : chunk));
       if (read.timedOut) break;
       continue;
@@ -314,8 +386,9 @@ async function readPresence(
 type RenderRead =
   | { status: 'present'; state: Record<string, unknown> }
   | { status: 'not_found' }
-  | { status: 'unreadable'; error: string };
+  | { status: 'unreadable'; error: string; timedOut: boolean };
 
+/** Read the render primitive; a state counts only when its PrimitiveId is the requested id. */
 async function readRender(
   ctx: ToolContext,
   opts: NativeCallOptions,
@@ -324,16 +397,26 @@ async function readRender(
   try {
     const reply = await callNative(ctx, GET_ONE, [id], opts);
     const state = nativeState(reply);
-    const stateId = nativePrimitiveId(reply);
-    if (state && (stateId === undefined || stateId === id)) return { status: 'present', state };
+    if (state && nativePrimitiveId(reply) === id) return { status: 'present', state };
     if (reply === null || reply === undefined) return { status: 'not_found' };
     return {
       status: 'unreadable',
-      error: `NATIVE_RESULT_INVALID: ${GET_ONE}(${id}) returned another primitive or shape.`,
+      error: `NATIVE_RESULT_INVALID: ${GET_ONE}(${id}) returned an unidentified or different primitive.`,
+      timedOut: false,
     };
   } catch (err) {
-    return { status: 'unreadable', error: describeEditError(err, GET_ONE) };
+    return {
+      status: 'unreadable',
+      error: describeEditError(err, GET_ONE),
+      timedOut: isBridgeTimeout(err),
+    };
   }
+}
+
+function renderTimeout(read: RenderRead): { timedOut: boolean; errors: string[] } {
+  return read.status === 'unreadable'
+    ? { timedOut: read.timedOut, errors: [read.error] }
+    : { timedOut: false, errors: [] };
 }
 
 function stateOf(read: RenderRead): Record<string, unknown> | undefined {
@@ -344,6 +427,8 @@ function stateOf(read: RenderRead): Record<string, unknown> | undefined {
 
 interface WriteStage {
   writeSent: boolean;
+  /** Facts established inside the group so far, reported if a later stage stops. */
+  facts: Partial<Extras>;
 }
 
 const GUARD_REFUSALS = new Set([
@@ -379,19 +464,29 @@ async function sendWrite(
   }
 }
 
+type ProbeRead = { unchanged?: boolean; readBack: unknown; error?: string; timedOut?: boolean };
+
 interface Probe {
-  read(): Promise<{ unchanged?: boolean; readBack: unknown; error?: string }>;
+  /** Full post-state read for grading a non-timeout failure or a rollback. */
+  read(): Promise<ProbeRead>;
+  /** After a dispatched call timed out: at most ONE native call, never proof of not_applied. */
+  diagnose(): Promise<ProbeRead>;
 }
+
+const STOPPED_READ: ProbeRead = {
+  readBack: {},
+  error: 'POST_STATE_UNREAD: a native call timed out, so no read-back was sent; inspect the PCB.',
+};
 
 /** One post-state read: not_applied only when it proves the pre-state, never after a timeout. */
 async function probedFailure(
-  probe: Probe,
-  message: string,
+  read: () => Promise<ProbeRead>,
+  messages: string[],
   mayClaimNotApplied: boolean,
   rollback: RollbackStatus | undefined,
   x: Extras,
 ): Promise<PcbPanelizeOutput> {
-  const probed = await probe.read();
+  const probed = await read();
   const unchanged = probed.unchanged === true;
   const effective = rollback === 'compensated' && !unchanged ? 'partial' : rollback;
   return output(
@@ -400,10 +495,21 @@ async function probedFailure(
       writeOutcome: mayClaimNotApplied && unchanged ? 'not_applied' : 'unknown',
       readBack: probed.readBack,
       ...(effective !== undefined ? { rollback: effective } : {}),
-      errors: [message, ...(probed.error ? [probed.error] : [])],
+      errors: [...messages, ...(probed.error ? [probed.error] : [])],
     },
     x,
   );
+}
+
+function timedOut(err: unknown): boolean {
+  if (isBridgeTimeout(err)) return true;
+  return isPcbCommandGroupError(err) && (err.dangling || isBridgeTimeout(err.cause));
+}
+
+/** A stopped read sends nothing more; another timeout or dangling group gets one diagnostic. */
+function failureRead(err: unknown, probe: Probe): () => Promise<ProbeRead> {
+  if (stopOf(err)) return () => Promise.resolve(STOPPED_READ);
+  return timedOut(err) ? () => probe.diagnose() : () => probe.read();
 }
 
 /** Map an error thrown out of runInPcbCommandGroup to an honest result. */
@@ -411,30 +517,36 @@ async function handleRunError(
   err: unknown,
   stage: WriteStage,
   probe: Probe,
-  x: Extras,
+  base: Extras,
 ): Promise<PcbPanelizeOutput> {
+  const stop = stopOf(err);
+  const x: Extras = { ...base, ...stage.facts };
+  const stopped = stop ? [stop.message] : [];
   if (isPcbCommandGroupError(err)) {
     const info = { ...x, commandGroup: groupInfo(err) };
-    const message = `${err.code}: ${err.message}`;
-    if (err.writeOutcome === 'not_attempted') return refuse('apply', [message], info);
+    const messages = [`${err.code}: ${err.message}`, ...stopped];
+    if (err.writeOutcome === 'not_attempted') return refuse('apply', messages, info);
     const rolledBack = err.code === 'COMMAND_GROUP_ROLLED_BACK';
-    return probedFailure(probe, message, rolledBack, err.rollback, info);
+    return probedFailure(failureRead(err, probe), messages, rolledBack, err.rollback, info);
   }
-  if (!stage.writeSent || writeNotSent(err) || isTargetDocumentError(err)) {
+  if (!stop && (!stage.writeSent || writeNotSent(err) || isTargetDocumentError(err))) {
     return refuse('apply', [describeEditError(err, 'panelize write')], x);
   }
-  const message = describeEditError(err, 'panelize write');
-  return probedFailure(probe, message, !isBridgeTimeout(err), undefined, x);
+  const messages = stop ? stopped : [describeEditError(err, 'panelize write')];
+  return probedFailure(failureRead(err, probe), messages, !timedOut(err), undefined, x);
 }
 
-/** After a requested native group rollback, read back once and grade it. */
+/**
+ * After a requested native group rollback, read back once and grade it. A failed rollback (false
+ * or timed out: the group is now dangling) gets only the single-call diagnostic.
+ */
 async function gradeGroupRollback(
   run: PcbCommandGroupRun<unknown>,
   probe: Probe,
   reasons: string[],
   x: Extras,
 ): Promise<PcbPanelizeOutput> {
-  const probed = await probe.read();
+  const probed = run.rollback === 'failed' ? await probe.diagnose() : await probe.read();
   const undone = run.rollback === 'compensated' && probed.unchanged === true;
   const rollback: RollbackStatus =
     run.rollback === 'compensated' && !undone ? 'partial' : run.rollback;
@@ -571,8 +683,6 @@ function newIdsOf(after: Inventory, baseline: Inventory) {
 }
 
 /** One inventory sweep, stopping at the first failed class read; never a retry. */
-type ProbeRead = Awaited<ReturnType<Probe['read']>>;
-
 async function probeInventory(cc: CreateContext): Promise<ProbeRead> {
   if (!cc.baseline.complete) {
     return {
@@ -581,7 +691,7 @@ async function probeInventory(cc: CreateContext): Promise<ProbeRead> {
     };
   }
   const after = await readInventory(cc.ctx, cc.pin.opts, true);
-  if (!after.complete) return { readBack: {}, error: after.errors[0] };
+  if (!after.complete) return { readBack: {}, error: after.errors[0], timedOut: after.timedOut };
   const { added, missing } = newIdsOf(after, cc.baseline);
   return {
     unchanged: added.length === 0 && missing.length === 0,
@@ -608,8 +718,14 @@ async function withRenderCheck(
     render.status === 'present'
       ? `RENDER_PRIMITIVE_PRESENT: ${renderId} still reads back.`
       : render.error;
-  return { unchanged: false, readBack, error };
+  return { unchanged: false, readBack, error, timedOut: renderTimeout(render).timedOut };
 }
+
+const CREATE_DIAGNOSTIC: ProbeRead = {
+  readBack: {},
+  error:
+    'POST_STATE_UNREAD: after a timeout no inventory sweep is sent (no single read can prove the panel state); inspect the PCB.',
+};
 
 /** One inventory sweep (stopping at the first failed class read), then the render id. */
 function inventoryProbe(cc: CreateContext, renderId?: string): Probe {
@@ -619,6 +735,7 @@ function inventoryProbe(cc: CreateContext, renderId?: string): Probe {
       if (probed.unchanged !== true || renderId === undefined) return probed;
       return withRenderCheck(cc, renderId, probed);
     },
+    diagnose: () => Promise.resolve(CREATE_DIAGNOSTIC),
   };
 }
 
@@ -626,22 +743,9 @@ function renderIdOf(parsed: PanelizeCreateParse): string | undefined {
   return parsed.kind === 'undefined' ? undefined : parsed.renderPrimitiveId;
 }
 
-function groupByClass(types: Map<string, string | undefined>, refused: string[]) {
-  const byClass = new Map<string, string[]>();
-  for (const [id, type] of types) {
-    const cls = type !== undefined ? PRIMITIVE_TYPE_CLASS[type] : undefined;
-    if (cls === undefined) {
-      refused.push(id);
-      continue;
-    }
-    byClass.set(cls, [...(byClass.get(cls) ?? []), id]);
-  }
-  return byClass;
-}
-
+/** Delete per class; a timed-out delete stops everything (the group runner marks it dangling). */
 async function deleteByClass(
   cc: CreateContext,
-  handle: PcbCommandGroupHandle,
   byClass: Map<string, string[]>,
   errors: string[],
 ): Promise<void> {
@@ -652,20 +756,19 @@ async function deleteByClass(
         errors.push(`COMPENSATION_REJECTED: ${cls}.delete returned ${JSON.stringify(reply)}.`);
       }
     } catch (err) {
-      errors.push(describeEditError(err, `compensating ${cls}.delete`));
-      if (!isBridgeTimeout(err)) continue;
-      if (handle.mechanism === 'external-group' && handle.groupId !== undefined) {
-        markDanglingIfCurrent(cc.pin.pinned.uuid, handle.groupId, 'compensating delete timed out');
-      }
-      return; // A timed-out delete has an unknown outcome: send nothing more.
+      const error = describeEditError(err, `compensating ${cls}.delete`);
+      if (isBridgeTimeout(err)) throw new PanelizeStop(error);
+      errors.push(error);
     }
   }
 }
 
-/** Delete only proven-fresh returned ids, each through its own primitive class. */
+/**
+ * Delete only proven-fresh returned ids, each through its own primitive class, and only when
+ * that class has a complete, validated baseline (planDeletion).
+ */
 async function compensate(
   cc: CreateContext,
-  handle: PcbCommandGroupHandle,
   ownership: Ownership,
   renderId: string | undefined,
 ): Promise<Compensation> {
@@ -681,10 +784,13 @@ async function compensate(
   };
   if (targets.length === 0) return comp;
   const typed = await readPresence(cc.ctx, cc.pin.opts, targets);
+  haltOnTimeout(typed);
   comp.errors.push(...typed.errors);
-  const byClass = groupByClass(typed.types, comp.refused);
-  await deleteByClass(cc, handle, byClass, comp.errors);
+  const plan = planDeletion(typed.types, cc.baseline);
+  comp.refused.push(...plan.refused);
+  await deleteByClass(cc, plan.byClass, comp.errors);
   const final = await readPresence(cc.ctx, cc.pin.opts, targets);
+  haltOnTimeout(final);
   comp.deleted = final.absent;
   comp.remaining = [...final.types.keys()];
   comp.unreadable = final.unreadable;
@@ -709,7 +815,7 @@ async function reject(
   return {
     ...base,
     rolledBack: false,
-    compensation: await compensate(cc, handle, facts.ownership, renderIdOf(facts.parsed)),
+    compensation: await compensate(cc, facts.ownership, renderIdOf(facts.parsed)),
   };
 }
 
@@ -733,16 +839,23 @@ async function createInGroup(
   const sent = await sendWrite(cc.ctx, cc.pin, cc.stage, { path: CREATE_PATH, args: [cc.params] });
   if ('error' in sent) return { status: 'not_sent', error: sent.error };
   const parsed = parsePanelizeCreateResult(sent.reply);
-  const ownership = classifyOwnership(returnedIds(parsed), cc.baseline);
+  const ownership = classifyOwnership(returnedIds(parsed), cc.baseline, renderIdOf(parsed));
+  cc.stage.facts = {
+    ...idsOf(parsed),
+    ownership: ownershipSummary(cc, ownership),
+    commandGroup: groupInfo(handle),
+  };
   const early = earlyRejection(parsed, ownership);
   if (early !== undefined || parsed.kind !== 'ok')
     return reject(cc, handle, early ?? 'NATIVE_RESULT_INVALID', { parsed, ownership });
   const presence = await readPresence(cc.ctx, cc.pin.opts, parsed.primitiveIds);
+  haltOnTimeout(presence);
   if (presence.absent.length > 0) {
     const reason = `READ_BACK_MISSING: returned primitive ${listText(presence.absent)} did not read back as present.`;
     return reject(cc, handle, reason, { parsed, ownership, presence });
   }
   const render = await readRender(cc.ctx, cc.pin.opts, parsed.renderPrimitiveId);
+  haltOnTimeout(renderTimeout(render));
   return { status: 'created', parsed, ownership, presence, render };
 }
 
@@ -786,9 +899,13 @@ function createdWarnings(cc: CreateContext, result: Extract<CreateResult, { stat
       `READ_BACK_PARTIAL: ${result.presence.unreadable.length} generated ids could not be read back.`,
     );
   }
-  if (result.ownership.unproven.length > 0) {
+  const renderId = result.parsed.renderPrimitiveId;
+  if (result.ownership.unproven.some((id) => id !== renderId)) {
     warnings.push(`FRESHNESS_UNPROVEN: baseline incomplete (${cc.baseline.errors[0] ?? ''}).`);
   }
+  warnings.push(
+    `RENDER_FRESHNESS_UNPROVEN: no native inventory lists panel render primitives, so ${renderId} cannot be proven new; the panel is applied but not verified.`,
+  );
   return warnings;
 }
 
@@ -819,6 +936,13 @@ function finalizeCreated(
   );
 }
 
+/** A post-run read timed out while a user-owned (external) group is still open: flag it. */
+function markExternalDangling(x: Extras, reason: string): void {
+  const group = x.commandGroup;
+  if (group?.mechanism !== 'external-group' || group.groupId === undefined) return;
+  if (x.pinned) markDanglingIfCurrent(x.pinned.uuid, group.groupId, reason);
+}
+
 const RENDER_LEFT =
   'RENDER_PRIMITIVE_LEFT: no native API deletes a panel render primitive and no command group could roll it back; remove the panel in EasyEDA.';
 const RENDER_CAP: Record<RollbackStatus, RollbackStatus> = {
@@ -827,6 +951,18 @@ const RENDER_CAP: Record<RollbackStatus, RollbackStatus> = {
   partial: 'partial',
   failed: 'failed',
 };
+
+/** Read back only when compensation may have restored the pre-state; flag a timeout. */
+async function probeAfterCompensation(
+  cc: CreateContext,
+  rollback: RollbackStatus,
+  x: Extras,
+): Promise<ProbeRead | undefined> {
+  if (rollback === 'failed' || rollback === 'partial') return undefined;
+  const probed = await inventoryProbe(cc).read();
+  if (probed.timedOut === true) markExternalDangling(x, 'read-back after compensation timed out');
+  return probed;
+}
 
 async function finalizeCompensated(
   cc: CreateContext,
@@ -839,8 +975,7 @@ async function finalizeCompensated(
   // Any non-undefined result may have left a panel render primitive behind.
   const renderMayRemain = result.parsed.kind !== 'undefined';
   if (renderMayRemain) rollback = RENDER_CAP[rollback];
-  const probed =
-    rollback === 'failed' || rollback === 'partial' ? undefined : await inventoryProbe(cc).read();
+  const probed = await probeAfterCompensation(cc, rollback, x);
   const unchanged = probed?.unchanged === true;
   if (rollback === 'compensated' && !unchanged) rollback = 'partial';
   return output(
@@ -906,12 +1041,23 @@ async function finalizeCreate(
 async function applyCreate(prepared: Prepared, ctx: ToolContext): Promise<PcbPanelizeOutput> {
   const { pin, extras } = prepared;
   const baseline = await readInventory(ctx, pin.opts, false);
+  if (baseline.timedOut) {
+    // A timed-out preflight read: refuse, and send nothing more (not even the create).
+    return refuse(
+      'apply',
+      [
+        'PREFLIGHT_TIMEOUT: the baseline inventory timed out; nothing was written.',
+        ...baseline.errors,
+      ],
+      extras,
+    );
+  }
   const cc: CreateContext = {
     ctx,
     pin,
     params: extras.params,
     baseline,
-    stage: { writeSent: false },
+    stage: { writeSent: false, facts: {} },
     extras,
   };
   let run: PcbCommandGroupRun<CreateResult>;
@@ -968,14 +1114,17 @@ function renderProbe(mc: ModifyContext): Probe {
   return {
     async read() {
       const after = await readRender(mc.ctx, mc.pin.opts, mc.id);
-      const before = stateOf(mc.before);
-      const state = stateOf(after);
-      const comparable = before !== undefined && state !== undefined;
+      const fields = Object.keys(mc.params);
       return {
-        ...(comparable ? { unchanged: valuesEqual(before, state) } : {}),
+        unchanged: provesUnchanged(fields, stateOf(mc.before), stateOf(after)),
         readBack: renderReadBack(mc.before, after),
         ...(after.status === 'unreadable' ? { error: after.error } : {}),
+        timedOut: renderTimeout(after).timedOut,
       };
+    },
+    // One render read is the single diagnostic call; it never proves not_applied.
+    diagnose() {
+      return this.read();
     },
   };
 }
@@ -989,7 +1138,9 @@ async function modifyInGroup(
     args: [mc.id, mc.params],
   });
   if ('error' in sent) return { status: 'not_sent', error: sent.error };
+  mc.stage.facts = { commandGroup: groupInfo(handle) };
   const after = await readRender(mc.ctx, mc.pin.opts, mc.id);
+  haltOnTimeout(renderTimeout(after));
   const comparison = compareRequested(mc.params, stateOf(after));
   const judgement = judgeModify(
     sent.reply === true,
@@ -1132,6 +1283,14 @@ async function runModify(prepared: Prepared, ctx: ToolContext): Promise<PcbPanel
   const { input, pin, extras } = prepared;
   const id = input.renderPrimitiveId as string;
   const before = await readRender(ctx, pin.opts, id);
+  if (before.status === 'unreadable' && before.timedOut) {
+    // A timed-out preflight read: refuse, and send nothing more.
+    return refuse(
+      input.mode,
+      ['PREFLIGHT_TIMEOUT: the render state read timed out; nothing was written.', before.error],
+      extras,
+    );
+  }
   const x: Extras = { ...extras };
   if (before.status !== 'present') {
     x.warnings = [
@@ -1151,7 +1310,7 @@ async function runModify(prepared: Prepared, ctx: ToolContext): Promise<PcbPanel
     id,
     params: extras.params,
     before,
-    stage: { writeSent: false },
+    stage: { writeSent: false, facts: {} },
     extras: x,
   });
 }

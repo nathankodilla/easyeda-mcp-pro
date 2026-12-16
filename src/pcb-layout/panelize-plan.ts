@@ -207,25 +207,34 @@ export interface Ownership {
   fresh: string[];
   /** Present in the baseline: never created by this call, never deleted. */
   stale: string[];
-  /** Absent from an incomplete baseline: freshness unproven, never deleted. */
+  /**
+   * Freshness unproven, never deleted: absent from an incomplete baseline, or the panel render
+   * primitive (no native inventory lists render primitives, so its freshness is never provable).
+   */
   unproven: string[];
 }
 
 export function classifyOwnership(
   ids: readonly string[],
   baseline: { ids: ReadonlySet<string>; complete: boolean },
+  renderPrimitiveId?: string,
 ): Ownership {
   const out: Ownership = { fresh: [], stale: [], unproven: [] };
   for (const id of ids) {
     if (baseline.ids.has(id)) out.stale.push(id);
-    else if (baseline.complete) out.fresh.push(id);
+    else if (baseline.complete && id !== renderPrimitiveId) out.fresh.push(id);
     else out.unproven.push(id);
   }
   return out;
 }
 
-/** EPCB_PrimitiveType (d.ts ~9124) → class whose `delete` removes it; undefined = none. */
-export const PRIMITIVE_TYPE_CLASS: Readonly<Record<string, string>> = {
+/**
+ * The one authoritative EPCB_PrimitiveType (d.ts ~9124) → primitive class mapping. Every class
+ * here exposes getAllPrimitiveId() and delete() (d.ts 0.4.33): the baseline inventory reads
+ * exactly these classes, and compensation deletes only through them. ComponentPad (no class of
+ * its own) and panel render primitives (no type) are deliberately absent: never deleted.
+ */
+export const PRIMITIVE_TYPE_CLASS: Readonly<Record<string, string>> = Object.freeze({
   Arc: 'PCB_PrimitiveArc',
   Component: 'PCB_PrimitiveComponent',
   Pad: 'PCB_PrimitivePad',
@@ -241,24 +250,59 @@ export const PRIMITIVE_TYPE_CLASS: Readonly<Record<string, string>> = {
   Poured: 'PCB_PrimitivePoured',
   String: 'PCB_PrimitiveString',
   Attribute: 'PCB_PrimitiveAttribute',
-};
+});
 
-/** Classes whose getAllPrimitiveId() forms the baseline id inventory. */
-export const PANELIZE_INVENTORY_CLASSES = [
-  'PCB_PrimitiveLine',
-  'PCB_PrimitiveArc',
-  'PCB_PrimitivePolyline',
-  'PCB_PrimitivePad',
-  'PCB_PrimitiveVia',
-  'PCB_PrimitiveFill',
-  'PCB_PrimitiveRegion',
-  'PCB_PrimitiveString',
-  'PCB_PrimitiveComponent',
-  'PCB_PrimitiveDimension',
-  'PCB_PrimitivePour',
-  'PCB_PrimitiveImage',
-  'PCB_PrimitiveObject',
-] as const;
+/** Classes whose getAllPrimitiveId() forms the baseline: derived, never listed separately. */
+export const PANELIZE_INVENTORY_CLASSES: readonly string[] = Object.freeze([
+  ...new Set(Object.values(PRIMITIVE_TYPE_CLASS)),
+]);
+
+/** Validate one getAllPrimitiveId() reply: an array of unique, non-blank, trimmed id strings. */
+export function validateIdInventory(reply: unknown): { ids: string[] } | { problem: string } {
+  if (!Array.isArray(reply)) return { problem: 'returned no array' };
+  if (!reply.every(isIdString)) return { problem: 'returned a blank or malformed id' };
+  if (new Set(reply).size !== reply.length) return { problem: 'returned a duplicate id' };
+  return { ids: reply as string[] };
+}
+
+/** Baseline evidence per class: a class is present only when its read was complete and valid. */
+export interface ClassBaseline {
+  complete: boolean;
+  classes: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
+export interface DeletionPlan {
+  byClass: Map<string, string[]>;
+  refused: string[];
+}
+
+function deletableClass(
+  id: string,
+  type: string | undefined,
+  baseline: ClassBaseline,
+): string | undefined {
+  const cls = type !== undefined ? PRIMITIVE_TYPE_CLASS[type] : undefined;
+  if (cls === undefined || !baseline.complete || !baseline.classes.has(cls)) return undefined;
+  for (const ids of baseline.classes.values()) if (ids.has(id)) return undefined;
+  return cls;
+}
+
+/**
+ * Group typed ids by the class whose delete removes them. An id is deletable only when its type
+ * maps to a class, that class has a complete validated baseline, and no baseline lists the id.
+ */
+export function planDeletion(
+  types: ReadonlyMap<string, string | undefined>,
+  baseline: ClassBaseline,
+): DeletionPlan {
+  const plan: DeletionPlan = { byClass: new Map(), refused: [] };
+  for (const [id, type] of types) {
+    const cls = deletableClass(id, type, baseline);
+    if (cls === undefined) plan.refused.push(id);
+    else plan.byClass.set(cls, [...(plan.byClass.get(cls) ?? []), id]);
+  }
+  return plan;
+}
 
 // ── render-primitive state comparison (modify) ──────────────────────────────
 
@@ -313,10 +357,26 @@ export type ModifyJudgement =
   'verified' | 'unverified' | 'mismatch' | 'not_applied' | 'rejected_changed' | 'rejected_unknown';
 
 /**
- * Grade a modifyPanelize reply against the render-primitive state read before and after.
- * true: verified only when every requested field read back equal; any readable mismatch is a
- * mismatch; otherwise applied-but-unverified. Not true: not_applied only when both states were
- * read and are equal.
+ * True only when both identified states were read, every listed property is observable in
+ * both, and the states are equal: equality of states that hide the fields proves nothing.
+ */
+export function provesUnchanged(
+  properties: readonly string[],
+  before: Record<string, unknown> | undefined,
+  after: Record<string, unknown> | undefined,
+): boolean {
+  if (before === undefined || after === undefined || properties.length === 0) return false;
+  const observable = properties.every(
+    (key) => readField(before, key).found && readField(after, key).found,
+  );
+  return observable && valuesEqual(before, after);
+}
+
+/**
+ * Grade a modifyPanelize reply against the identified render-primitive state read before and
+ * after. true: verified only when every requested field read back equal; any readable mismatch
+ * is a mismatch; otherwise applied-but-unverified. Not true: a readable change is
+ * rejected_changed; not_applied only when provesUnchanged; otherwise rejected_unknown.
  */
 export function judgeModify(
   acknowledged: boolean,
@@ -330,5 +390,7 @@ export function judgeModify(
     return after !== undefined && all ? 'verified' : 'unverified';
   }
   if (before === undefined || after === undefined) return 'rejected_unknown';
-  return valuesEqual(before, after) ? 'not_applied' : 'rejected_changed';
+  if (!valuesEqual(before, after)) return 'rejected_changed';
+  const properties = comparison.map((field) => field.property);
+  return provesUnchanged(properties, before, after) ? 'not_applied' : 'rejected_unknown';
 }
