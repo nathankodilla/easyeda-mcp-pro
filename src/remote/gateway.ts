@@ -74,6 +74,10 @@ const ExtensionRpcRefusalCodeSchema = z.enum([
   'REMOTE_EXECUTION_NOT_ENABLED',
 ]);
 
+// Extension error codes that keep their meaning across the relay. Only typed timeouts are
+// carried: tools must stop and report unknown on them (native-call.ts isBridgeTimeout).
+const RelayedExtensionErrorCodeSchema = z.enum(['TIMEOUT', 'BRIDGE_TIMEOUT']);
+
 export type RemoteGatewayFailure = {
   ok: false;
   status: number;
@@ -82,6 +86,8 @@ export type RemoteGatewayFailure = {
   approvalId?: string;
   approvalExpiresAt?: string;
   extensionRpcRefusalCode?: z.infer<typeof ExtensionRpcRefusalCodeSchema>;
+  /** Allowlisted structured code the extension reported (a typed timeout). */
+  extensionErrorCode?: z.infer<typeof RelayedExtensionErrorCodeSchema>;
   outcomeUnknown?: true;
 };
 
@@ -299,8 +305,32 @@ function isUnsupportedRemoteMethod(code: string | undefined): boolean {
   return code === 'METHOD_NOT_ALLOWED' || code === 'METHOD_NOT_FOUND';
 }
 
+/** An extension-reported timeout keeps its typed code; a non-read outcome is unknown. */
+function relayedTimeout(
+  failure: RemoteGatewayFailure,
+  risk: RemoteRiskLevel,
+  code: string | undefined,
+): RemoteGatewayFailure | undefined {
+  const timeout = RelayedExtensionErrorCodeSchema.safeParse(code);
+  if (!timeout.success) return undefined;
+  const typed = { ...failure, extensionErrorCode: timeout.data };
+  return risk === 'read' ? typed : { ...typed, outcomeUnknown: true };
+}
+
+/** Extension RPC refusals proven to precede public RPC invocation keep their code. */
+function rpcRefusal(
+  failure: RemoteGatewayFailure,
+  method: string,
+  code: string | undefined,
+): RemoteGatewayFailure | undefined {
+  if (method !== EXTENSION_RPC_METHOD) return undefined;
+  const refusal = ExtensionRpcRefusalCodeSchema.safeParse(code);
+  return refusal.success ? { ...failure, extensionRpcRefusalCode: refusal.data } : undefined;
+}
+
 function relayExtensionFailure(
   method: string,
+  risk: RemoteRiskLevel,
   error?: { code: string; message: string },
 ): RemoteGatewayFailure {
   if (error?.code === 'PROJECT_INACTIVE') {
@@ -322,11 +352,11 @@ function relayExtensionFailure(
     'REMOTE_EXTENSION_ERROR',
     error?.message ?? 'Remote extension returned an error.',
   );
-  if (method === EXTENSION_RPC_METHOD) {
-    const refusal = ExtensionRpcRefusalCodeSchema.safeParse(error?.code);
-    if (refusal.success) return { ...failure, extensionRpcRefusalCode: refusal.data };
-  }
-  return failure;
+  return (
+    relayedTimeout(failure, risk, error?.code) ??
+    rpcRefusal(failure, method, error?.code) ??
+    failure
+  );
 }
 
 function scopeStringToList(value: unknown): string[] {
@@ -1600,7 +1630,7 @@ export class RemoteGateway {
           errorCode: response.error?.code ?? 'REMOTE_EXTENSION_ERROR',
           durationMs: Date.now() - startedAt,
         });
-        return relayExtensionFailure(input.toolName, response.error);
+        return relayExtensionFailure(input.toolName, effectiveRisk, response.error);
       }
       this.audit.record({
         event: 'remote.tool.completed',

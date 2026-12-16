@@ -89,29 +89,53 @@ export function nativePrimitiveId(value: unknown): string | undefined {
   return undefined;
 }
 
-/** Structured bridge/extension error code, if present and well-formed. */
+const CODE_PATTERN = /^[A-Z][A-Z0-9_]{1,63}$/;
+
+function wellFormedCode(code: unknown): string | undefined {
+  return typeof code === 'string' && CODE_PATTERN.test(code) ? code : undefined;
+}
+
+/**
+ * The gateway failure a Remote Relay bridge call threw (registry.ts RemoteRelayRouteError,
+ * matched structurally to avoid an import cycle): the extension's structured code is not
+ * on `.code` but, when allowlisted, on `.failure.extensionErrorCode` (gateway.ts).
+ */
+function remoteRelayFailure(err: unknown): Record<string, unknown> | undefined {
+  if (!(err instanceof Error) || err.name !== 'RemoteRelayRouteError') return undefined;
+  const failure = (err as Error & { failure?: unknown }).failure;
+  return isRecord(failure) && failure.ok === false ? failure : undefined;
+}
+
+/** Structured bridge/extension error code, if present and well-formed. Over the Remote Relay
+ * this is the extension code the gateway carried through (typed timeouts only). */
 export function bridgeErrorCode(err: unknown): string | undefined {
-  const code = isRecord(err) ? err.code : undefined;
-  return typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : undefined;
+  const own = wellFormedCode(isRecord(err) ? err.code : undefined);
+  return own ?? wellFormedCode(remoteRelayFailure(err)?.extensionErrorCode);
 }
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-/** True when the bridge gave up waiting: the native outcome is unknown, never retry. */
+/** True when the bridge gave up waiting: the native outcome is unknown, never retry. Covers
+ * the extension's typed timeout relayed by the gateway and the gateway's own deadline. */
 export function isBridgeTimeout(err: unknown): boolean {
   const code = bridgeErrorCode(err);
-  return code === 'BRIDGE_TIMEOUT' || code === 'TIMEOUT' || /timed out/i.test(errorMessage(err));
+  if (code === 'BRIDGE_TIMEOUT' || code === 'TIMEOUT') return true;
+  if (remoteRelayFailure(err)?.code === 'REMOTE_EXTENSION_TIMEOUT') return true;
+  return /timed out/i.test(errorMessage(err));
 }
 
 const NATIVE_UNAVAILABLE_CODES = new Set(['METHOD_NOT_FOUND', 'UNSUPPORTED_RUNTIME']);
 
 /** True when the native method (or the bridge method wrapping it) does not exist in this
- * runtime/extension build. Callers fail closed with NATIVE_API_UNAVAILABLE. */
+ * runtime/extension build. Callers fail closed with NATIVE_API_UNAVAILABLE. Over the Remote
+ * Relay the gateway folds METHOD_NOT_FOUND/METHOD_NOT_ALLOWED into REMOTE_TOOL_UNSUPPORTED,
+ * which is likewise refused before any native call. */
 export function isNativeUnavailable(err: unknown): boolean {
   const code = bridgeErrorCode(err);
   if (code !== undefined && NATIVE_UNAVAILABLE_CODES.has(code)) return true;
+  if (remoteRelayFailure(err)?.code === 'REMOTE_TOOL_UNSUPPORTED') return true;
   return /No EasyEDA API implementation found/i.test(errorMessage(err));
 }
 
@@ -128,7 +152,9 @@ const NOT_SENT_CODES = new Set([
   'BRIDGE_REQUEST_INVALID',
 ]);
 
-/** True when the server refused before the request reached the extension. */
+/** True when the server refused before the request reached the extension. Remote Relay
+ * failures are deliberately not classified here: the gateway does not mark which of them
+ * preceded dispatch, so they stay on the conservative (unknown) path. */
 export function isBridgeNotSent(err: unknown): boolean {
   const code = bridgeErrorCode(err);
   return code !== undefined && NOT_SENT_CODES.has(code);

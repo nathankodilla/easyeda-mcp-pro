@@ -521,6 +521,60 @@ describe('RemoteGateway', () => {
     }
   });
 
+  it('keeps an allowlisted extension timeout classification on relayed failures (R6 #7)', async () => {
+    const { gateway } = makeGateway(undefined, { toolRiskResolver: () => 'read' });
+    let reply: { code: string; message: string } = {
+      code: 'TIMEOUT',
+      message: 'deadline exceeded',
+    };
+    const session = gateway.registerExtension({
+      connectionId: 'conn-ext-timeout',
+      mode: 'hosted',
+      extensionVersion: '0.32.0',
+      activeProject: { projectName: 'Demo', documentType: 'schematic' },
+      dispatch: async (request) => ({
+        protocolVersion: REMOTE_RELAY_PROTOCOL_VERSION,
+        type: 'tool_response',
+        messageId: `response-${request.messageId}`,
+        sessionId: request.sessionId,
+        requestMessageId: request.messageId,
+        timestamp: new Date('2026-07-04T00:00:00.000Z').toISOString(),
+        ok: false,
+        error: reply,
+        durationMs: 1,
+      }),
+    });
+    const code = gateway.createPairingCode({
+      identity: readIdentity,
+      sessionId: session.sessionId,
+    });
+    expect(
+      gateway.completePairing({ identity: readIdentity, code, sessionId: session.sessionId }),
+    ).toBe(true);
+    const route = () =>
+      gateway.routeToolRequest({
+        identity: readIdentity,
+        sessionId: session.sessionId,
+        toolName: 'api.call',
+        riskLevel: 'read',
+      });
+    await expect(route()).resolves.toMatchObject({
+      ok: false,
+      code: 'REMOTE_EXTENSION_ERROR',
+      message: 'deadline exceeded',
+      extensionErrorCode: 'TIMEOUT',
+    });
+    reply = { code: 'BRIDGE_TIMEOUT', message: 'Bridge request timed out' };
+    await expect(route()).resolves.toMatchObject({ extensionErrorCode: 'BRIDGE_TIMEOUT' });
+    // Only allowlisted codes are carried: any other extension code stays unclassified.
+    for (const other of ['NATIVE_ERROR', 'TIMEOUT_X', 'timeout']) {
+      reply = { code: other, message: 'boom' };
+      const result = await route();
+      expect(result).toMatchObject({ ok: false, code: 'REMOTE_EXTENSION_ERROR' });
+      expect(result).not.toHaveProperty('extensionErrorCode');
+    }
+  });
+
   it('keeps non-timeout dispatcher failures in the extension error category', async () => {
     const { gateway } = makeGateway();
     const session = gateway.registerExtension({

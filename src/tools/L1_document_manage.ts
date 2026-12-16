@@ -248,32 +248,56 @@ interface KindSpec {
   copyMismatches(input: Input, source: Rec, copy: Rec): string[];
 }
 
-/** Page UUIDs of a schematic record; undefined when the page list or any entry is malformed. */
+const TRUNCATED = new Set(['[MaxDepth]', '[Circular]']);
+
+/**
+ * An observed identity: non-blank, not truncated by the serializer, and not the `ERROR: ...`
+ * string the extension substitutes for a throwing getter (api-introspection.ts).
+ */
+function observedId(value: unknown): string | undefined {
+  if (typeof value !== 'string' || value.trim() === '' || TRUNCATED.has(value)) return undefined;
+  return value.startsWith('ERROR:') ? undefined : value;
+}
+
+function uniqueIds(ids: ReadonlyArray<string | undefined>): string[] | undefined {
+  if (!ids.every((id) => id !== undefined)) return undefined;
+  return new Set(ids).size === ids.length ? (ids as string[]) : undefined;
+}
+
+/** Page UUIDs of a schematic record; undefined when the page list or any entry is malformed
+ * or duplicated, so it can establish neither which pages exist nor that they survived. */
 function pageIds(schematic: unknown): string[] | undefined {
   if (!isRec(schematic) || !Array.isArray(schematic.page)) return undefined;
-  const ids = schematic.page.map((page) => (isRec(page) ? str(page.uuid) : undefined));
-  return ids.every((id) => id !== undefined) ? (ids as string[]) : undefined;
+  return uniqueIds(schematic.page.map((page) => (isRec(page) ? observedId(page.uuid) : undefined)));
 }
 
 /** An absent child is fine; a present child without a UUID is indeterminate. */
 function childUuid(item: Rec, key: string): string[] | undefined {
   const child = item[key];
   if (child === undefined || child === null) return [];
-  return isRec(child) && str(child.uuid) ? [String(child.uuid)] : undefined;
+  const id = isRec(child) ? observedId(child.uuid) : undefined;
+  return id === undefined ? undefined : [id];
 }
+
+const uuidOf = (item: Rec): string[] | undefined => {
+  const id = observedId(item.uuid);
+  return id === undefined ? undefined : [id];
+};
 
 function allIds(...parts: Array<string[] | undefined>): string[] | undefined {
   return parts.every((part) => part !== undefined) ? parts.flat() : undefined;
 }
 
-function boardProtectedIds(item: Rec): string[] | undefined {
-  const schematic = item.schematic;
-  const pages = schematic === undefined || schematic === null ? [] : pageIds(schematic);
-  return allIds(childUuid(item, 'pcb'), childUuid(item, 'schematic'), pages);
+/** A board's schematic with its pages and, for a reuse module, its module symbol. */
+function boardSchematicIds(schematic: unknown): string[] | undefined {
+  if (schematic === undefined || schematic === null) return [];
+  if (!isRec(schematic)) return undefined;
+  return allIds(uuidOf(schematic), pageIds(schematic), childUuid(schematic, 'cbbSymbol'));
 }
 
-const uuidOf = (item: Rec): string[] | undefined =>
-  str(item.uuid) ? [String(item.uuid)] : undefined;
+function boardProtectedIds(item: Rec): string[] | undefined {
+  return allIds(childUuid(item, 'pcb'), boardSchematicIds(item.schematic));
+}
 
 function boardMismatch(input: Input, copy: Rec): string[] {
   if (input.targetBoardName === undefined || copy.parentBoardName === input.targetBoardName)
@@ -353,10 +377,8 @@ const ROW_KEYS: Record<string, readonly string[]> = {
   'DMT_Board.getAllBoardsInfo': ['name'],
 };
 
-const TRUNCATED = new Set(['[MaxDepth]', '[Circular]']);
-
 function validRow(row: unknown, keys: readonly string[]): row is Rec {
-  return isRec(row) && keys.every((key) => str(row[key]) && !TRUNCATED.has(String(row[key])));
+  return isRec(row) && keys.every((key) => observedId(row[key]) !== undefined);
 }
 
 /**
@@ -375,16 +397,27 @@ async function listItems(ctx: ToolContext, path: string, depth = LIST_DEPTH): Pr
   return rows;
 }
 
+/**
+ * Readers degrade an ordinary failure to "unreadable", but a timeout stays typed: it is
+ * rethrown so the caller stops making native calls (refused before a write, unknown after).
+ */
+function unlessTimeout(error: unknown): undefined {
+  if (isBridgeTimeout(error)) throw error;
+  return undefined;
+}
+
+/** The current project UUID; undefined when unreadable. Throws on a timeout. */
 async function currentProjectUuid(ctx: ToolContext): Promise<string | undefined> {
   try {
     const info = await callNative(ctx, 'DMT_Project.getCurrentProjectInfo', [], { maxDepth: 2 });
-    return isRec(info) ? str(info.uuid) : undefined;
-  } catch {
-    return undefined;
+    return isRec(info) ? observedId(info.uuid) : undefined;
+  } catch (error) {
+    return unlessTimeout(error);
   }
 }
 
-/** Wait for the asynchronous project tree; anything but an explicit true is "not ready". */
+/** Wait for the asynchronous project tree; anything but an explicit true is "not ready".
+ * Throws on a timeout. */
 async function waitReady(ctx: ToolContext, projectUuid: string | undefined): Promise<boolean> {
   try {
     const args = projectUuid ? [projectUuid, READY_TIMEOUT_MS] : [];
@@ -392,7 +425,8 @@ async function waitReady(ctx: ToolContext, projectUuid: string | undefined): Pro
       timeoutMs: READY_TIMEOUT_MS + 5_000,
     });
     return ready === true;
-  } catch {
+  } catch (error) {
+    unlessTimeout(error);
     return false;
   }
 }
@@ -428,14 +462,20 @@ type Focus = { uuid: string; documentType: unknown } | { check: Refusal };
 
 const focusUnknown = (text: string): Refusal => ({ code: 'FOCUSED_DOCUMENT_UNKNOWN', text });
 
+const PREFLIGHT_TIMEOUT = 'PREFLIGHT_TIMEOUT';
+
 async function readFocus(ctx: ToolContext): Promise<Focus> {
   let info: unknown;
   try {
     info = await callNative(ctx, 'DMT_SelectControl.getCurrentDocumentInfo', [], { maxDepth: 2 });
   } catch (error) {
+    if (isBridgeTimeout(error))
+      return {
+        check: { code: PREFLIGHT_TIMEOUT, text: `Focus read timed out: ${message(error)}` },
+      };
     return { check: focusUnknown(`Focused document unreadable: ${message(error)}`) };
   }
-  const uuid = isRec(info) ? str(info.uuid) : undefined;
+  const uuid = isRec(info) ? observedId(info.uuid) : undefined;
   if (!isRec(info) || uuid === undefined) {
     return {
       check: focusUnknown(
@@ -538,7 +578,7 @@ async function resolveDeletionCheck(ctx: ToolContext, c: Context): Promise<Check
     deletion = await resolveDeletion(ctx, c.input.kind, c.target);
   } catch (error) {
     return {
-      code: LINKS_UNKNOWN,
+      code: isBridgeTimeout(error) ? PREFLIGHT_TIMEOUT : LINKS_UNKNOWN,
       text: `Documents this delete may also remove could not be resolved: ${message(error)}`,
     };
   }
@@ -662,12 +702,14 @@ function planFor(c: Context): NativeCall {
   return { path: 'DMT_Schematic.reorderSchematicPages', args: [id, ordered] };
 }
 
-function preflightFailure(base: Base, error: unknown): Output {
-  return rejected(
-    base,
-    isNativeUnavailable(error) ? 'NATIVE_API_UNAVAILABLE' : 'PREFLIGHT_FAILED',
-    message(error),
-  );
+function preflightFailureCode(error: unknown): string {
+  if (isBridgeTimeout(error)) return PREFLIGHT_TIMEOUT;
+  return isNativeUnavailable(error) ? 'NATIVE_API_UNAVAILABLE' : 'PREFLIGHT_FAILED';
+}
+
+/** Any preflight failure, a timeout included, refuses the write before it is sent. */
+function preflightFailure(base: Base, error: unknown, warnings?: string[]): Output {
+  return rejected(base, preflightFailureCode(error), message(error), warnings);
 }
 
 // ── Board project pin ────────────────────────────────────────────────────────
@@ -685,12 +727,13 @@ function preflightFailure(base: Base, error: unknown): Output {
 // round-trip for layer 2 alone) is not detected. The post-write read-back is scoped by
 // re-reading the project after listing; a changed project makes the outcome unknown.
 
+/** Throws on a timeout; any other unreadable focus leaves the write unanchored. */
 async function boardGuard(ctx: ToolContext, projectUuid: string): Promise<NativeCallOptions> {
   const info = await callNative(ctx, 'DMT_SelectControl.getCurrentDocumentInfo', [], {
     maxDepth: 2,
-  }).catch(() => undefined);
+  }).catch(unlessTimeout);
   const guard: NativeCallOptions = { expectedProjectUuid: projectUuid };
-  if (!isRec(info) || info.parentProjectUuid !== projectUuid || !str(info.uuid)) return {};
+  if (!isRec(info) || info.parentProjectUuid !== projectUuid || !observedId(info.uuid)) return {};
   if (info.documentType === 3) return { ...guard, expectedPcbUuid: String(info.uuid) };
   if (info.documentType === 1) return { ...guard, expectedSchematicPageUuid: String(info.uuid) };
   return {};
@@ -699,33 +742,64 @@ async function boardGuard(ctx: ToolContext, projectUuid: string): Promise<Native
 const UNANCHORED_BOARD_WARNING =
   'No PCB or schematic page of this project is focused, so the board write is pinned to the project only by a re-check just before the write; a project switch inside that window is not detected.';
 
-async function pinBoardProject(ctx: ToolContext, c: Context): Promise<Output | undefined> {
-  if (c.input.kind !== 'board' || c.input.mode !== 'apply') return undefined;
-  if (c.projectUuid === undefined)
-    return rejected(
-      c,
-      'PROJECT_UNKNOWN',
-      'The current project could not be read; a name-based board write cannot be pinned.',
-    );
+/** Board apply only: throws on a guard-read timeout (refused by the caller). */
+async function pinBoardProject(ctx: ToolContext, c: Context): Promise<void> {
+  if (c.input.kind !== 'board' || c.input.mode !== 'apply' || c.projectUuid === undefined) return;
   c.guard = await boardGuard(ctx, c.projectUuid);
   if (c.guard.expectedProjectUuid === undefined) c.warnings.push(UNANCHORED_BOARD_WARNING);
-  return undefined;
 }
 
+/**
+ * Name-based board writes and every (destructive) delete re-read the project immediately
+ * before the write: an unreadable, timed-out or changed project refuses it.
+ */
 async function projectChanged(ctx: ToolContext, c: Context): Promise<Output | undefined> {
-  if (c.input.kind !== 'board') return undefined;
-  const now = await currentProjectUuid(ctx);
-  if (now === c.projectUuid) return undefined;
+  if (c.input.kind !== 'board' && c.input.action !== 'delete') return undefined;
+  let now: string | undefined;
+  try {
+    now = await currentProjectUuid(ctx);
+  } catch (error) {
+    return preflightFailure(c, error, c.warnings);
+  }
+  if (now !== undefined && now === c.projectUuid) return undefined;
   return rejected(
     c,
     'TARGET_PROJECT_MISMATCH',
-    `The current project is now ${now ?? 'unreadable'}, not ${String(c.projectUuid)}; board write refused.`,
+    `The current project is now ${now ?? 'unreadable'}, not ${String(c.projectUuid)}; write refused.`,
     c.warnings,
   );
 }
 
+const PROJECT_UNKNOWN_TEXT =
+  'The current project could not be read, so the write cannot be pinned to it or its read-back scoped; nothing was written.';
+
+/** The project identity, read first. Apply refuses without it; a timeout always refuses. */
+async function projectBase(ctx: ToolContext, input: Input): Promise<Base | Output> {
+  let projectUuid: string | undefined;
+  try {
+    projectUuid = await currentProjectUuid(ctx);
+  } catch (error) {
+    return preflightFailure({ input }, error);
+  }
+  if (input.mode === 'apply' && projectUuid === undefined)
+    return rejected({ input }, 'PROJECT_UNKNOWN', PROJECT_UNKNOWN_TEXT);
+  return { input, projectUuid };
+}
+
+async function actionPreflight(ctx: ToolContext, c: Context): Promise<Output | undefined> {
+  try {
+    const check = await PREFLIGHT[c.input.action](ctx, c);
+    if (check) return rejected(c, check.code, check.text, c.warnings);
+    await pinBoardProject(ctx, c);
+  } catch (error) {
+    return preflightFailure(c, error, c.warnings);
+  }
+  return undefined;
+}
+
 async function preflight(ctx: ToolContext, input: Input): Promise<Context | Output> {
-  const base: Base = { input, projectUuid: await currentProjectUuid(ctx) };
+  const base = await projectBase(ctx, input);
+  if ('status' in base) return base;
   let before: Rec[];
   try {
     before = await listItems(ctx, KIND_SPECS[input.kind].listPath);
@@ -737,14 +811,8 @@ async function preflight(ctx: ToolContext, input: Input): Promise<Context | Outp
     return rejected(base, 'TARGET_NOT_FOUND', `${input.kind} ${targetId(input)} not found.`);
   const warnings = input.action === 'delete' && DELETE_WARNINGS[input.kind];
   const c: Context = { ...base, target, before, warnings: warnings ? [warnings] : [] };
-  try {
-    const check = await PREFLIGHT[input.action](ctx, c);
-    if (check) return rejected(c, check.code, check.text, c.warnings);
-  } catch (error) {
-    return preflightFailure(c, error);
-  }
-  const unpinned = await pinBoardProject(ctx, c);
-  return unpinned ?? { ...c, plan: planFor(c) };
+  const refused = await actionPreflight(ctx, c);
+  return refused ?? { ...c, plan: planFor(c) };
 }
 
 // ── Apply and verdicts ───────────────────────────────────────────────────────
@@ -762,22 +830,26 @@ interface Observation {
   linked?: Rec[];
 }
 
+/**
+ * One read-back pass. An unreadable step degrades to "unreadable" (never absence); a timed-out
+ * step throws, so no further native call is made after it.
+ */
 async function observe(ctx: ToolContext, c: Context): Promise<Observation> {
   const ready = await waitReady(ctx, c.projectUuid);
   if (c.input.action === 'reorder_pages') {
-    const pages = await schematicPages(ctx, targetId(c.input)).catch(() => undefined);
+    const pages = await schematicPages(ctx, targetId(c.input)).catch(unlessTimeout);
     return { ready, ...(pages ? { pages } : {}) };
   }
-  const items = await listItems(ctx, KIND_SPECS[c.input.kind].listPath).catch(() => undefined);
+  const items = await listItems(ctx, KIND_SPECS[c.input.kind].listPath).catch(unlessTimeout);
   // A delete may also remove counterparts: their inventory is part of the read-back.
   const other = c.input.action === 'delete' ? c.deletion?.counterpartKind : undefined;
   const linked = other
-    ? await listItems(ctx, KIND_SPECS[other].listPath).catch(() => undefined)
+    ? await listItems(ctx, KIND_SPECS[other].listPath).catch(unlessTimeout)
     : undefined;
-  // Scope the listing to the preflight project: a listing of another project proves nothing.
-  const sameProject =
-    c.projectUuid === undefined || (await currentProjectUuid(ctx)) === c.projectUuid;
-  if (!sameProject) return { ready };
+  // Scope the listing to the preflight project: a listing of another project, or one whose
+  // project cannot be read, proves nothing.
+  const now = await currentProjectUuid(ctx);
+  if (c.projectUuid === undefined || now !== c.projectUuid) return { ready };
   return { ready, ...(items ? { items } : {}), ...(linked ? { linked } : {}) };
 }
 
@@ -915,21 +987,30 @@ function copyVerdict(c: Context, attempt: Attempt, obs: Observation): Verdict {
   };
 }
 
+/** Both inventories are readable, duplicate-free and hold exactly the same identities. */
 function sameMembers(left: readonly string[] | undefined, right: readonly string[] | undefined) {
-  return (
-    left !== undefined &&
-    right !== undefined &&
-    left.length === right.length &&
-    left.every((id) => right.includes(id))
-  );
+  if (left === undefined || right === undefined) return false;
+  const a = new Set(left);
+  const b = new Set(right);
+  if (a.size !== left.length || b.size !== right.length || a.size !== b.size) return false;
+  return [...a].every((id) => b.has(id)) && [...b].every((id) => a.has(id));
 }
 
-/** The row is still listed with exactly the same protected children (pages, symbol, ...). */
+/** Fields the counterpart and parent relationships are discovered from (d.ts IDMT_*Item). */
+const RELATION_FIELDS = ['name', 'parentBoardName', 'parentSchematicUuid'] as const;
+
+function sameRelations(before: Rec, now: Rec): boolean {
+  return RELATION_FIELDS.every((key) => (before[key] ?? null) === (now[key] ?? null));
+}
+
+/** The row is still listed with the same relationship fields and exactly the same protected
+ * children (pages, module symbol, board members). */
 function rowPreserved(kind: Kind, before: Rec, after: readonly Rec[] | undefined): boolean {
   const spec = KIND_SPECS[kind];
   const id = spec.idOf(before);
   const now = id === undefined ? undefined : findById(kind, after, id);
-  return now !== undefined && sameMembers(spec.protectedIds(before), spec.protectedIds(now));
+  if (now === undefined || !sameRelations(before, now)) return false;
+  return sameMembers(spec.protectedIds(before), spec.protectedIds(now));
 }
 
 /**
@@ -1023,6 +1104,25 @@ async function focusBeforeDelete(ctx: ToolContext, c: Context): Promise<Output |
   return check ? rejected(c, check.code, check.text, c.warnings) : undefined;
 }
 
+const READ_BACK_TIMEOUT =
+  'READ_BACK_TIMEOUT: a read-back call timed out, so no further native call was made; list the documents before any retry.';
+
+/** One read-back, never a retry; a timed-out read-back step stops it and is unknown. */
+async function readBackVerdict(ctx: ToolContext, c: Context, attempt: Attempt): Promise<Verdict> {
+  let obs: Observation;
+  try {
+    obs = await observe(ctx, c);
+  } catch (error) {
+    if (!isBridgeTimeout(error)) throw error;
+    return unknownVerdict(
+      `Native ${c.input.action} ${nativeLabel(attempt)}; read-back timed out: ${message(error)}`,
+      { timedOut: READ_BACK_TIMEOUT },
+      'BRIDGE_TIMEOUT',
+    );
+  }
+  return VERDICTS[c.input.action](c, attempt, obs);
+}
+
 async function apply(ctx: ToolContext, c: Context): Promise<Output> {
   const plan = c.plan ?? planFor(c);
   const moved = await projectChanged(ctx, c);
@@ -1034,11 +1134,11 @@ async function apply(ctx: ToolContext, c: Context): Promise<Output> {
   const notSent = error !== undefined ? notSentCode(error) : undefined;
   if (notSent) return rejected(c, notSent, message(error), c.warnings);
   // A timeout is always unknown: the multi-call read-back (readiness, listing, project) is
-  // skipped rather than reported. Otherwise one read-back, never a retry.
+  // skipped rather than reported.
   const verdict =
     error !== undefined && isBridgeTimeout(error)
       ? unknownVerdict(message(error), { skipped: TIMEOUT_SKIPPED }, 'BRIDGE_TIMEOUT')
-      : VERDICTS[c.input.action](c, attempt, await observe(ctx, c));
+      : await readBackVerdict(ctx, c, attempt);
   return buildOutput(c, { ...verdict, warnings: [...c.warnings, ...(verdict.warnings ?? [])] });
 }
 
