@@ -2,7 +2,11 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { ToolRegistry } from '../../../src/tools/registry.js';
+import {
+  ToolRegistry,
+  getRequiredToolScopes,
+  remoteRiskForTool,
+} from '../../../src/tools/registry.js';
 import { type ToolContext } from '../../../src/tools/types.js';
 import { registerAutoroutingTools } from '../../../src/tools/L2_autorouting.js';
 import { EnvSchema } from '../../../src/config/env.js';
@@ -1008,30 +1012,109 @@ describe('Autorouting Tools', () => {
   });
 
   describe('easyeda_pcb_export_route_context', () => {
-    it('writes the DSN file to the artifact directory on success', async () => {
-      bridgeCall.mockResolvedValue({
-        base64: Buffer.from('DSN-CONTENT').toString('base64'),
-        fileName: 'board.dsn',
-      });
-      const tool = registry.get('easyeda_pcb_export_route_context');
-      const result = (await tool?.handler(context, { projectId: 'proj-1' })) as any;
+    const EVIDENCE = {
+      uuid: 'pcb-1',
+      documentType: 'pcb',
+      projectUuid: 'proj-1',
+      name: 'PCB1',
+    };
+    const dsn = (text = 'DSN-CONTENT', targetDocument: unknown = EVIDENCE) => ({
+      base64: Buffer.from(text).toString('base64'),
+      fileName: 'board.dsn',
+      targetDocument,
+    });
+    const run = (input: Record<string, unknown> = { projectId: 'proj-1' }) =>
+      registry.get('easyeda_pcb_export_route_context')!.handler(context, input) as Promise<any>;
+
+    // Review R8 #7: a DSN export writes an artifact; it is no read.
+    it('is classified as an export artifact write, not a read', () => {
+      const tool = registry.get('easyeda_pcb_export_route_context')!;
+      expect(tool.sideEffect).toBe('artifact-write');
+      expect(tool.annotations.readOnlyHint).toBe(false);
+      expect(tool.risk).toBe('medium');
+      expect(tool.group).toBe('export');
+      expect(remoteRiskForTool(tool)).toBe('export');
+      expect(getRequiredToolScopes(tool)).toEqual(['export:write']);
+    });
+
+    it('pins the focused PCB of the project and writes the verified DSN', async () => {
+      bridgeCall.mockResolvedValue(dsn());
+      const result = await run();
       expect(result.exported).toBe(true);
-      expect(result.artifact_path).toBeDefined();
       expect(fs.readFileSync(result.artifact_path, 'utf-8')).toBe('DSN-CONTENT');
+      expect(result.sha256).toMatch(/^[0-9a-f]{64}$/);
+      expect(bridgeCall).toHaveBeenCalledWith('pcb.exportRouteContext', {
+        fileName: 'proj-1-route-context',
+        expectedPcbUuid: 'pcb-1',
+        expectedProjectUuid: 'proj-1',
+      });
+    });
+
+    it('pins an explicit expectedPcbUuid without reading focus', async () => {
+      bridgeCall.mockResolvedValue(dsn('X', { ...EVIDENCE, uuid: 'pcb-9' }));
+      const result = await run({ projectId: 'proj-1', expectedPcbUuid: 'pcb-9' });
+      expect(result.exported).toBe(true);
+      expect(bridgeCall.mock.calls[0]?.[1]).toMatchObject({ expectedPcbUuid: 'pcb-9' });
+    });
+
+    it.each([
+      ['missing evidence', null],
+      ['another PCB', { ...EVIDENCE, uuid: 'pcb-2' }],
+      ['another project', { ...EVIDENCE, projectUuid: 'proj-2' }],
+      ['a schematic page', { ...EVIDENCE, documentType: 'schematic' }],
+      ['an unnamed document', { ...EVIDENCE, name: ' ' }],
+    ])('writes nothing without matching document evidence (%s)', async (_label, evidence) => {
+      bridgeCall.mockResolvedValue(dsn('DSN', evidence));
+      const result = await run();
+      expect(result.exported).toBe(false);
+      expect(result.error).toMatch(/TARGET_DOCUMENT_EVIDENCE_MISMATCH/);
+      expect(fs.readdirSync(tmpArtifactDir)).toEqual([]);
+    });
+
+    it('never overwrites: default names are unique, an existing filePath is refused', async () => {
+      bridgeCall.mockResolvedValueOnce(dsn('FIRST')).mockResolvedValueOnce(dsn('SECOND'));
+      const first = await run();
+      const second = await run();
+      expect(second.artifact_path).not.toBe(first.artifact_path);
+      expect(fs.readFileSync(first.artifact_path, 'utf-8')).toBe('FIRST');
+      expect(fs.readFileSync(second.artifact_path, 'utf-8')).toBe('SECOND');
+
+      bridgeCall.mockResolvedValueOnce(dsn('THIRD'));
+      const refused = await run({ projectId: 'proj-1', filePath: first.artifact_path });
+      expect(refused.exported).toBe(false);
+      expect(refused.error).toMatch(/FILE_EXISTS/);
+      expect(fs.readFileSync(first.artifact_path, 'utf-8')).toBe('FIRST');
+    });
+
+    it('refuses a destination redirected out of ARTIFACT_DIR by a junction', async () => {
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'autorouting-outside-'));
+      try {
+        try {
+          fs.symlinkSync(outside, path.join(tmpArtifactDir, 'link'), 'junction');
+        } catch {
+          return; // links unavailable on this host
+        }
+        bridgeCall.mockResolvedValue(dsn());
+        const filePath = path.join(tmpArtifactDir, 'link', 'board.dsn');
+        const result = await run({ projectId: 'proj-1', filePath });
+        expect(result.exported).toBe(false);
+        expect(fs.readdirSync(outside)).toEqual([]);
+      } finally {
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
     });
 
     it('reports not_available when the bridge returns no binary data', async () => {
-      bridgeCall.mockResolvedValue({});
-      const tool = registry.get('easyeda_pcb_export_route_context');
-      const result = (await tool?.handler(context, { projectId: 'proj-1' })) as any;
+      bridgeCall.mockResolvedValue({ targetDocument: EVIDENCE });
+      const result = await run();
       expect(result.exported).toBe(false);
       expect(result.not_available).toBe(true);
+      expect(fs.readdirSync(tmpArtifactDir)).toEqual([]);
     });
 
     it('reports not_available when the bridge call throws (e.g. method unsupported)', async () => {
       bridgeCall.mockRejectedValue(new Error('DSN export not supported in this EasyEDA version'));
-      const tool = registry.get('easyeda_pcb_export_route_context');
-      const result = (await tool?.handler(context, { projectId: 'proj-1' })) as any;
+      const result = await run();
       expect(result.exported).toBe(false);
       expect(result.not_available).toBe(true);
       expect(result.error).toMatch(/not supported/);

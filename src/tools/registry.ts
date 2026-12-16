@@ -15,6 +15,8 @@ import { getGlobalMetricsCollector, type ObservabilityCategory } from '../observ
 import { requiredScopeForRisk, type RemoteIdentity } from '../remote/scope.js';
 import { type RemoteRiskLevel } from '../remote/protocol.js';
 import {
+  sameAdvertisedDocument,
+  type AdvertisedDocument,
   type RemoteGateway,
   type RemoteGatewaySessionResolution,
   type RemoteGatewayToolResult,
@@ -35,6 +37,7 @@ import {
   READ_ACROSS_DOCUMENTS_TOOL,
   documentDomainForTool,
   focusLockModeFor,
+  isFocusChangingNativePath,
 } from './document-scope.js';
 import { isDocumentFocusBusyError, withDocumentFocusLock } from './document-focus-lock.js';
 import { isPcbWriterRefusedError } from './pcb-writer-admission.js';
@@ -52,6 +55,7 @@ export const ErrorCodes = {
   REMOTE_RELAY: 'ERR_REMOTE_RELAY',
   TARGET_DOCUMENT_SWITCH_FAILED: 'ERR_TARGET_DOCUMENT_SWITCH_FAILED',
   DOCUMENT_FOCUS_BUSY: 'ERR_DOCUMENT_FOCUS_BUSY',
+  BRIDGE_FOLLOWER_UNCOORDINATED: 'ERR_BRIDGE_FOLLOWER_UNCOORDINATED',
 } as const;
 
 export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes];
@@ -529,6 +533,8 @@ interface PreparedToolContext {
   getTerminalRelayFailure?: () => RemoteRelayRouteError | undefined;
   /** Bridge/session namespace for server-side PCB command-group tracking (remote relay). */
   commandGroupScope?: string;
+  /** Relay: refuse when the bound session/document drifted (run after the focus lock). */
+  assertBindingCurrent?: () => void;
 }
 
 const TERMINAL_RELAY_CODES = new Set([
@@ -559,7 +565,8 @@ function remoteResultOrThrow<TResult>(
 }
 
 /** Refusals of a targeting request made before any switch: writeOutcome not_attempted. */
-export type TargetingPolicyReason = 'relay_document_bound' | 'persistent_focus_requires_activation';
+export type TargetingPolicyReason =
+  'relay_document_bound' | 'relay_document_changed' | 'persistent_focus_requires_activation';
 
 export class TargetingPolicyError extends Error {
   readonly code = 'TARGET_DOCUMENT_SWITCH_FAILED';
@@ -579,21 +586,116 @@ function isTargetedDocumentCall(tool: ToolDefinition, parsed: unknown): boolean 
 }
 
 /**
- * A targeted read leaves focus on the target only with restoreFocus:false. That is the same
- * persistent focus change as easyeda_document_activate (a local-state write), so it is
- * refused for tools authorized below that tier (remote 'read' or 'export') instead of letting
- * their authorization cover it; such callers activate the document explicitly. Write tools
- * already hold remote 'write'/'destructive' authorization, whose approval binds this exact
- * input (restoreFocus included).
+ * Configured TOOL_SCOPES that authorize easyeda_document_activate (group 'project', no
+ * confirmWrite). Kept equal to getRequiredToolScopes of that tool by a unit test.
  */
-function assertRestoreFocusAuthorized(tool: ToolDefinition, parsed: unknown): void {
+export const DOCUMENT_ACTIVATION_SCOPES: readonly string[] = ['project:read'];
+
+function persistentFocusRefusal(tool: ToolDefinition, why: string): TargetingPolicyError {
+  return new TargetingPolicyError(
+    'persistent_focus_requires_activation',
+    `restoreFocus:false would leave the editor on another document, which needs the same authorization as easyeda_document_activate; ${why}. Omit restoreFocus (the previous tab is restored) or call easyeda_document_activate first.`,
+  );
+}
+
+/**
+ * A targeted call leaves focus on the target only with restoreFocus:false. That is the same
+ * persistent focus change as easyeda_document_activate (a local-state write), so it needs both
+ * (1) a remote tier of at least 'write' (read and export tools refuse; a write approval binds
+ * this exact input, restoreFocus included), and (2) configured local TOOL_SCOPES that also
+ * authorize easyeda_document_activate: a client limited to, say, checks:read cannot leave the
+ * editor on another document through a medium-risk check tool (review R8 #12).
+ */
+function assertRestoreFocusAuthorized(
+  context: ToolContext,
+  tool: ToolDefinition,
+  parsed: unknown,
+): void {
   if (!isTargetedDocumentCall(tool, parsed) || rawRecord(parsed).restoreFocus !== false) return;
   const risk = remoteRiskForTool(tool);
-  if (risk === 'write' || risk === 'destructive') return;
-  throw new TargetingPolicyError(
-    'persistent_focus_requires_activation',
-    `restoreFocus:false would leave the editor on another document, which needs the same authorization as easyeda_document_activate; "${tool.name}" is only ${risk}-authorized. Omit restoreFocus (the previous tab is restored) or call easyeda_document_activate first.`,
+  if (risk !== 'write' && risk !== 'destructive') {
+    throw persistentFocusRefusal(tool, `"${tool.name}" is only ${risk}-authorized`);
+  }
+  const allowed = parseToolScopes(context.config.TOOL_SCOPES);
+  if (!hasRequiredToolScopes(allowed, [...DOCUMENT_ACTIVATION_SCOPES])) {
+    throw persistentFocusRefusal(
+      tool,
+      `the configured tool scopes do not allow easyeda_document_activate (${DOCUMENT_ACTIVATION_SCOPES.join(', ')})`,
+    );
+  }
+}
+
+// ── Local bridge topology (review R8 #6) ─────────────────────────────────────
+
+/**
+ * A follower MCP process forwards bridge calls to the local bridge owner, but focus locks,
+ * focus epochs and PCB command-group / writer reservations live in each process. Operations
+ * that rely on those guarantees are refused in a follower before anything is sent; the owner
+ * also refuses relayed PCB writes and focus changes (bridge/manager.ts callForFollower).
+ */
+export class BridgeTopologyError extends Error {
+  readonly code = 'BRIDGE_FOLLOWER_UNCOORDINATED';
+  readonly writeOutcome = 'not_attempted';
+
+  constructor(
+    readonly toolName: string,
+    readonly operation: string,
+  ) {
+    super(
+      `BRIDGE_FOLLOWER_UNCOORDINATED: this MCP process forwards to another local process that owns the EasyEDA bridge, and ${operation} needs focus-lock / PCB writer coordination that cannot span processes. "${toolName}" was not run; use the MCP process (client conversation) that owns the bridge.`,
+    );
+    this.name = 'BridgeTopologyError';
+  }
+}
+
+const PCB_COMMAND_GROUP_TOOL = 'easyeda_pcb_command_group';
+const COMMAND_GROUP_STATE_ACTIONS = new Set(['status', 'forget']);
+
+/** A confirmed write that will apply (not a preview). */
+function appliesWrite(tool: ToolDefinition, parsed: unknown): boolean {
+  const input = rawRecord(parsed);
+  if (!tool.confirmWrite || input.confirmWrite !== true) return false;
+  return tool.confirmationPolicy === 'apply-mode'
+    ? input.mode === 'apply'
+    : input.mode !== 'preview';
+}
+
+function isPcbWriterTool(tool: ToolDefinition): boolean {
+  return (
+    sideEffectForTool(tool) === 'design-mutation' &&
+    (documentDomainForTool(tool) === 'pcb' || tool.name.startsWith('easyeda_pcb_'))
   );
+}
+
+function uncoordinatedFollowerOperation(
+  tool: ToolDefinition,
+  parsed: unknown,
+  lockMode: 'shared' | 'exclusive' | undefined,
+): string | undefined {
+  if (lockMode === 'exclusive') {
+    return 'a document focus switch (targetDocumentUuid, easyeda_read_across_documents or a focus-changing tool)';
+  }
+  if (tool.name === PCB_COMMAND_GROUP_TOOL) {
+    const action = rawRecord(parsed).action;
+    return typeof action === 'string' && COMMAND_GROUP_STATE_ACTIONS.has(action)
+      ? undefined
+      : 'a PCB command-group begin/close';
+  }
+  return isPcbWriterTool(tool) && appliesWrite(tool, parsed)
+    ? 'a PCB write that needs writer admission'
+    : undefined;
+}
+
+function assertBridgeTopologyCoordinated(
+  context: ToolContext,
+  tool: ToolDefinition,
+  parsed: unknown,
+  lockMode: 'shared' | 'exclusive' | undefined,
+): void {
+  if (context.config.MCP_BRIDGE_BACKEND === 'remote_relay') return;
+  if (context.bridge.bridgeRole !== 'follower') return;
+  const operation = uncoordinatedFollowerOperation(tool, parsed, lockMode);
+  if (operation !== undefined) throw new BridgeTopologyError(tool.name, operation);
 }
 
 /** Documents a call would focus: target UUIDs, 'all' for a scope-wide sweep, or none. */
@@ -639,6 +741,22 @@ interface RemoteSessionBinding {
   grantId?: string;
   /** Resolution failure of a read: every RPC of this call fails with it (none is routed). */
   unresolved?: RemoteGatewayFailure;
+  /**
+   * Advertised document a targeted call was admitted for (review R8 #13). It is rechecked
+   * after the focus lock is acquired and every RPC is routed only while the session still
+   * advertises it, so a heartbeat while waiting cannot re-point the call.
+   */
+  boundDocument?: AdvertisedDocument;
+}
+
+/** The advertised document a targeted call is bound to; undefined for untargeted calls. */
+function boundDocumentFor(
+  tool: ToolDefinition,
+  parsed: unknown,
+  resolution: RemoteGatewaySessionResolution,
+): AdvertisedDocument | undefined {
+  if (documentsFocusedBy(tool, parsed) === undefined || !resolution.ok) return undefined;
+  return resolution.activeProject;
 }
 
 /**
@@ -661,8 +779,9 @@ async function bindRemoteSession(
   const resolution = gateway.resolveRoutableSession(identity, riskLevel, input.sessionId);
   assertRelayTargetAllowed(tool, parsed, resolution);
   const sessionId = resolution.ok ? resolution.sessionId : input.sessionId;
+  const boundDocument = boundDocumentFor(tool, parsed, resolution);
   if (riskLevel === 'read') {
-    return resolution.ok ? { sessionId } : { sessionId, unresolved: resolution };
+    return resolution.ok ? { sessionId, boundDocument } : { sessionId, unresolved: resolution };
   }
   const authorization = await gateway.authorizeToolInvocation({
     identity,
@@ -674,7 +793,43 @@ async function bindRemoteSession(
     sessionApprovalEligible: projectSessionConsentEligible(tool),
   });
   if (!authorization.ok) throw new RemoteRelayRouteError(authorization);
-  return { sessionId: authorization.sessionId, grantId: authorization.grantId };
+  return { sessionId: authorization.sessionId, grantId: authorization.grantId, boundDocument };
+}
+
+/**
+ * Recheck, after the focus lock was acquired and before anything is dispatched, that the bound
+ * session still advertises the document the targeted call was admitted for.
+ */
+function assertBoundDocumentCurrent(
+  gateway: RemoteGateway,
+  identity: RemoteIdentity | undefined,
+  riskLevel: RemoteRiskLevel,
+  binding: RemoteSessionBinding,
+): void {
+  if (binding.boundDocument === undefined) return;
+  const current = gateway.resolveRoutableSession(identity, riskLevel, binding.sessionId);
+  if (!current.ok) throw new RemoteRelayRouteError(current);
+  if (current.sessionId === binding.sessionId) {
+    if (sameAdvertisedDocument(current.activeProject, binding.boundDocument)) return;
+  }
+  throw new TargetingPolicyError(
+    'relay_document_changed',
+    `The EasyEDA session's advertised document changed from ${binding.boundDocument.documentId ?? 'none'} to ${current.activeProject?.documentId ?? 'none'} while this call waited; it was admitted for the earlier document only.`,
+  );
+}
+
+/**
+ * A targeted relay call may only run on the document that is already focused: any native
+ * focus change (open/activate a tab) is refused before it is routed (review R8 #13).
+ */
+function assertNoRelayedFocusChange(method: string, params: unknown): void {
+  if (method !== 'api.call') return;
+  const path = rawRecord(params).path;
+  if (typeof path === 'string' && !isFocusChangingNativePath(path)) return;
+  throw new TargetingPolicyError(
+    'relay_document_bound',
+    `Remote Relay targeted calls cannot switch native document focus (${typeof path === 'string' ? path : 'api.call'} was refused before it was routed).`,
+  );
 }
 
 function relaySessionIdFor(context: ToolContext, controls: Record<string, unknown>) {
@@ -699,7 +854,7 @@ async function contextForRemoteRelay(
   const controls = rawRecord(raw);
   const identity = remoteIdentityFromExtra(extra);
   const riskLevel = remoteRiskForTool(tool);
-  const { sessionId, grantId, unresolved } = await bindRemoteSession(gateway, {
+  const binding = await bindRemoteSession(gateway, {
     tool,
     parsed,
     identity,
@@ -708,6 +863,7 @@ async function contextForRemoteRelay(
       typeof controls.remoteApprovalId === 'string' ? controls.remoteApprovalId : undefined,
     riskLevel,
   });
+  const { sessionId, grantId, unresolved, boundDocument } = binding;
   let terminalRelayFailure: RemoteRelayRouteError | undefined;
   const recordTerminal = (error: RemoteRelayRouteError) => {
     terminalRelayFailure ??= error;
@@ -732,6 +888,7 @@ async function contextForRemoteRelay(
         ): Promise<TResult> => {
           if (terminalRelayFailure) throw terminalRelayFailure;
           if (unresolved) return remoteResultOrThrow<TResult>(unresolved, recordTerminal);
+          if (boundDocument) assertNoRelayedFocusChange(method, params);
           const result = await gateway.routeToolRequest({
             identity,
             sessionId,
@@ -740,12 +897,14 @@ async function contextForRemoteRelay(
             input: params,
             grantId,
             deadlineMs: opts?.timeoutMs,
+            ...(boundDocument ? { expectedActiveProject: boundDocument } : {}),
           });
           return remoteResultOrThrow<TResult>(result, recordTerminal);
         },
       },
     },
     release: grantId ? () => void gateway.revokeInvocationGrant(grantId) : undefined,
+    assertBindingCurrent: () => assertBoundDocumentCurrent(gateway, identity, riskLevel, binding),
     getTerminalRelayFailure: () => terminalRelayFailure,
     // Every request routes to this bound relay session, so command-group and focus-lock
     // state are scoped to it (an unresolved read routes nowhere).
@@ -836,14 +995,16 @@ async function executeToolWithMetrics(
   const startedAt = Date.now();
   let prepared: PreparedToolContext | undefined;
   try {
-    assertRestoreFocusAuthorized(tool, parsed);
+    assertRestoreFocusAuthorized(context, tool, parsed);
+    const lockMode = focusLockModeFor(tool, targetDocumentUuidOf(parsed) !== undefined, parsed);
+    assertBridgeTopologyCoordinated(context, tool, parsed, lockMode);
     prepared = await contextForRemoteRelay(context, tool, raw, extra, parsed);
     const ready = prepared;
     const run = () =>
-      runInCommandGroupScope(ready.commandGroupScope, () =>
-        runToolHandler(ready.context, tool, parsed),
-      );
-    const lockMode = focusLockModeFor(tool, targetDocumentUuidOf(parsed) !== undefined, parsed);
+      runInCommandGroupScope(ready.commandGroupScope, () => {
+        ready.assertBindingCurrent?.();
+        return runToolHandler(ready.context, tool, parsed);
+      });
     const resultWithTarget = lockMode
       ? await withDocumentFocusLock(ready.commandGroupScope ?? 'local', lockMode, run)
       : await run();
@@ -927,6 +1088,18 @@ function documentFocusFailureResponse(tool: ToolDefinition, err: unknown) {
         toolName: tool.name,
         code: err.code,
         reason: err.reason,
+        writeOutcome: err.writeOutcome,
+      },
+    });
+  }
+  if (err instanceof BridgeTopologyError) {
+    return structuredErrorResponse({
+      errorCode: ErrorCodes.BRIDGE_FOLLOWER_UNCOORDINATED,
+      message: err.message,
+      details: {
+        toolName: tool.name,
+        code: err.code,
+        bridgeRole: 'follower',
         writeOutcome: err.writeOutcome,
       },
     });

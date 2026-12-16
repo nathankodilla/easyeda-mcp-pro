@@ -1,5 +1,4 @@
-import * as fs from 'node:fs';
-import * as path from 'node:path';
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { type ToolDefinition, type ToolContext } from './types.js';
 import { type EnvConfig } from '../config/env.js';
@@ -31,6 +30,8 @@ import {
   readAutorouteTarget,
   hasAutorouteTargetEvidence,
 } from './pcb-autoroute-target.js';
+import { isCanonicalBase64, isFileRefusal, writeArtifactFile } from './bridge-file-transfer.js';
+import { isTargetDocumentError, pinTargetDocument } from './native-call-target.js';
 
 const pointSchema = z.object({ x: z.number(), y: z.number() });
 
@@ -667,40 +668,112 @@ function registerAutorouteTool(registry: { register: (def: ToolDefinition) => vo
 
 // ── easyeda_pcb_export_route_context ────────────────────────────────────────
 
-interface BinaryBridgeResult {
-  base64?: string;
-  fileName?: string;
+interface RouteContextInput {
+  projectId: string;
+  filePath?: string;
+  expectedPcbUuid?: string;
 }
 
+interface RouteContextResult {
+  project_id: string;
+  artifact_path?: string;
+  byte_length?: number;
+  sha256?: string;
+  exported: boolean;
+  not_available?: boolean;
+  error?: string;
+}
+
+/**
+ * Pin the PCB of the export: the caller's expectedPcbUuid (also injected by targetDocumentUuid)
+ * or the focused PCB, read once. The extension guard then rechecks it around the native call.
+ */
+async function pinRouteContextPcb(ctx: ToolContext, input: RouteContextInput): Promise<string> {
+  try {
+    return (await pinTargetDocument(ctx, input, 'pcb')).uuid;
+  } catch (err) {
+    if (!isTargetDocumentError(err)) throw err;
+    throw new Error(`${err.message.replace(/ No write attempted\.?$/, '')} Nothing was exported.`, {
+      cause: err,
+    });
+  }
+}
+
+/** The extension's targetDocument evidence names exactly the pinned PCB of projectId. */
+function provesRouteContextPin(result: unknown, pcbUuid: string, projectId: string): boolean {
+  const evidence = isRecord(result) ? result.targetDocument : undefined;
+  return (
+    isRecord(evidence) &&
+    evidence.uuid === pcbUuid &&
+    evidence.documentType === 'pcb' &&
+    evidence.projectUuid === projectId &&
+    typeof evidence.name === 'string' &&
+    evidence.name.trim() !== ''
+  );
+}
+
+/** Canonical base64 DSN bytes of a binary bridge result, or undefined. */
+function routeContextBytes(result: unknown): Buffer | undefined {
+  const base64 = isRecord(result) ? result.base64 : undefined;
+  if (typeof base64 !== 'string' || !isCanonicalBase64(base64)) return undefined;
+  const bytes = Buffer.from(base64, 'base64');
+  return bytes.byteLength > 0 ? bytes : undefined;
+}
+
+/**
+ * Deliver through the shared hardened writeArtifactFile (realpath-confined, O_EXCL|O_NOFOLLOW):
+ * a link below ARTIFACT_DIR cannot redirect it and no existing file is overwritten. A default
+ * name gets a unique suffix; an explicit filePath that exists is refused with FILE_EXISTS.
+ */
 function writeRouteContextFile(
   ctx: ToolContext,
-  data: unknown,
+  bytes: Buffer,
   requestedPath: string | undefined,
   defaultFileName: string,
-): { ok: boolean; filePath?: string; byteLength?: number; error?: string } {
-  if (
-    data === undefined ||
-    data === null ||
-    (typeof data === 'object' && Object.keys(data).length === 0)
-  ) {
-    return { ok: false, error: 'Bridge did not return route-context data.' };
+): { filePath: string } | { error: string } {
+  const written = writeArtifactFile(ctx, requestedPath || defaultFileName, bytes, {
+    uniqueName: !requestedPath,
+  });
+  return isFileRefusal(written) ? { error: `${written.code}: ${written.message}` } : written;
+}
+
+async function exportRouteContext(
+  ctx: ToolContext,
+  input: RouteContextInput,
+): Promise<RouteContextResult> {
+  const { projectId, filePath } = input;
+  const failed = (error: string): RouteContextResult => ({
+    project_id: projectId,
+    exported: false,
+    not_available: true,
+    error,
+  });
+  try {
+    const pcbUuid = await pinRouteContextPcb(ctx, input);
+    const result = await ctx.bridge.call('pcb.exportRouteContext', {
+      fileName: `${projectId}-route-context`,
+      expectedPcbUuid: pcbUuid,
+      expectedProjectUuid: projectId,
+    });
+    if (!provesRouteContextPin(result, pcbUuid, projectId)) {
+      return failed(
+        'TARGET_DOCUMENT_EVIDENCE_MISMATCH: the DSN was not verified as coming from the pinned PCB of the project; no file was written.',
+      );
+    }
+    const bytes = routeContextBytes(result);
+    if (!bytes) return failed('Bridge did not return binary route-context data.');
+    const written = writeRouteContextFile(ctx, bytes, filePath, `${projectId}-route-context.dsn`);
+    if ('error' in written) return failed(written.error);
+    return {
+      project_id: projectId,
+      artifact_path: written.filePath,
+      byte_length: bytes.byteLength,
+      sha256: createHash('sha256').update(bytes).digest('hex'),
+      exported: true,
+    };
+  } catch (err) {
+    return failed(err instanceof Error ? err.message : String(err));
   }
-  const binary = data as BinaryBridgeResult;
-  if (typeof binary.base64 !== 'string') {
-    return { ok: false, error: 'Bridge did not return binary route-context data.' };
-  }
-  const buffer = Buffer.from(binary.base64, 'base64');
-  const fileName = binary.fileName || defaultFileName;
-  const artifactDir = path.resolve(ctx.config.artifactDir);
-  const target = requestedPath ? path.resolve(requestedPath) : path.resolve(artifactDir, fileName);
-  const relative = path.relative(artifactDir, target);
-  if (relative.startsWith('..') || path.isAbsolute(relative)) {
-    return { ok: false, error: 'File path must be inside the artifact directory.' };
-  }
-  const parentDir = path.dirname(target);
-  if (!fs.existsSync(parentDir)) fs.mkdirSync(parentDir, { recursive: true });
-  fs.writeFileSync(target, buffer);
-  return { ok: true, filePath: target, byteLength: buffer.byteLength };
 }
 
 function registerExportRouteContextTool(registry: { register: (def: ToolDefinition) => void }) {
@@ -708,67 +781,47 @@ function registerExportRouteContextTool(registry: { register: (def: ToolDefiniti
     name: 'easyeda_pcb_export_route_context',
     title: 'Export a vendor-neutral routing context (DSN) for external autorouters',
     description:
-      'Export the board as a Specctra DSN file (PCB_ManufactureData.getDsnFile) — an open, ' +
-      'vendor-neutral format supported by external autorouters such as FreeRouting. Re-import ' +
-      "the routed result through EasyEDA Pro's own SES/DSN import, not through this server.",
+      'Export the pinned PCB (expectedPcbUuid, else the focused one) as a Specctra DSN file into ' +
+      'ARTIFACT_DIR for external autorouters such as FreeRouting. Nothing is written unless the ' +
+      'extension verifies that PCB of projectId. Re-import routes via EasyEDA Pro SES/DSN import.',
     profile: 'pro',
     evidence: ['pro-api-types'],
-    risk: 'low',
+    risk: 'medium',
     confirmWrite: false,
+    sideEffect: 'artifact-write',
     group: 'export',
     version: '1.0.0',
     annotations: {
-      readOnlyHint: true,
+      readOnlyHint: false,
       destructiveHint: false,
-      idempotentHint: true,
+      idempotentHint: false,
     },
     inputSchema: z.object({
-      projectId: z.string().min(1),
-      filePath: z.string().optional(),
+      projectId: z.string().trim().min(1),
+      expectedPcbUuid: z
+        .string()
+        .trim()
+        .min(1)
+        .optional()
+        .describe(
+          'Expected focused PCB document UUID; without it the focused PCB is pinned. Nothing is written unless the extension verifies this PCB of projectId.',
+        ),
+      filePath: z
+        .string()
+        .optional()
+        .describe('Destination inside ARTIFACT_DIR (relative paths resolve against it).'),
     }),
     outputSchema: z.object({
       project_id: z.string(),
       artifact_path: z.string().optional(),
       byte_length: z.number().int().nonnegative().optional(),
+      sha256: z.string().optional(),
       exported: z.boolean(),
       not_available: z.boolean().optional(),
       error: z.string().optional(),
     }),
-    handler: async (ctx: ToolContext, params: unknown) => {
-      const { projectId, filePath } = params as { projectId: string; filePath?: string };
-      try {
-        const result = await ctx.bridge.call('pcb.exportRouteContext', {
-          fileName: `${projectId}-route-context`,
-        });
-        const written = writeRouteContextFile(
-          ctx,
-          result,
-          filePath,
-          `${projectId}-route-context.dsn`,
-        );
-        if (!written.ok) {
-          return {
-            project_id: projectId,
-            exported: false,
-            not_available: true,
-            error: written.error,
-          };
-        }
-        return {
-          project_id: projectId,
-          artifact_path: written.filePath,
-          byte_length: written.byteLength,
-          exported: true,
-        };
-      } catch (err) {
-        return {
-          project_id: projectId,
-          exported: false,
-          not_available: true,
-          error: err instanceof Error ? err.message : String(err),
-        };
-      }
-    },
+    handler: (ctx: ToolContext, params: unknown) =>
+      exportRouteContext(ctx, params as RouteContextInput),
   });
 }
 

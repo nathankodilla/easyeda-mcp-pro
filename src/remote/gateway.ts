@@ -109,6 +109,36 @@ export type RemoteGatewayAuthorizationResult =
     }
   | RemoteGatewayFailure;
 
+/** The project/document an extension session advertises (heartbeat activeProject). */
+export type AdvertisedDocument = NonNullable<ExtensionSession['activeProject']>;
+
+/** Same advertised project, document and document type (an absent one equals only absent). */
+export function sameAdvertisedDocument(
+  current: ExtensionSession['activeProject'],
+  expected: ExtensionSession['activeProject'],
+): boolean {
+  return (
+    current?.projectId === expected?.projectId &&
+    current?.documentId === expected?.documentId &&
+    current?.documentType === expected?.documentType
+  );
+}
+
+/** A request bound to an advertised document is refused (not routed) once the session drifted. */
+function advertisedDocumentDrift(
+  session: ExtensionSession,
+  expected: AdvertisedDocument | undefined,
+): RemoteGatewayFailure | undefined {
+  if (expected === undefined || sameAdvertisedDocument(session.activeProject, expected)) {
+    return undefined;
+  }
+  return gatewayError(
+    409,
+    'PROJECT_INACTIVE',
+    'The EasyEDA session now advertises a different document than this call was admitted for; the request was not routed.',
+  );
+}
+
 /** Routable session (and its advertised document) for one invocation; see resolveRoutableSession. */
 export type RemoteGatewaySessionResolution =
   | {
@@ -804,10 +834,16 @@ export class RemoteGateway {
     sessionId?: string;
     riskLevel: RemoteRiskLevel;
     toolInput?: unknown;
+    /** Route only while the session still advertises exactly this document. */
+    expectedActiveProject?: AdvertisedDocument;
   }): ResolvedRemoteConnection {
     const route = this.resolveConnection(input);
     if (!route.ok) return route;
-    return this.selectedProjectArgumentFailure(route.session, input.toolInput) ?? route;
+    return (
+      this.selectedProjectArgumentFailure(route.session, input.toolInput) ??
+      advertisedDocumentDrift(route.session, input.expectedActiveProject) ??
+      route
+    );
   }
 
   private resolveEffectiveRisk(toolName: string, assertedRisk?: RemoteRiskLevel): RemoteRiskLevel {
@@ -1535,6 +1571,11 @@ export class RemoteGateway {
     approvalId?: string;
     grantId?: string;
     deadlineMs?: number;
+    /**
+     * The advertised document this request was admitted for. When given, the request is routed
+     * only while the session still advertises exactly it, and that is the hint it carries.
+     */
+    expectedActiveProject?: AdvertisedDocument;
   }): Promise<RemoteGatewayToolResult> {
     const effectiveRisk = this.resolveEffectiveRisk(input.toolName, input.riskLevel);
     const scopeFailure = this.dispatchScopeFailure(input, effectiveRisk);
@@ -1552,6 +1593,7 @@ export class RemoteGateway {
       riskLevel: effectiveRisk,
       sessionId: input.sessionId,
       toolInput: input.input,
+      expectedActiveProject: input.expectedActiveProject,
     });
     if (!route.ok) return route;
     const connection = route.connection;

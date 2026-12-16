@@ -10,6 +10,8 @@ import { EnvSchema } from '../../../src/config/env.js';
 import { BridgeManager, parsePortScanSpec } from '../../../src/bridge/manager.js';
 import { getLogger } from '../../../src/utils/logger.js';
 import { SERVER_VERSION } from '../../../src/config/version.js';
+import { withDocumentFocusLock } from '../../../src/tools/document-focus-lock.js';
+import { writeOutcomeForError } from '../../../src/tools/native-call.js';
 
 const testDataDirs = new Set<string>();
 const testManagers = new Set<BridgeManager>();
@@ -1904,6 +1906,100 @@ describe('BridgeManager - process ownership', () => {
       expect(follower.bridgeRole).toBe('follower');
       expect(follower.ownerServerVersion).toBe(SERVER_VERSION);
       expect(follower.ownerVersionMismatch).toBe(false);
+    } finally {
+      extension?.close();
+      follower.disconnect('test complete');
+      owner.disconnect('test complete');
+    }
+  });
+
+  // Review R8 #6: focus locks and PCB writer/command-group reservations live in each process.
+  // Owner and follower here model two MCP processes sharing one EasyEDA listener.
+  it('coordinates follower-relayed calls with the owner focus lock and PCB writer state', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'easyeda-bridge-follower-coord-'));
+    testDataDirs.add(dataDir);
+    const config = createTestConfig({
+      DATA_DIR: dataDir,
+      BRIDGE_HOST: '127.0.0.1',
+      BRIDGE_PORT_SCAN: await getFreePortCandidates(),
+    });
+    const owner = createTestManager(config);
+    const follower = createTestManager(config);
+    let extension: WebSocket | undefined;
+    try {
+      await owner.connect();
+      await follower.connect();
+      extension = await openSocket(owner.activePort);
+      sendHandshake(extension, { extensionVersion: SERVER_VERSION, loaderVersion: SERVER_VERSION });
+      await waitForMessage(extension); // hello
+      await follower.waitForConnection(1_000);
+      expect(follower.bridgeRole).toBe('follower');
+      const received: string[] = [];
+      extension.on('message', (raw) => {
+        const message = JSON.parse(raw.toString()) as {
+          id?: string;
+          type?: string;
+          method?: string;
+        };
+        if (message.type !== 'request') return;
+        received.push(message.method ?? '');
+        extension?.send(
+          JSON.stringify({ id: message.id, type: 'response', ok: true, result: {}, durationMs: 1 }),
+        );
+      });
+
+      // PCB writes (command groups included) and focus changes are refused as not sent.
+      for (const [method, params] of [
+        ['api.call', { path: 'PCB_Document.beginCommandGroup', args: [] }],
+        ['api.call', { path: 'pcb_Document.commitCommandGroup', args: ['g1'] }],
+        ['pcb.addVia', { x: 0, y: 0 }],
+        ['api.call', { path: 'DMT_EditorControl.activateDocument', args: ['tab-2'] }],
+        ['document.activate', { documentId: 'pcb-2' }],
+      ] as const) {
+        const error = await follower.call(method, params).then(
+          () => undefined,
+          (err: unknown) => err,
+        );
+        expect(error, `${method} ${JSON.stringify(params)}`).toMatchObject({
+          code: 'BRIDGE_NOT_READY',
+          message: expect.stringContaining('BRIDGE_FOLLOWER_UNCOORDINATED'),
+        });
+        expect(writeOutcomeForError(error)).toBe('not_attempted');
+      }
+
+      // While the owner holds focus exclusively (a targeted switch), a relayed read waits a
+      // bounded time, is refused as not sent and is never dispatched afterwards.
+      let releaseOwner = () => {};
+      let ownerHolds = () => {};
+      const holding = new Promise<void>((resolve) => {
+        ownerHolds = resolve;
+      });
+      const ownerSwitch = withDocumentFocusLock('local', 'exclusive', async () => {
+        ownerHolds();
+        await new Promise<void>((resolve) => {
+          releaseOwner = resolve;
+        });
+      });
+      await holding;
+      const busy = await follower.call('pcb.listTracks', {}).then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+      expect(busy).toMatchObject({
+        code: 'BRIDGE_NOT_READY',
+        message: expect.stringContaining('DOCUMENT_FOCUS_BUSY'),
+      });
+      releaseOwner();
+      await ownerSwitch;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(received).toEqual([]);
+
+      // Without an owner switch in progress a relayed read and a schematic write go through.
+      await expect(follower.call('pcb.listTracks', {})).resolves.toEqual({});
+      await expect(
+        follower.call('api.call', { path: 'SCH_PrimitiveWire.create', args: [] }),
+      ).resolves.toEqual({});
+      expect(received).toEqual(['pcb.listTracks', 'api.call']);
     } finally {
       extension?.close();
       follower.disconnect('test complete');
