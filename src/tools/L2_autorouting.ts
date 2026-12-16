@@ -3,6 +3,12 @@ import * as path from 'node:path';
 import { z } from 'zod';
 import { type ToolDefinition, type ToolContext } from './types.js';
 import { type EnvConfig } from '../config/env.js';
+import {
+  admittedPcbHandler,
+  isPcbWriterRefusedError,
+  runWithPcbWriterAdmission,
+  type AdmittedHandlerOptions,
+} from './pcb-writer-admission.js';
 import { planFloorplan, type FloorplanInput } from '../pcb-layout/floorplan.js';
 import {
   applyLayoutPlacementOperations,
@@ -406,6 +412,111 @@ async function readPostRouteEvidence(ctx: ToolContext, projectId: string, pcbUui
   return { drcSummary, constraintReportSummary };
 }
 
+interface AutorouteRequest {
+  projectId: string;
+  routingNets?: 'selected' | 'selectedComponents' | string[];
+  cornerStyle?: '45' | '90';
+  existingPrimitiveMode?: 'keep' | 'remove';
+  optimization?: 'completion' | 'faster';
+  layers?: number[];
+  ignoreNets?: string[];
+}
+
+/** Run the native autorouter on the admitted target, then read DRC and constraint evidence. */
+async function routeAndReport(
+  ctx: ToolContext,
+  p: AutorouteRequest,
+  target: { expectedPcbUuid: string; expectedProjectUuid: string },
+  preflightSummary: AutoroutePreflightSummary,
+) {
+  let autorouteStarted: boolean;
+  let autorouteResult:
+    | {
+        started: boolean;
+        total_nets_count?: number;
+        success_nets_count?: number;
+        failed_nets?: string[];
+        duration_ms?: number;
+      }
+    | undefined;
+  let autorouteError: string | undefined;
+
+  try {
+    const props = {
+      RoutingNets: p.routingNets,
+      cornerStyle: p.cornerStyle ? CORNER_STYLE_VALUES[p.cornerStyle] : undefined,
+      existingPrimitiveMode: p.existingPrimitiveMode,
+      optimization: p.optimization ? OPTIMIZATION_VALUES[p.optimization] : undefined,
+      layers: p.layers,
+      ignoreNets: p.ignoreNets,
+    };
+    const result = await ctx.bridge.call(
+      'api.call',
+      { path: 'PCB_Document.autoRouting', args: [props], ...target },
+      { timeoutMs: AUTOROUTE_TIMEOUT_MS },
+    );
+    if (!hasAutorouteTargetEvidence(result, target))
+      throw new Error(
+        'Native autoroute target evidence is missing or mismatched; outcome unverified. Inspect the intended PCB before retrying.',
+      );
+    const data = result as { result?: Record<string, unknown> };
+    const inner = (data.result ?? data) as {
+      success?: boolean;
+      totalNetsCount?: number;
+      successNetsCount?: number;
+      failedNets?: string[];
+      duration?: number;
+    };
+    autorouteStarted = inner.success === true;
+    autorouteResult = {
+      started: autorouteStarted,
+      total_nets_count: inner.totalNetsCount,
+      success_nets_count: inner.successNetsCount,
+      failed_nets: inner.failedNets,
+      duration_ms: inner.duration,
+    };
+  } catch (err) {
+    autorouteError = err instanceof Error ? err.message : String(err);
+    return {
+      ...AUTOROUTE_PERSISTENCE_UNVERIFIED,
+      success: false,
+      project_id: p.projectId,
+      overall_verdict: 'failed' as const,
+      blocked_by_preflight: false,
+      preflight: { passed: true, ...preflightSummary },
+      summary:
+        'Autoroute could not be verified. The native API is version-sensitive; inspect the intended PCB before any retry because a write may have occurred. Persistence unverified.',
+      not_available: true,
+      error: autorouteError,
+    };
+  }
+
+  const { drcSummary, constraintReportSummary } = await readPostRouteEvidence(
+    ctx,
+    p.projectId,
+    target.expectedPcbUuid,
+  );
+
+  const overallVerdict = computeOverallVerdict(
+    autorouteStarted,
+    drcSummary?.passed,
+    constraintReportSummary?.verdict,
+  );
+
+  return {
+    ...AUTOROUTE_PERSISTENCE_UNVERIFIED,
+    success: autorouteStarted,
+    project_id: p.projectId,
+    overall_verdict: overallVerdict,
+    blocked_by_preflight: false,
+    preflight: { passed: true, ...preflightSummary },
+    autoroute_result: autorouteResult,
+    post_route_drc: drcSummary,
+    post_route_constraint_report: constraintReportSummary,
+    summary: summaryForVerdict(overallVerdict),
+  };
+}
+
 function registerAutorouteTool(registry: { register: (def: ToolDefinition) => void }) {
   registry.register({
     name: 'easyeda_pcb_autoroute',
@@ -537,92 +648,19 @@ function registerAutorouteTool(registry: { register: (def: ToolDefinition) => vo
       if (!(await readAutorouteTarget(ctx, p.projectId, target.expectedPcbUuid)))
         return blockedAutorouteTarget(p.projectId);
 
-      let autorouteStarted: boolean;
-      let autorouteResult:
-        | {
-            started: boolean;
-            total_nets_count?: number;
-            success_nets_count?: number;
-            failed_nets?: string[];
-            duration_ms?: number;
-          }
-        | undefined;
-      let autorouteError: string | undefined;
-
+      // Shared PCB writer admission on the verified target, taken right before the native
+      // autorouter and held through the post-route read-back; an unknown run is settled.
       try {
-        const props = {
-          RoutingNets: p.routingNets,
-          cornerStyle: p.cornerStyle ? CORNER_STYLE_VALUES[p.cornerStyle] : undefined,
-          existingPrimitiveMode: p.existingPrimitiveMode,
-          optimization: p.optimization ? OPTIMIZATION_VALUES[p.optimization] : undefined,
-          layers: p.layers,
-          ignoreNets: p.ignoreNets,
-        };
-        const result = await ctx.bridge.call(
-          'api.call',
-          { path: 'PCB_Document.autoRouting', args: [props], ...target },
-          { timeoutMs: AUTOROUTE_TIMEOUT_MS },
+        return await runWithPcbWriterAdmission(
+          ctx,
+          { expectedPcbUuid: target.expectedPcbUuid },
+          { what: 'PCB_Document.autoRouting', isUnknown: autorouteOutcomeUnknown },
+          (admitted) => routeAndReport(admitted, p, target, preflightSummary),
         );
-        if (!hasAutorouteTargetEvidence(result, target))
-          throw new Error(
-            'Native autoroute target evidence is missing or mismatched; outcome unverified. Inspect the intended PCB before retrying.',
-          );
-        const data = result as { result?: Record<string, unknown> };
-        const inner = (data.result ?? data) as {
-          success?: boolean;
-          totalNetsCount?: number;
-          successNetsCount?: number;
-          failedNets?: string[];
-          duration?: number;
-        };
-        autorouteStarted = inner.success === true;
-        autorouteResult = {
-          started: autorouteStarted,
-          total_nets_count: inner.totalNetsCount,
-          success_nets_count: inner.successNetsCount,
-          failed_nets: inner.failedNets,
-          duration_ms: inner.duration,
-        };
       } catch (err) {
-        autorouteError = err instanceof Error ? err.message : String(err);
-        return {
-          ...AUTOROUTE_PERSISTENCE_UNVERIFIED,
-          success: false,
-          project_id: p.projectId,
-          overall_verdict: 'failed' as const,
-          blocked_by_preflight: false,
-          preflight: { passed: true, ...preflightSummary },
-          summary:
-            'Autoroute could not be verified. The native API is version-sensitive; inspect the intended PCB before any retry because a write may have occurred. Persistence unverified.',
-          not_available: true,
-          error: autorouteError,
-        };
+        if (!isPcbWriterRefusedError(err)) throw err;
+        return { ...blockedAutorouteTarget(p.projectId), error: err.message };
       }
-
-      const { drcSummary, constraintReportSummary } = await readPostRouteEvidence(
-        ctx,
-        p.projectId,
-        target.expectedPcbUuid,
-      );
-
-      const overallVerdict = computeOverallVerdict(
-        autorouteStarted,
-        drcSummary?.passed,
-        constraintReportSummary?.verdict,
-      );
-
-      return {
-        ...AUTOROUTE_PERSISTENCE_UNVERIFIED,
-        success: autorouteStarted,
-        project_id: p.projectId,
-        overall_verdict: overallVerdict,
-        blocked_by_preflight: false,
-        preflight: { passed: true, ...preflightSummary },
-        autoroute_result: autorouteResult,
-        post_route_drc: drcSummary,
-        post_route_constraint_report: constraintReportSummary,
-        summary: summaryForVerdict(overallVerdict),
-      };
     },
   });
 }
@@ -734,13 +772,47 @@ function registerExportRouteContextTool(registry: { register: (def: ToolDefiniti
   });
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** A failed autoroute after the native call may have run: "a write may have occurred". */
+function autorouteOutcomeUnknown(out: unknown): boolean {
+  return (
+    isRecord(out) &&
+    out.overall_verdict === 'failed' &&
+    out.persistence_status === 'unverified' &&
+    out.not_available === true
+  );
+}
+
+/**
+ * Shared PCB writer admission (pcb-writer-admission.ts) for a floorplan apply: the PCB is
+ * pinned and admitted before any write and held through the read-back; an unknown verdict is
+ * settled before release. The autoroute run admits its verified target in its handler.
+ */
+const ADMITTED_AUTOROUTING_WRITES: Record<string, AdmittedHandlerOptions> = {
+  easyeda_pcb_floorplan: {
+    what: 'floorplan placement',
+    applies: (params) => isRecord(params) && params.mode === 'apply',
+  },
+};
+
 function registerAutoroutingTools(
-  registry: { register: (def: ToolDefinition) => void },
+  target: { register: (def: ToolDefinition) => void },
   _config: EnvConfig,
 ) {
+  const registry = {
+    register: (def: ToolDefinition) => {
+      const admitted = ADMITTED_AUTOROUTING_WRITES[def.name];
+      target.register(
+        admitted ? { ...def, handler: admittedPcbHandler(def.handler, admitted) } : def,
+      );
+    },
+  };
   registerFloorplanTool(registry);
   registerAutorouteTool(registry);
-  registerExportRouteContextTool(registry);
+  registerExportRouteContextTool(target);
 }
 
 export { registerAutoroutingTools };

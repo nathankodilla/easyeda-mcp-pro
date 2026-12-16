@@ -5,6 +5,8 @@ import {
   resetAutoJobBaselinesForTests,
 } from '../../../src/tools/L1_pcb_jobs.js';
 import type { ToolContext } from '../../../src/tools/types.js';
+import { getOpenGroup } from '../../../src/tools/pcb-command-group.js';
+import { ADMISSION_BLOCKERS, pcbWritesIn } from './pcb-admission-blockers.js';
 
 type Json = Record<string, unknown>;
 type Fault = 'timeout' | 'false' | 'null' | 'throw' | 'mismatch' | 'not_found';
@@ -322,10 +324,27 @@ describe('PCB auto job and schematic auto-arrange tools (stream F)', () => {
       ]);
     });
 
+    it.each(ADMISSION_BLOCKERS)('refuses to start or cancel a job while %s', async (_, block) => {
+      await job({ action: 'start_route', ...apply });
+      block('pcb-1');
+      for (const input of [
+        { action: 'start_layout' },
+        { action: 'cancel', jobId: 'job-1' },
+      ] as const) {
+        eda.calls = [];
+        const out = await job({ ...input, ...apply });
+        expect(out).toMatchObject({ writeOutcome: 'not_attempted' });
+        expect(JSON.stringify(out)).toMatch(/COMMAND_GROUP_(BUSY|DANGLING)/);
+        expect(pcbWritesIn(eda.calls.map((c) => [c.method, c.params]))).toEqual([]);
+      }
+    });
+
     it('reports unknown (no retry) when the start times out', async () => {
       eda.faults.set('PCB_Document.startAutoRouting', 'timeout');
       const out = await job({ action: 'start_route', ...apply });
       expect(out.writeOutcome).toBe('unknown');
+      // Settled as a dangling marker before the admission was released.
+      expect(getOpenGroup('pcb-1')).toMatchObject({ owner: 'ungrouped-write', state: 'dangling' });
       expect(eda.nativePaths().filter((p) => p === 'PCB_Document.startAutoRouting')).toHaveLength(
         1,
       );

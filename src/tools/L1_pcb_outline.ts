@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { type ToolRegistry } from './registry.js';
 import type { ToolContext } from './types.js';
+import { runWithPcbWriterAdmission } from './pcb-writer-admission.js';
 
 /** EasyEDA Pro PCB layer id for the board outline (see isBoardOutlineLayer in the extension). */
 const BOARD_OUTLINE_LAYER = 11;
@@ -82,6 +83,22 @@ function primitiveIdOf(value: unknown): string | undefined {
     ? state.PrimitiveId
     : undefined;
 }
+
+const UNKNOWN_OUTLINE_STATUSES = new Set([
+  'create_unverified',
+  'readback_unavailable',
+  'readback_pending',
+]);
+
+/** Outline statuses that leave the board state unknown (a polyline may exist unverified). */
+function outlineOutcomeUnknown(out: unknown): boolean {
+  const status = (out as { status?: unknown } | null)?.status;
+  if (typeof status !== 'string') return false;
+  return UNKNOWN_OUTLINE_STATUSES.has(status) || status.endsWith('_rollback_incomplete');
+}
+
+/** Shared PCB writer admission for an outline write (pcb-writer-admission.ts). */
+const OUTLINE_ADMISSION = { what: 'board outline', isUnknown: outlineOutcomeUnknown };
 
 function isTargetRefusal(error: unknown): boolean {
   const code = (error as { code?: unknown } | null)?.code;
@@ -354,8 +371,13 @@ export function registerPcbOutlineTools(registry: ToolRegistry): void {
     },
     inputSchema: outlineInput,
     outputSchema: outlineOutput,
-    handler: async (ctx: ToolContext, params: unknown) =>
-      setBoardOutline(ctx, outlineInput.parse(params)),
+    // Parsed first (expectedPcbUuid is required), then the shared PCB writer admission.
+    handler: async (ctx: ToolContext, params: unknown) => {
+      const input = outlineInput.parse(params);
+      return runWithPcbWriterAdmission(ctx, input, OUTLINE_ADMISSION, (admitted) =>
+        setBoardOutline(admitted, input),
+      );
+    },
   });
 }
 
@@ -364,6 +386,7 @@ export {
   confirmTarget,
   errorText,
   isTargetRefusal,
+  OUTLINE_ADMISSION,
   outlinePresence,
   primitiveIdOf,
   readDimensions,

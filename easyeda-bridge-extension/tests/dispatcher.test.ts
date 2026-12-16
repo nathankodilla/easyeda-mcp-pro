@@ -2650,6 +2650,8 @@ describe('createDispatcher', () => {
           footprintUuid: 'fp-uuid',
           footprintLibraryUuid: 'proj-uuid',
           deviceName: 'Res_0603',
+          deviceUuid: 'dev-uuid',
+          deviceLibraryUuid: 'proj-uuid',
           x: 11000,
           y: 6000,
           rotation: 0,

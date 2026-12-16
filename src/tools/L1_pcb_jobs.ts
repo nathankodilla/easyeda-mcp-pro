@@ -40,6 +40,7 @@ import {
   type OpFrame,
 } from './native-op-runner.js';
 import { isBridgeTimeout } from './native-call.js';
+import { outcomeUnknown, runAdmittedWrite, tryAdmitPcbWriter } from './pcb-command-group.js';
 import { currentPcbProjectId } from './L1_pcb_primitives.js';
 import { type ToolRegistry } from './registry.js';
 import { type ToolContext, type ToolDefinition } from './types.js';
@@ -268,6 +269,22 @@ async function startJob(ctx: ToolContext, input: AutoJobInput, raw: unknown): Pr
   const readBack = { before: summarizeBaseline(baseline) };
   if (input.mode === 'preview')
     return buildOpOutput(frame, [], { writeOutcome: 'not_attempted', readBack });
+  // Shared PCB writer admission immediately before the start; held through its status read.
+  const admission = tryAdmitPcbWriter(pinned.uuid);
+  if ('refusal' in admission) return refuseOp(frame, [admission.refusal], readBack);
+  return runAdmittedWrite(admission, step.path, outcomeUnknown, () =>
+    dispatchStart(ctx, frame, pinned, step, baseline),
+  );
+}
+
+async function dispatchStart(
+  ctx: ToolContext,
+  frame: OpFrame,
+  pinned: PinnedTargetDocument,
+  step: { path: string; args: unknown[] },
+  baseline: JobBaseline,
+): Promise<JobOutput> {
+  const readBack = { before: summarizeBaseline(baseline) };
   let result: unknown;
   try {
     result = await pinnedCall(ctx, pinned, step.path, step.args, {

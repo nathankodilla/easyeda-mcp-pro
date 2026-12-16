@@ -33,7 +33,13 @@ describe('PCB component transform resilience', () => {
         connected: true,
         call: vi.fn((method: string, params: unknown) =>
           method === 'api.call'
-            ? Promise.resolve({ result: { uuid: 'project-uuid-1' } })
+            ? Promise.resolve({
+                // The admitted write pins the focused PCB first (DMT_SelectControl).
+                result:
+                  (params as { path?: string })?.path === 'DMT_SelectControl.getCurrentDocumentInfo'
+                    ? { uuid: 'pcb-1', documentType: 3 }
+                    : { uuid: 'project-uuid-1' },
+              })
             : bridgeCall(method, params),
         ) as ToolContext['bridge']['call'],
       },

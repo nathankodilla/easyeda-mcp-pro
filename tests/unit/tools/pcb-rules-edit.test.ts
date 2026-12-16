@@ -11,6 +11,8 @@ import {
 import { registerPcbRulesEditTools } from '../../../src/tools/L1_pcb_rules_edit.js';
 import { sha256Json } from '../../../src/pcb-layout/rule-patch.js';
 import type { ToolContext } from '../../../src/tools/types.js';
+import { getOpenGroup } from '../../../src/tools/pcb-command-group.js';
+import { ADMISSION_BLOCKERS } from './pcb-admission-blockers.js';
 
 type Json = Record<string, unknown>;
 type WriteMode = 'ok' | 'false' | 'false-applied' | 'mangle' | 'timeout' | 'not_connected';
@@ -232,6 +234,20 @@ describe('easyeda_pcb_edit_design_rules', () => {
     expect((saved.before as Json).Track).toEqual({ Default: { min: 6, max: 100 } });
   });
 
+  it.each(ADMISSION_BLOCKERS)('refuses the overwrite while %s', async (_, block) => {
+    const preview = await run({ target: 'current', patch: trackPatch });
+    block(PCB);
+    const out = await run({
+      ...apply,
+      target: 'current',
+      patch: trackPatch,
+      expectedBaselineSha256: preview.baselineSha256,
+    });
+    expect(out).toMatchObject({ writeOutcome: 'not_attempted' });
+    expect(JSON.stringify(out)).toMatch(/COMMAND_GROUP_(BUSY|DANGLING)/);
+    expect(fake.writes).toHaveLength(0);
+  });
+
   it('refuses when the baseline changed since preview', async () => {
     const out = await run({
       ...apply,
@@ -396,6 +412,9 @@ describe('easyeda_pcb_edit_design_rules', () => {
     expect(out.rollback).toBeUndefined();
     expect(fake.writes).toHaveLength(1);
     expect((out.errors as string[])[0]).toMatch(/^BRIDGE_TIMEOUT/);
+    // The unknown overwrite is settled (dangling marker) before the admission is released.
+    expect((out.errors as string[]).join(' ')).toMatch(/COMMAND_GROUP_DANGLING/);
+    expect(getOpenGroup(PCB)).toMatchObject({ owner: 'ungrouped-write', state: 'dangling' });
   });
 
   it('maps a request that never reached EasyEDA to not_attempted', async () => {

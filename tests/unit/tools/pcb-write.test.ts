@@ -24,8 +24,21 @@ describe('PCB Write Tools', () => {
   let registry: ToolRegistry;
   let context: ToolContext;
   let bridgeCall: any;
+  /**
+   * Legacy PCB writes pin the focused PCB and guard every pcb.* / api.call request with it.
+   * By default the harness answers that focus read itself (FOCUSED_PCB) and drops the injected
+   * guard before forwarding to bridgeCall; tests that route focus through bridgeCall clear it.
+   */
+  let autoFocus: boolean;
+  const FOCUSED_PCB = 'pcb-focused';
+  const harnessParams = (params: unknown) => {
+    if (!params || typeof params !== 'object') return params;
+    const { expectedPcbUuid, ...rest } = params as Record<string, unknown>;
+    return expectedPcbUuid === FOCUSED_PCB ? rest : params;
+  };
 
   beforeEach(() => {
+    autoFocus = true;
     registry = new ToolRegistry();
     const config = EnvSchema.parse({ NODE_ENV: 'test' });
     registerPcbWriteTools(registry, config);
@@ -39,12 +52,14 @@ describe('PCB Write Tools', () => {
       profile: 'full',
       bridge: {
         connected: true,
-        call: vi.fn((method: string, params: unknown) =>
-          method === 'api.call' &&
-          (params as { path?: string })?.path === 'DMT_Project.getCurrentProjectInfo'
-            ? Promise.resolve({ result: { uuid: 'project-uuid-1' } })
-            : bridgeCall(method, params),
-        ) as ToolContext['bridge']['call'],
+        call: vi.fn((method: string, params: unknown) => {
+          const path = method === 'api.call' ? (params as { path?: string })?.path : undefined;
+          if (path === 'DMT_Project.getCurrentProjectInfo')
+            return Promise.resolve({ result: { uuid: 'project-uuid-1' } });
+          if (autoFocus && path === 'DMT_SelectControl.getCurrentDocumentInfo')
+            return Promise.resolve({ result: { documentType: 3, uuid: FOCUSED_PCB } });
+          return bridgeCall(method, harnessParams(params));
+        }) as ToolContext['bridge']['call'],
       },
       config: {
         bridgeTimeoutMs: 1000,
@@ -1295,6 +1310,8 @@ describe('PCB Write Tools', () => {
           },
         }),
       );
+      // Each unknown outcome leaves an ungrouped-write marker that refuses the next write.
+      resetPcbCommandGroupsForTests();
       const result = await tool.handler(context, {
         points,
         layer: 1,
@@ -1302,9 +1319,10 @@ describe('PCB Write Tools', () => {
         confirmWrite: true,
       });
       expect(tool.outputSchema.safeParse(result).success).toBe(true);
+      expect(getOpenGroup(FOCUSED_PCB)).toMatchObject({ owner: 'ungrouped-write' });
       expect(result).toEqual({
         success: false,
-        error: 'Focused PCB changed',
+        error: expect.stringMatching(/^Focused PCB changed COMMAND_GROUP_DANGLING: /),
         createdPrimitiveIds: ['seg-1'],
         rolledBack: false,
         rollbackStatus: 'not_attempted',
@@ -1326,6 +1344,7 @@ describe('PCB Write Tools', () => {
         },
       }),
     );
+    resetPcbCommandGroupsForTests();
     const odd = await tool.handler(context, { points, layer: 1, width: 10, confirmWrite: true });
     expect(odd).toMatchObject({ writeOutcome: 'unknown', rolledBack: false });
     expect((odd as { rollbackStatus?: string }).rollbackStatus).toBeUndefined();
@@ -1570,6 +1589,7 @@ describe('PCB Write Tools', () => {
   });
 
   it('easyeda_pcb_rebuild_copper omits confirmation from the bridge call and returns verified results', async () => {
+    autoFocus = false;
     const tool = registry.get('easyeda_pcb_rebuild_copper');
     const reply = {
       success: true,
@@ -1614,6 +1634,7 @@ describe('PCB Write Tools', () => {
   });
 
   it('easyeda_pcb_rebuild_copper warns that timeout outcomes must be inspected before retry', async () => {
+    autoFocus = false;
     const tool = registry.get('easyeda_pcb_rebuild_copper');
     bridgeCall.mockImplementation(async (method: string) => {
       if (method === 'api.call') return { result: { documentType: 3, uuid: 'pcb-1' } };
@@ -1639,6 +1660,9 @@ describe('PCB Write Tools', () => {
   });
 
   describe('easyeda_pcb_rebuild_copper strategy', () => {
+    beforeEach(() => {
+      autoFocus = false;
+    });
     const focusedPcb = { result: { documentType: 3, uuid: 'pcb-1' } };
     const instanceReply = {
       success: true,
@@ -2920,17 +2944,19 @@ describe('PCB Write Tools', () => {
     'fails closed without a focused PCB UUID (%j)',
     async (response) => {
       const tool = registry.get('easyeda_pcb_modify_component');
-      context.bridge.call = vi.fn(async () => response) as typeof context.bridge.call;
+      const call = vi.fn(async () => response);
+      context.bridge.call = call as typeof context.bridge.call;
 
-      const result = await tool?.handler(context, {
-        primitiveId: 'comp-1',
-        mode: 'apply',
-        xMil: 15,
-        confirmWrite: true,
-      });
-
-      expect(result).toMatchObject({ success: false, applied: false });
-      expect(result?.error).toContain('Focused PCB project UUID');
+      // The implicit PCB pin cannot read a focused PCB: refused before admission or any write.
+      await expect(
+        tool?.handler(context, {
+          primitiveId: 'comp-1',
+          mode: 'apply',
+          xMil: 15,
+          confirmWrite: true,
+        }),
+      ).rejects.toMatchObject({ code: 'NO_FOCUSED_DOCUMENT', writeOutcome: 'not_attempted' });
+      expect(call).toHaveBeenCalledTimes(1);
       expect(bridgeCall).not.toHaveBeenCalled();
     },
   );
@@ -3329,6 +3355,9 @@ describe('PCB Write Tools', () => {
     expect(result?.error).toContain('read-back');
   });
   describe('codex-r6 #1: legacy PCB writes take the shared writer admission', () => {
+    beforeEach(() => {
+      autoFocus = false;
+    });
     const focusedPcb = { result: { documentType: 3, uuid: 'pcb-1' } };
     const instanceReply = {
       success: true,

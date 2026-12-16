@@ -546,6 +546,26 @@ describe('ambiguous returned outcome (R6 #4)', () => {
     expect(next.code).toBe('COMMAND_GROUP_DANGLING');
   });
 
+  it('settles a run marked ambiguous that then throws, before releasing the writer', async () => {
+    const { ctx } = fakeContext({});
+    const throwAfterMarking = async (handle: { markAmbiguous(reason: string): void }) => {
+      handle.markAmbiguous('create threw after dispatch');
+      throw new Error('native exploded');
+    };
+    await expect(runInPcbCommandGroup(ctx, 'x', OPTS, throwAfterMarking)).rejects.toThrow(
+      'native exploded',
+    );
+    expect(ungroupedWriterCount(PCB)).toBe(0);
+    expect(getOpenGroup(PCB)).toMatchObject({ owner: 'ungrouped-write', state: 'dangling' });
+
+    resetPcbCommandGroupsForTests();
+    recordBegin(PCB, 'ext', 'user batch', 'external');
+    await expect(runInPcbCommandGroup(ctx, 'x', OPTS, throwAfterMarking)).rejects.toThrow(
+      'native exploded',
+    );
+    expect(getOpenGroup(PCB)).toMatchObject({ groupId: 'ext', state: 'dangling' });
+  });
+
   it('commits as before when nothing is marked ambiguous', async () => {
     const { ctx } = fakeContext({
       [PCB_COMMAND_GROUP_PATHS.begin]: () => ({ groupId: 'g1' }),

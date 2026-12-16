@@ -771,6 +771,55 @@ export async function withPcbWriterAdmission<T>(
   }
 }
 
+/**
+ * admitPcbWriter for callers that return a structured refusal instead of throwing: the
+ * admission, or the refusal text and code (nothing was sent). Call immediately before dispatch.
+ */
+export function tryAdmitPcbWriter(
+  pcbUuid: string,
+): PcbWriterAdmission | { refusal: string; code: string } {
+  try {
+    return admitPcbWriter(pcbUuid);
+  } catch (err) {
+    if (!isPcbCommandGroupError(err)) throw err;
+    return { refusal: `${err.code}: ${err.message}`, code: err.code };
+  }
+}
+
+/** The "COMMAND_GROUP_DANGLING: ..." line for a settled ambiguous admitted write. */
+export function admissionDanglingError(admission: Pick<PcbWriterAdmission, 'mechanism'>): string {
+  const hint = admission.mechanism === 'none' ? UNGROUPED_DANGLING_HINT : DANGLING_GROUP_HINT;
+  return `COMMAND_GROUP_DANGLING: ${hint}`;
+}
+
+/**
+ * Run an admitted write through its read-back while holding the admission. An ambiguous
+ * verdict (ambiguous(out), e.g. writeOutcome 'unknown') or an error thrown after admission is
+ * settled BEFORE the reservation is released; a recorded marker adds the dangling hint.
+ */
+export async function runAdmittedWrite<T extends { errors: string[] }>(
+  admission: PcbWriterAdmission,
+  what: string,
+  ambiguous: (out: T) => boolean,
+  write: () => Promise<T>,
+): Promise<T> {
+  try {
+    const out = await write();
+    if (!ambiguous(out) || !admission.settleAmbiguous(`${what} outcome unknown`)) return out;
+    return { ...out, errors: [...out.errors, admissionDanglingError(admission)] };
+  } catch (err) {
+    if (!isPreNativeRefusal(err)) admission.settleAmbiguous(`${what} failed: ${errorText(err)}`);
+    throw err;
+  } finally {
+    admission.release();
+  }
+}
+
+/** writeOutcome 'unknown': the default ambiguity test for runAdmittedWrite. */
+export function outcomeUnknown(out: { writeOutcome?: unknown }): boolean {
+  return out.writeOutcome === 'unknown';
+}
+
 async function runInExternalGroup<T>(
   pcbUuid: string,
   groupId: string,
@@ -785,7 +834,11 @@ async function runInExternalGroup<T>(
     );
     return { result, mechanism: 'external-group', rollback: 'not_needed', groupId, ...settled };
   } catch (err) {
-    if (isBridgeTimeout(err))
+    // fn marked the run ambiguous and then threw: still settled before release.
+    const reason = ambiguousReason();
+    if (reason !== undefined)
+      markDanglingIfCurrent(pcbUuid, groupId, `ambiguous write inside external group: ${reason}`);
+    else if (isBridgeTimeout(err))
       markDanglingIfCurrent(pcbUuid, groupId, `timeout inside external group: ${errorText(err)}`);
     throw err;
   } finally {
@@ -807,8 +860,12 @@ async function runUngrouped<T>(
     );
     return { result, mechanism: 'none', rollback: 'not_needed', ...settled };
   } catch (err) {
-    // Same rule as a timeout inside a group: settled before the reservation is released.
-    if (isBridgeTimeout(err))
+    // Same rule as a timeout inside a group (or fn marked the run ambiguous, then threw):
+    // settled before the reservation is released.
+    const reason = ambiguousReason();
+    if (reason !== undefined)
+      markUngroupedDangling(pcbUuid, `ungrouped PCB write outcome unknown: ${reason}`);
+    else if (isBridgeTimeout(err))
       markUngroupedDangling(pcbUuid, `ungrouped PCB write timed out: ${errorText(err)}`);
     throw err;
   } finally {

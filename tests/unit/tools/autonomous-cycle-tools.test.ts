@@ -8,6 +8,8 @@ import { registerProjectLifecycleTools } from '../../../src/tools/L1_project_lif
 import { registerExportTools } from '../../../src/tools/L1_export.js';
 import type { ToolContext } from '../../../src/tools/types.js';
 import { EnvSchema } from '../../../src/config/env.js';
+import { getOpenGroup } from '../../../src/tools/pcb-command-group.js';
+import { ADMISSION_BLOCKERS, admissionRefusal } from './pcb-admission-blockers.js';
 
 describe('autonomous cycle tools', () => {
   let registry: ToolRegistry;
@@ -121,10 +123,19 @@ describe('autonomous cycle tools', () => {
     expect(options.timeoutMs).toBeGreaterThanOrEqual(60_000);
   });
 
+  /** Answer the writer admission's focus read with PCB pcb1, then reply to every other call. */
+  function focusedPcbThen(reply: unknown): void {
+    call.mockImplementation(async (method: string, params?: { path?: string }) =>
+      method === 'api.call' && params?.path === 'DMT_SelectControl.getCurrentDocumentInfo'
+        ? { result: { uuid: 'pcb1', documentType: 3 } }
+        : reply,
+    );
+  }
+
   it('easyeda_pcb_import_from_schematic forwards the project and waits for the import', async () => {
     const tool = registry.get('easyeda_pcb_import_from_schematic')!;
     expect(() => tool.inputSchema.parse({ projectId: 'p1' })).toThrow();
-    call.mockResolvedValue({
+    focusedPcbThen({
       success: true,
       status: 'imported',
       projectId: 'p1',
@@ -133,19 +144,38 @@ describe('autonomous cycle tools', () => {
     });
     const result = await tool.handler(context, { projectId: 'p1', confirmWrite: true });
     expect(result).toMatchObject({ success: true, status: 'imported', schematicId: 'sch1' });
-    const [method, , options] = call.mock.calls[0]!;
+    // The focused PCB is pinned for the writer admission, then the import is guarded with it.
+    const [method, params, options] = call.mock.calls[1]!;
     expect(method).toBe('pcb.importFromSchematic');
+    expect(params).toMatchObject({ projectId: 'p1', expectedPcbUuid: 'pcb1' });
     expect(options.timeoutMs).toBeGreaterThanOrEqual(60_000);
+    expect(getOpenGroup('pcb1')).toBeUndefined();
   });
+
+  it.each(ADMISSION_BLOCKERS)(
+    'easyeda_pcb_import_from_schematic is refused before the import while %s',
+    async (_, block) => {
+      focusedPcbThen({ success: true, status: 'imported' });
+      block('pcb1');
+      await admissionRefusal(() =>
+        registry
+          .get('easyeda_pcb_import_from_schematic')!
+          .handler(context, { projectId: 'p1', confirmWrite: true }),
+      );
+      expect(call.mock.calls.map(([method]) => method)).toEqual(['api.call']);
+    },
+  );
 
   it('easyeda_pcb_import_from_schematic does not invent success from a malformed reply', async () => {
     const tool = registry.get('easyeda_pcb_import_from_schematic')!;
-    call.mockResolvedValue({ unexpected: true });
+    focusedPcbThen({ unexpected: true });
     await expect(tool.handler(context, { projectId: 'p1', confirmWrite: true })).resolves.toEqual({
       success: false,
       status: 'native_outcome_unverified',
       projectId: 'p1',
     });
+    // The unverified import is settled before the admission is released.
+    expect(getOpenGroup('pcb1')).toMatchObject({ owner: 'ungrouped-write' });
   });
 
   it('easyeda_export_3d writes the STEP file and reports its size and SHA-256', async () => {

@@ -23,6 +23,9 @@ describe('verified PCB component batch placement', () => {
     registerPcbWriteTools(registry, EnvSchema.parse({ NODE_ENV: 'test' }));
     state = initial.map((item) => ({ ...item }));
     bridgeCall = vi.fn(async (method: string, params: any) => {
+      // The admitted write pins the focused PCB first (DMT_SelectControl).
+      if (method === 'api.call' && params?.path === 'DMT_SelectControl.getCurrentDocumentInfo')
+        return { result: { uuid: 'pcb-1', documentType: 3 } };
       if (method === 'api.call') return { result: { uuid: 'project-uuid-1' } };
       if (method === 'pcb.listComponents')
         return { total: state.length, items: state.map((item) => ({ ...item })) };

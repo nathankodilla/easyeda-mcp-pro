@@ -3,6 +3,8 @@ import { ToolRegistry, getRequiredToolScopes } from '../../../src/tools/registry
 import { registerPcbOutlineTools } from '../../../src/tools/L1_pcb_outline.js';
 import type { ToolContext } from '../../../src/tools/types.js';
 import { EnvSchema } from '../../../src/config/env.js';
+import { getOpenGroup } from '../../../src/tools/pcb-command-group.js';
+import { ADMISSION_BLOCKERS, admissionRefusal } from './pcb-admission-blockers.js';
 
 describe('easyeda_pcb_set_board_outline', () => {
   const registry = new ToolRegistry();
@@ -206,6 +208,15 @@ describe('easyeda_pcb_set_board_outline', () => {
     expect(result).toMatchObject({ success: false, status: 'create_unverified' });
     expect(result).not.toHaveProperty('rolledBack');
     expect(call).not.toHaveBeenCalledWith('pcb.deleteComponent', expect.anything());
+    // The unknown create is settled as a dangling marker before the admission is released.
+    expect(getOpenGroup('pcb1')).toMatchObject({ owner: 'ungrouped-write', state: 'dangling' });
+  });
+
+  it.each(ADMISSION_BLOCKERS)('refuses before any write while %s', async (_, block) => {
+    scripted({});
+    block('pcb1');
+    await admissionRefusal(() => tool.handler(context, input));
+    expect(call).not.toHaveBeenCalled();
   });
 
   it('does not claim success when the native create returns no primitive id', async () => {

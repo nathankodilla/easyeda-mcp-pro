@@ -6,6 +6,8 @@ import { ToolRegistry } from '../../../src/tools/registry.js';
 import { type ToolContext } from '../../../src/tools/types.js';
 import { registerAutoroutingTools } from '../../../src/tools/L2_autorouting.js';
 import { EnvSchema } from '../../../src/config/env.js';
+import { getOpenGroup } from '../../../src/tools/pcb-command-group.js';
+import { ADMISSION_BLOCKERS, admissionRefusal, pcbWritesIn } from './pcb-admission-blockers.js';
 
 const validCircuitIR = {
   metadata: {},
@@ -48,6 +50,8 @@ function passingBoardData() {
   };
 }
 
+const FOCUSED_PCB = { uuid: 'pcb-1', parentProjectUuid: 'proj-1', documentType: 3 };
+
 describe('Autorouting Tools', () => {
   let registry: ToolRegistry;
   let context: ToolContext;
@@ -66,7 +70,16 @@ describe('Autorouting Tools', () => {
       profile: 'full',
       bridge: {
         connected: true,
-        call: bridgeCall,
+        // PCB writes pin the focused PCB (api.call) for the shared writer admission; the
+        // harness answers that read and forwards every other request to bridgeCall.
+        call: ((method: string, params?: unknown, opts?: unknown) =>
+          method === 'api.call' &&
+          (params as { path?: string } | undefined)?.path ===
+            'DMT_SelectControl.getCurrentDocumentInfo'
+            ? Promise.resolve({ result: FOCUSED_PCB })
+            : opts === undefined
+              ? bridgeCall(method, params)
+              : bridgeCall(method, params, opts)) as ToolContext['bridge']['call'],
       },
       config: {
         bridgeTimeoutMs: 1000,
@@ -181,13 +194,38 @@ describe('Autorouting Tools', () => {
 
       const applied = (await tool?.handler(context, input)) as any;
       expect(applied).toMatchObject({ success: true, applied: true, write_outcome: 'applied' });
-      expect(bridgeCall).toHaveBeenCalledWith('pcb.listComponents', { projectId: 'project-1' });
+      // Every request of the admitted apply is guarded with the pinned (focused) PCB.
+      expect(bridgeCall).toHaveBeenCalledWith('pcb.listComponents', {
+        projectId: 'project-1',
+        expectedPcbUuid: 'pcb-1',
+      });
 
       board.set('pcb-u1', { ...board.get('pcb-u1')!, x: 0, y: 0 });
       failModify = true;
       const unknown = (await tool?.handler(context, input)) as any;
       expect(unknown).toMatchObject({ success: false, applied: false, write_outcome: 'unknown' });
+      expect(getOpenGroup('pcb-1')).toMatchObject({ owner: 'ungrouped-write' });
     });
+
+    it.each(ADMISSION_BLOCKERS)(
+      'refuses a floorplan apply before any write while %s',
+      async (_, block) => {
+        block('pcb-1');
+        await admissionRefusal(() =>
+          registry.get('easyeda_pcb_floorplan')!.handler(context, {
+            circuitIR: validCircuitIR,
+            devices: [
+              { deviceId: 'dev-u1', ref: 'U1', primitiveId: 'pcb-u1', widthMm: 5, heightMm: 5 },
+            ],
+            board: { widthMm: 100, heightMm: 80 },
+            anchor: { x: 10, y: 10 },
+            mode: 'apply',
+            confirmWrite: true,
+          }),
+        );
+        expect(bridgeCall).not.toHaveBeenCalled();
+      },
+    );
 
     it('uses the current native rotation for bounds when a device omits rotation', async () => {
       const tool = registry.get('easyeda_pcb_floorplan');
@@ -854,6 +892,32 @@ describe('Autorouting Tools', () => {
           ([method, params]) => /save/i.test(method) || /save/i.test(String(params?.path ?? '')),
         ),
       ).toBe(false);
+    });
+
+    it.each(ADMISSION_BLOCKERS)('refuses before the autorouter runs while %s', async (_, block) => {
+      block('pcb-1');
+      const result = (await registry.get('easyeda_pcb_autoroute')?.handler(context, {
+        projectId: 'proj-1',
+        confirmWrite: true,
+        boardData: passingBoardData(),
+      })) as any;
+      expect(result).toMatchObject({ success: false, overall_verdict: 'blocked' });
+      expect(result.error).toMatch(/COMMAND_GROUP_(BUSY|DANGLING)/);
+      expect(pcbWritesIn(bridgeCall.mock.calls)).toEqual([]);
+    });
+
+    it('settles a timed-out autoroute as a dangling marker before release', async () => {
+      mockFocusedBridge(async (method: string) => {
+        if (method === 'api.call') throw new Error('Bridge request timed out');
+        return {};
+      });
+      const result = (await registry.get('easyeda_pcb_autoroute')?.handler(context, {
+        projectId: 'proj-1',
+        confirmWrite: true,
+        boardData: passingBoardData(),
+      })) as any;
+      expect(result).toMatchObject({ success: false, overall_verdict: 'failed' });
+      expect(getOpenGroup('pcb-1')).toMatchObject({ owner: 'ungrouped-write', state: 'dangling' });
     });
 
     it('reports failed (not silent success) when the autoroute bridge call throws', async () => {

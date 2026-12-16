@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import type { ToolRegistry } from './registry.js';
 import type { ToolContext, ToolDefinition } from './types.js';
+import { writeOutcomeForError } from './native-call.js';
+import { admittedPcbHandler } from './pcb-writer-admission.js';
 
 const projectId = z.string().trim().min(1).max(128);
 const documentEvidence = z.object({
@@ -109,6 +111,15 @@ function bridgeErrorCode(error: unknown): { errorCode?: string } {
   return typeof code === 'string' && /^[A-Z][A-Z0-9_]{2,63}$/.test(code)
     ? { errorCode: code }
     : { errorCode: 'BRIDGE_ERROR' };
+}
+
+/** An import reply that leaves the PCB state unknown (never a provable pre-send refusal). */
+function importOutcomeUnknown(out: unknown): boolean {
+  const reply = out as { status?: unknown; errorCode?: unknown } | null;
+  if (reply?.status === 'native_outcome_unverified') return true;
+  if (reply?.status !== 'native_outcome_unknown') return false;
+  const code = typeof reply.errorCode === 'string' ? reply.errorCode : undefined;
+  return code === undefined || writeOutcomeForError({ code }) === 'unknown';
 }
 
 function callWithBoundary(
@@ -261,20 +272,25 @@ export function registerProjectLifecycleTools(registry: Pick<ToolRegistry, 'regi
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     inputSchema: importInput,
     outputSchema: importOutput,
-    handler: async (ctx: ToolContext, raw: unknown) => {
-      const input = importInput.parse(raw);
-      const result = await callWithBoundary(
-        ctx,
-        'pcb.importFromSchematic',
-        input,
-        IMPORT_TIMEOUT_MS,
-      );
-      return resultOrSafeFailure(importOutput, result, {
-        success: false,
-        status: 'native_outcome_unverified',
-        projectId: input.projectId,
-      });
-    },
+    // Shared PCB writer admission (pcb-writer-admission.ts): pinned, admitted before the
+    // import and held through its reply; an unknown outcome is settled before release.
+    handler: admittedPcbHandler(
+      async (ctx: ToolContext, raw: unknown) => {
+        const input = importInput.parse(raw);
+        const result = await callWithBoundary(
+          ctx,
+          'pcb.importFromSchematic',
+          input,
+          IMPORT_TIMEOUT_MS,
+        );
+        return resultOrSafeFailure(importOutput, result, {
+          success: false,
+          status: 'native_outcome_unverified',
+          projectId: input.projectId,
+        });
+      },
+      { what: 'pcb.importFromSchematic', applies: () => true, isUnknown: importOutcomeUnknown },
+    ),
   } satisfies ToolDefinition);
 
   registry.register({

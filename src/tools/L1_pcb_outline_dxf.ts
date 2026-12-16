@@ -22,6 +22,7 @@ import {
   confirmTarget,
   errorText,
   isTargetRefusal,
+  OUTLINE_ADMISSION,
   outlinePresence,
   primitiveIdOf,
   readDimensions,
@@ -30,6 +31,7 @@ import {
 } from './L1_pcb_outline.js';
 import { type ToolRegistry } from './registry.js';
 import type { ToolContext } from './types.js';
+import { runWithPcbWriterAdmission } from './pcb-writer-admission.js';
 
 const MM_PER_MIL = 0.0254;
 /** An outline drawing is small; anything larger is not one. */
@@ -607,7 +609,15 @@ export function registerPcbOutlineDxfTools(registry: ToolRegistry): void {
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
     inputSchema: importInput,
     outputSchema: importOutput,
-    handler: async (ctx: ToolContext, params: unknown) =>
-      importDxfOutline(ctx, importInput.parse(params)),
+    // Parsed first (expectedPcbUuid is required), then the shared PCB writer admission.
+    handler: async (ctx: ToolContext, params: unknown) => {
+      const input = importInput.parse(params);
+      return runWithPcbWriterAdmission(
+        ctx,
+        input,
+        { ...OUTLINE_ADMISSION, what: 'DXF board outline' },
+        (admitted) => importDxfOutline(admitted, input),
+      );
+    },
   });
 }

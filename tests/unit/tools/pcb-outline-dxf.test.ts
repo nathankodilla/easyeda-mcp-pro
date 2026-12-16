@@ -7,6 +7,8 @@ import { EnvSchema } from '../../../src/config/env.js';
 import { registerPcbOutlineDxfTools } from '../../../src/tools/L1_pcb_outline_dxf.js';
 import { ToolRegistry } from '../../../src/tools/registry.js';
 import type { ToolContext } from '../../../src/tools/types.js';
+import { getOpenGroup } from '../../../src/tools/pcb-command-group.js';
+import { ADMISSION_BLOCKERS, admissionRefusal } from './pcb-admission-blockers.js';
 
 type Pairs = Array<[number, string | number]>;
 
@@ -478,9 +480,18 @@ describe('DXF board outline tools', () => {
         success: false,
         status: 'readback_unavailable',
         primitiveIds: ['o1', 'c1'],
-        error: 'bridge timeout',
+        // The unverified outline is settled with a dangling marker before release.
+        error: expect.stringMatching(/^bridge timeout COMMAND_GROUP_DANGLING: /),
       });
       expect(call).not.toHaveBeenCalledWith('pcb.deleteComponent', expect.anything());
+      expect(getOpenGroup('pcb1')).toMatchObject({ owner: 'ungrouped-write', state: 'dangling' });
+    });
+
+    it.each(ADMISSION_BLOCKERS)('refuses before any write while %s', async (_, block) => {
+      scripted({});
+      block('pcb1');
+      await admissionRefusal(() => importer.handler(context, input));
+      expect(call).not.toHaveBeenCalled();
     });
   });
 });

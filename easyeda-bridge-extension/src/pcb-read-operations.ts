@@ -434,6 +434,14 @@ export function createPcbReadOperations({
     return result;
   }
 
+  /** getState_Component() library device reference, for placement identity checks. */
+  function deviceReference(device: Record<string, unknown> | undefined): Record<string, string> {
+    const ref: Record<string, string> = {};
+    if (typeof device?.uuid === 'string') ref.deviceUuid = device.uuid;
+    if (typeof device?.libraryUuid === 'string') ref.deviceLibraryUuid = device.libraryUuid;
+    return ref;
+  }
+
   async function listComponents(limit?: number, offset = 0): Promise<unknown> {
     await requireActivePcbContext();
     const all = await nativePcbPrimitives('Component');
@@ -448,6 +456,7 @@ export function createPcbReadOperations({
         footprintUuid: footprint?.uuid ?? '',
         footprintLibraryUuid: footprint?.libraryUuid ?? '',
         deviceName: device?.name ?? '',
+        ...deviceReference(device),
         x: readState(component, 'X'),
         y: readState(component, 'Y'),
         rotation: readState(component, 'Rotation'),

@@ -29,11 +29,11 @@ import {
 import {
   DANGLING_GROUP_HINT,
   isPcbCommandGroupError,
-  markDanglingIfCurrent,
   runInPcbCommandGroup,
   type CommandGroupMechanism,
   type PcbCommandGroupHandle,
   type PcbCommandGroupRun,
+  UNGROUPED_DANGLING_HINT,
 } from './pcb-command-group.js';
 import { type ToolRegistry } from './registry.js';
 import { type ToolContext } from './types.js';
@@ -433,6 +433,8 @@ function stateOf(read: RenderRead): Record<string, unknown> | undefined {
 
 interface WriteStage {
   writeSent: boolean;
+  /** Set when a thrown create was marked ambiguous (settled by the runner as dangling). */
+  ambiguous?: CommandGroupMechanism;
   /** Facts established inside the group so far, reported if a later stage stops. */
   facts: Partial<Extras>;
 }
@@ -680,6 +682,8 @@ type CreateResult =
       presence?: Presence;
       rolledBack: boolean;
       compensation?: Compensation;
+      /** Judged inside the group run, before the admission/reservation was released. */
+      verdict?: CompensationVerdict;
     };
 
 /** Reconcile two complete inventories class by class (never by the union alone). */
@@ -840,11 +844,14 @@ async function reject(
 ): Promise<CreateResult> {
   const base = { status: 'rejected' as const, reason, ...facts };
   if (handle.requestRollback(reason)) return { ...base, rolledBack: true };
-  return {
-    ...base,
-    rolledBack: false,
-    compensation: await compensate(cc, facts.ownership, renderIdOf(facts.parsed)),
-  };
+  const compensation = await compensate(cc, facts.ownership, renderIdOf(facts.parsed));
+  const verdict = await judgeCompensation(cc, facts, compensation);
+  // Only a read-back proving the pre-state settles the run; anything else is ambiguous and
+  // is settled (no commit, a joined group or the PCB marked dangling) before release.
+  if (verdict.probed?.unchanged !== true) {
+    handle.markAmbiguous(`createPanelize rejected and compensation not proven: ${reason}`);
+  }
+  return { ...base, rolledBack: false, compensation, verdict };
 }
 
 function earlyRejection(parsed: PanelizeCreateParse, ownership: Ownership): string | undefined {
@@ -860,11 +867,33 @@ function earlyRejection(parsed: PanelizeCreateParse, ownership: Ownership): stri
   return undefined;
 }
 
+/**
+ * Send the create. A native throw after dispatch that no group can roll back leaves the
+ * render unobservable (always graded unknown), so the run is marked ambiguous before the
+ * throw reaches the runner, which settles it before the reservation is released.
+ */
+async function sendCreate(
+  cc: CreateContext,
+  handle: PcbCommandGroupHandle,
+): Promise<{ reply: unknown } | { error: unknown }> {
+  try {
+    return await sendWrite(cc.ctx, cc.pin, cc.stage, { path: CREATE_PATH, args: [cc.params] });
+  } catch (err) {
+    if (handle.mechanism !== 'command-group' && !timedOut(err)) {
+      handle.markAmbiguous(
+        `createPanelize threw after dispatch: ${describeEditError(err, CREATE_PATH)}`,
+      );
+      cc.stage.ambiguous = handle.mechanism;
+    }
+    throw err;
+  }
+}
+
 async function createInGroup(
   cc: CreateContext,
   handle: PcbCommandGroupHandle,
 ): Promise<CreateResult> {
-  const sent = await sendWrite(cc.ctx, cc.pin, cc.stage, { path: CREATE_PATH, args: [cc.params] });
+  const sent = await sendCreate(cc, handle);
   if ('error' in sent) return { status: 'not_sent', error: sent.error };
   const parsed = parsePanelizeCreateResult(sent.reply);
   const ownership = classifyOwnership(returnedIds(parsed), cc.baseline, renderIdOf(parsed));
@@ -964,13 +993,6 @@ function finalizeCreated(
   );
 }
 
-/** A post-run read timed out while a user-owned (external) group is still open: flag it. */
-function markExternalDangling(x: Extras, reason: string): void {
-  const group = x.commandGroup;
-  if (group?.mechanism !== 'external-group' || group.groupId === undefined) return;
-  if (x.pinned) markDanglingIfCurrent(x.pinned.uuid, group.groupId, reason);
-}
-
 const RENDER_LEFT =
   'RENDER_PRIMITIVE_LEFT: no native API deletes a panel render primitive and no command group could roll it back; remove the panel in EasyEDA.';
 const RENDER_CAP: Record<RollbackStatus, RollbackStatus> = {
@@ -980,35 +1002,41 @@ const RENDER_CAP: Record<RollbackStatus, RollbackStatus> = {
   failed: 'failed',
 };
 
-/** Read back only when compensation may have restored the pre-state; flag a timeout. */
-async function probeAfterCompensation(
-  cc: CreateContext,
-  parsed: PanelizeCreateParse,
-  rollback: RollbackStatus,
-  x: Extras,
-): Promise<ProbeRead | undefined> {
-  if (rollback === 'failed' || rollback === 'partial') return undefined;
-  // No group rolled this create back: only an identified render id can exclude a render.
-  const probed = await inventoryProbe(cc, renderEvidence(renderIdOf(parsed), false)).read();
-  if (probed.timedOut === true) markExternalDangling(x, 'read-back after compensation timed out');
-  return probed;
+interface CompensationVerdict {
+  rollback: RollbackStatus;
+  renderMayRemain: boolean;
+  probed?: ProbeRead;
 }
 
-async function finalizeCompensated(
+/**
+ * Grade a compensation inside the group run. Read back only when it may have restored the
+ * pre-state; a timed-out or changed read-back never proves it.
+ */
+async function judgeCompensation(
   cc: CreateContext,
-  result: Extract<CreateResult, { status: 'rejected' }>,
-  x: Extras,
-): Promise<PcbPanelizeOutput> {
-  const comp = result.compensation as Compensation;
-  const needed = result.ownership.fresh.length > 0 || comp.refused.length > 0;
+  facts: { parsed: PanelizeCreateParse; ownership: Ownership },
+  comp: Compensation,
+): Promise<CompensationVerdict> {
+  const needed = facts.ownership.fresh.length > 0 || comp.refused.length > 0;
   let rollback: RollbackStatus = needed ? compensationStatus(comp) : 'not_needed';
   // Any non-undefined result may have left a panel render primitive behind. An undefined
   // result names none, so its read-back can never exclude one either (inventoryProbe).
-  const renderMayRemain = result.parsed.kind !== 'undefined';
+  const renderMayRemain = facts.parsed.kind !== 'undefined';
   if (renderMayRemain) rollback = RENDER_CAP[rollback];
-  const probed = await probeAfterCompensation(cc, result.parsed, rollback, x);
+  if (rollback === 'failed' || rollback === 'partial') return { rollback, renderMayRemain };
+  // No group rolled this create back: only an identified render id can exclude a render.
+  const probed = await inventoryProbe(cc, renderEvidence(renderIdOf(facts.parsed), false)).read();
+  if (rollback === 'compensated' && probed.unchanged !== true) rollback = 'partial';
+  return { rollback, renderMayRemain, probed };
+}
+
+function finalizeCompensated(
+  result: Extract<CreateResult, { status: 'rejected' }>,
+  x: Extras,
+): PcbPanelizeOutput {
+  const comp = result.compensation as Compensation;
+  const { rollback, renderMayRemain, probed } = result.verdict as CompensationVerdict;
   const unchanged = probed?.unchanged === true;
-  if (rollback === 'compensated' && !unchanged) rollback = 'partial';
   return output(
     {
       mode: 'apply',
@@ -1053,7 +1081,7 @@ function finalizeRejected(
       [result.reason],
       withFacts,
     );
-  return finalizeCompensated(cc, result, withFacts);
+  return Promise.resolve(finalizeCompensated(result, withFacts));
 }
 
 async function finalizeCreate(
@@ -1102,9 +1130,32 @@ async function applyCreate(prepared: Prepared, ctx: ToolContext): Promise<PcbPan
   } catch (err) {
     const rolledBack = isPcbCommandGroupError(err) && err.code === 'COMMAND_GROUP_ROLLED_BACK';
     const evidence = renderEvidence(cc.stage.facts.renderPrimitiveId, rolledBack);
-    return handleRunError(err, cc.stage, inventoryProbe(cc, evidence), extras);
+    const out = await handleRunError(err, cc.stage, inventoryProbe(cc, evidence), extras);
+    if (cc.stage.ambiguous === undefined) return out;
+    const hint = cc.stage.ambiguous === 'none' ? UNGROUPED_DANGLING_HINT : DANGLING_GROUP_HINT;
+    return { ...out, errors: [...out.errors, `COMMAND_GROUP_DANGLING: ${hint}`] };
   }
-  return finalizeCreate(cc, run);
+  return withAmbiguousSettlement(run, await finalizeCreate(cc, run));
+}
+
+/** An ambiguous run was settled before release: say which dangling record now blocks writes. */
+function withAmbiguousSettlement(
+  run: PcbCommandGroupRun<unknown>,
+  out: PcbPanelizeOutput,
+): PcbPanelizeOutput {
+  if (!run.ambiguous?.dangling) return out;
+  const hint = run.mechanism === 'none' ? UNGROUPED_DANGLING_HINT : DANGLING_GROUP_HINT;
+  const state =
+    run.mechanism === 'command-group'
+      ? `command group ${run.groupId ?? 'unknown'} was neither committed nor rolled back`
+      : 'the PCB was marked';
+  return {
+    ...out,
+    errors: [
+      ...out.errors,
+      `COMMAND_GROUP_DANGLING: the outcome is unknown, so ${state} and left dangling. ${hint}`,
+    ],
+  };
 }
 
 // ── modify ──────────────────────────────────────────────────────────────────
@@ -1183,6 +1234,10 @@ async function modifyInGroup(
   );
   const reason = ROLLBACK_REASONS[judgement];
   const rolledBack = reason !== undefined && handle.requestRollback(reason);
+  // Outcomes the finalizers grade 'unknown' without a rollback are settled before release.
+  if (judgement === 'rejected_unknown' || (reason !== undefined && !rolledBack)) {
+    handle.markAmbiguous(`modifyPanelize outcome unknown (${judgement})`);
+  }
   return { status: 'done', reply: sent.reply, after, comparison, judgement, rolledBack };
 }
 
@@ -1306,10 +1361,11 @@ async function applyModify(mc: ModifyContext): Promise<PcbPanelizeOutput> {
   if (result.status === 'not_sent') {
     return refuse('apply', [describeEditError(result.error, MODIFY_PATH)], x);
   }
-  return MODIFY_FINALIZERS[result.judgement](mc, run, result, {
+  const out = await MODIFY_FINALIZERS[result.judgement](mc, run, result, {
     ...x,
     comparison: result.comparison,
   });
+  return withAmbiguousSettlement(run, out);
 }
 
 async function runModify(prepared: Prepared, ctx: ToolContext): Promise<PcbPanelizeOutput> {
