@@ -19,6 +19,7 @@ import {
   pinnedNativeOptions,
   type PinnedTargetDocument,
 } from './native-call-target.js';
+import { INLINE_SOURCE_LIMIT_BYTES } from '../library-authoring/source-edit.js';
 import { isFileRefusal, writeArtifactFile } from './bridge-file-transfer.js';
 import { type ToolRegistry } from './registry.js';
 import { type ToolContext, type ToolDefinition } from './types.js';
@@ -170,7 +171,12 @@ const outputSchema = z.object({
     .object({ name: z.string(), existed: z.boolean(), allowOverwrite: z.boolean() })
     .optional(),
   backup: z
-    .object({ path: z.string(), sha256: z.string(), byteLength: z.number().int() })
+    .object({
+      path: z.string().optional(),
+      content: z.string().optional(),
+      sha256: z.string(),
+      byteLength: z.number().int(),
+    })
     .optional(),
   preflight: z.object({ ok: z.boolean(), problems: z.array(z.string()) }),
 });
@@ -521,9 +527,16 @@ async function absenceProblemFor(
 // ── backup ──────────────────────────────────────────────────────────────────
 
 interface BackupInfo {
-  path: string;
+  /** Server file (local backends). */
+  path?: string;
+  /** Inline JSON backup (remote relay, which cannot keep a server file). */
+  content?: string;
   sha256: string;
   byteLength: number;
+}
+
+function backupWhere(backup: BackupInfo): string {
+  return backup.path ?? 'the inline backup.content field';
 }
 
 function safeToken(value: string): string {
@@ -552,13 +565,22 @@ export function writeRuleBackup(ctx: ToolContext, edit: EditContext): BackupInfo
     proposedSha256: sha256Json(edit.proposed),
   };
   const bytes = Buffer.from(`${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
   const written = writeArtifactFile(ctx, path.join(BACKUP_SUBDIR, name), bytes);
-  if (isFileRefusal(written)) throw new Error(`${written.code}: ${written.message}`);
-  return {
-    path: written.filePath,
-    sha256: createHash('sha256').update(bytes).digest('hex'),
-    byteLength: bytes.byteLength,
-  };
+  if (!isFileRefusal(written)) {
+    return { path: written.filePath, sha256, byteLength: bytes.byteLength };
+  }
+  // Only a backend without local files (remote relay) falls back to an inline backup, with
+  // library-manage's bound; confinement and race refusals always refuse the write.
+  if (written.code !== 'HOSTED_FILE_UNSUPPORTED') {
+    throw new Error(`${written.code}: ${written.message}`);
+  }
+  if (bytes.byteLength > INLINE_SOURCE_LIMIT_BYTES) {
+    throw new Error(
+      `BACKUP_UNAVAILABLE: a remote relay cannot keep a server backup and the ${bytes.byteLength}-byte backup exceeds the ${INLINE_SOURCE_LIMIT_BYTES}-byte inline limit.`,
+    );
+  }
+  return { content: bytes.toString('utf8'), sha256, byteLength: bytes.byteLength };
 }
 
 // ── apply ───────────────────────────────────────────────────────────────────
@@ -687,7 +709,11 @@ async function finishWithRestore(
             observedDiff: diffJson(edit.location.before, after.state, DIFF_CAP),
           }),
         },
-        errors: [...leadErrors, skipped, `BACKUP: pre-write rules saved at ${backup.path}.`],
+        errors: [
+          ...leadErrors,
+          skipped,
+          `BACKUP: pre-write rules saved at ${backupWhere(backup)}.`,
+        ],
       },
       { backup },
     );
@@ -703,7 +729,7 @@ async function finishWithRestore(
       errors: [
         ...leadErrors,
         ...restore.errors,
-        `BACKUP: pre-write rules saved at ${backup.path}.`,
+        `BACKUP: pre-write rules saved at ${backupWhere(backup)}.`,
       ],
     },
     { backup },
@@ -735,7 +761,7 @@ async function onWriteThrew(
       errors: [
         message,
         ...(after.error ? [after.error] : []),
-        `BACKUP: inspect the rules; the pre-write document is saved at ${backup.path}.`,
+        `BACKUP: inspect the rules; the pre-write document is saved at ${backupWhere(backup)}.`,
       ],
     },
     { backup },
@@ -813,7 +839,7 @@ async function onWriteAcknowledged(
         writeOutcome: 'applied',
         verified: false,
         readBack: readBackSummary(edit, after),
-        errors: [after.error, `Native acknowledged the write. Backup at ${backup.path}.`],
+        errors: [after.error, `Native acknowledged the write. Backup at ${backupWhere(backup)}.`],
       },
       { backup },
     );

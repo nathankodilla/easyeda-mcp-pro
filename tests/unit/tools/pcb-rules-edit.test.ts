@@ -428,6 +428,29 @@ describe('easyeda_pcb_edit_design_rules', () => {
     }
   });
 
+  it('falls back to an inline backup on a remote relay backend', async () => {
+    ctx = contextFor(fake, artifactDir);
+    (ctx.config as Json).MCP_BRIDGE_BACKEND = 'remote_relay';
+    const out = await run({ ...apply, target: 'current', patch: trackPatch });
+    expect(out).toMatchObject({ writeOutcome: 'applied', verified: true });
+    const backup = out.backup as Json;
+    expect(backup.path).toBeUndefined();
+    const saved = JSON.parse(backup.content as string) as Json;
+    expect(saved).toMatchObject({ pcbUuid: PCB, target: 'current' });
+    expect((saved.before as Json).Track).toEqual({ Default: { min: 6, max: 100 } });
+    expect(fs.readdirSync(artifactDir)).toEqual([]);
+  });
+
+  it('refuses on a remote relay when the backup exceeds the inline bound', async () => {
+    ctx = contextFor(fake, artifactDir);
+    (ctx.config as Json).MCP_BRIDGE_BACKEND = 'remote_relay';
+    (fake.current.config as Json).Big = { Default: { blob: 'x'.repeat(200 * 1024) } };
+    const out = await run({ ...apply, target: 'current', patch: trackPatch });
+    expect(out.writeOutcome).toBe('not_attempted');
+    expect((out.errors as string[])[0]).toMatch(/^BACKUP_FAILED: BACKUP_UNAVAILABLE/);
+    expect(fake.writes).toHaveLength(0);
+  });
+
   it('refuses a focused non-PCB document before reading rules', async () => {
     fake.focused = { documentType: 1, uuid: 'page' };
     const out = await run({ target: 'current', patch: trackPatch });

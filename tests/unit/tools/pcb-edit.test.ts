@@ -763,6 +763,29 @@ describe('PCB edit tools', () => {
       }
     });
 
+    it('falls back to an inline backup on a remote relay backend', async () => {
+      ctx = contextFor(pcb, { artifactDir: dir, MCP_BRIDGE_BACKEND: 'remote_relay' });
+      const out = await run(name, { ...APPLY, netlist: 'GND: R1.1\nSIG: R1.2\n' });
+      expect(out.writeOutcome).toBe('applied');
+      const backup = out.backup as Json;
+      expect(backup.content).toBe('NETLIST v1\nGND: R1.1\n');
+      expect(backup.filePath).toBeUndefined();
+      expect(backup.sha256).toBe(
+        createHash('sha256').update('NETLIST v1\nGND: R1.1\n').digest('hex'),
+      );
+      expect(fs.readdirSync(dir)).toEqual([]);
+    });
+
+    it('refuses on a remote relay when the netlist exceeds the inline backup bound', async () => {
+      ctx = contextFor(pcb, { artifactDir: dir, MCP_BRIDGE_BACKEND: 'remote_relay' });
+      pcb.netlist = `GND: ${'x'.repeat(256 * 1024)}\n`;
+      const out = await run(name, { ...APPLY, netlist: 'GND: R1.1\n' });
+      expect(out.writeOutcome).toBe('not_attempted');
+      expect((out.errors as string[])[0]).toMatch(/^BACKUP_FAILED: BACKUP_UNAVAILABLE/);
+      expect(out.backup).toBeUndefined();
+      expect(pcb.writes()).toEqual([]);
+    });
+
     it('reports a net-name mismatch against expectedNetNames as unverified', async () => {
       const out = await run(name, {
         ...APPLY,

@@ -34,6 +34,7 @@ import {
   type PcbCommandGroupHandle,
   type PcbCommandGroupRun,
 } from './pcb-command-group.js';
+import { INLINE_SOURCE_LIMIT_BYTES } from '../library-authoring/source-edit.js';
 import { isFileRefusal, writeArtifactFile } from './bridge-file-transfer.js';
 import { type ToolRegistry } from './registry.js';
 import { type ToolContext, type ToolDefinition } from './types.js';
@@ -108,7 +109,14 @@ export const pcbEditOutputSchema = z.object({
     )
     .optional(),
   deletion: z.record(z.string(), z.enum(['deleted', 'present', 'unreadable'])).optional(),
-  backup: z.object({ filePath: z.string(), sha256: z.string(), byteLength: z.number() }).optional(),
+  backup: z
+    .object({
+      filePath: z.string().optional(),
+      content: z.string().optional(),
+      sha256: z.string(),
+      byteLength: z.number(),
+    })
+    .optional(),
   warnings: z.array(z.string()),
 });
 export type PcbEditOutput = z.infer<typeof pcbEditOutputSchema>;
@@ -1586,13 +1594,22 @@ export function writeNetlistBackup(
   const stamp = now.toISOString().replace(/[:.]/g, '-');
   const buffer = Buffer.from(text, 'utf8');
   const name = `pcb-netlist-${safeName(pcbUuid)}-${safeName(type)}-${stamp}.txt`;
+  const sha256 = createHash('sha256').update(buffer).digest('hex');
   const written = writeArtifactFile(ctx, path.join('netlist-backups', name), buffer);
-  if (isFileRefusal(written)) throw new Error(`${written.code}: ${written.message}`);
-  return {
-    filePath: written.filePath,
-    sha256: createHash('sha256').update(buffer).digest('hex'),
-    byteLength: buffer.byteLength,
-  };
+  if (!isFileRefusal(written)) {
+    return { filePath: written.filePath, sha256, byteLength: buffer.byteLength };
+  }
+  // Only a backend without local files (remote relay) falls back to an inline backup, with
+  // library-manage's bound; confinement and race refusals always refuse the import.
+  if (written.code !== 'HOSTED_FILE_UNSUPPORTED') {
+    throw new Error(`${written.code}: ${written.message}`);
+  }
+  if (buffer.byteLength > INLINE_SOURCE_LIMIT_BYTES) {
+    throw new Error(
+      `BACKUP_UNAVAILABLE: a remote relay cannot keep a server backup and the ${buffer.byteLength}-byte netlist exceeds the ${INLINE_SOURCE_LIMIT_BYTES}-byte inline backup limit.`,
+    );
+  }
+  return { content: text, sha256, byteLength: buffer.byteLength };
 }
 
 interface NetlistContext {
