@@ -17,6 +17,14 @@ export interface FakeFailures {
   focusStuck?: Set<string>;
   /** Thrown by the test tool handler bridge method for these focused documents. */
   readThrowsOn?: Set<string>;
+  /** Native paths / bridge methods that throw a typed bridge timeout (after logging). */
+  timeouts?: Set<string>;
+  /** Guarded bridge methods that answer without targetDocument evidence. */
+  dropEvidence?: Set<string>;
+}
+
+export function bridgeTimeout(what: string): Error {
+  return Object.assign(new Error(`Bridge call ${what} timed out`), { code: 'BRIDGE_TIMEOUT' });
 }
 
 export class FakeEditor {
@@ -129,10 +137,13 @@ export class FakeEditor {
     if (method === 'api.call') {
       const path = String(record.path);
       this.log.push(`${path}(${((record.args as unknown[]) ?? []).join(',')})`);
+      if (this.failures.timeouts?.has(path)) throw bridgeTimeout(path);
       return { result: this.native(path, (record.args as unknown[]) ?? []) };
     }
     this.log.push(`${method}@${this.focusedUuid}`);
-    const targetDocument = this.guard(record);
+    if (this.failures.timeouts?.has(method)) throw bridgeTimeout(method);
+    const guarded = this.guard(record);
+    const targetDocument = this.failures.dropEvidence?.has(method) ? undefined : guarded;
     if (this.failures.readThrowsOn?.has(this.focusedUuid)) {
       throw new Error(`read failed on ${this.focusedUuid}`);
     }
