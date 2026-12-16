@@ -820,6 +820,35 @@ export function outcomeUnknown(out: { writeOutcome?: unknown }): boolean {
   return out.writeOutcome === 'unknown';
 }
 
+/**
+ * Why an error thrown out of fn in a joined external group or an ungrouped run leaves the run
+ * unsettled, or undefined. fn may already have dispatched a write, so any error settles as
+ * ambiguous (dangling group / ungrouped-write marker) before the reservation is released,
+ * unless the error itself proves nothing reached EasyEDA (bridge not sent or a pre-native guard
+ * refusal) and fn marked nothing ambiguous (review R7 #12).
+ */
+function thrownSettlement(
+  err: unknown,
+  ambiguous: string | undefined,
+): { kind: 'ambiguous' | 'timeout' | 'error'; detail: string } | undefined {
+  if (ambiguous !== undefined) return { kind: 'ambiguous', detail: ambiguous };
+  if (isBridgeTimeout(err)) return { kind: 'timeout', detail: errorText(err) };
+  if (isPreNativeRefusal(err)) return undefined;
+  return { kind: 'error', detail: errorText(err) };
+}
+
+const EXTERNAL_THROWN_REASON = {
+  ambiguous: 'ambiguous write inside external group',
+  timeout: 'timeout inside external group',
+  error: 'error inside external group after a possibly dispatched write',
+} as const;
+
+const UNGROUPED_THROWN_REASON = {
+  ambiguous: 'ungrouped PCB write outcome unknown',
+  timeout: 'ungrouped PCB write timed out',
+  error: 'ungrouped PCB write failed after possible dispatch',
+} as const;
+
 async function runInExternalGroup<T>(
   pcbUuid: string,
   groupId: string,
@@ -834,12 +863,13 @@ async function runInExternalGroup<T>(
     );
     return { result, mechanism: 'external-group', rollback: 'not_needed', groupId, ...settled };
   } catch (err) {
-    // fn marked the run ambiguous and then threw: still settled before release.
-    const reason = ambiguousReason();
-    if (reason !== undefined)
-      markDanglingIfCurrent(pcbUuid, groupId, `ambiguous write inside external group: ${reason}`);
-    else if (isBridgeTimeout(err))
-      markDanglingIfCurrent(pcbUuid, groupId, `timeout inside external group: ${errorText(err)}`);
+    // Settled before release (see thrownSettlement): an ambiguous mark, a timeout, or any
+    // error that does not prove the write never reached EasyEDA.
+    const settle = thrownSettlement(err, ambiguousReason());
+    if (settle) {
+      const reason = `${EXTERNAL_THROWN_REASON[settle.kind]}: ${settle.detail}`;
+      markDanglingIfCurrent(pcbUuid, groupId, reason);
+    }
     throw err;
   } finally {
     writer.release();
@@ -860,13 +890,10 @@ async function runUngrouped<T>(
     );
     return { result, mechanism: 'none', rollback: 'not_needed', ...settled };
   } catch (err) {
-    // Same rule as a timeout inside a group (or fn marked the run ambiguous, then threw):
-    // settled before the reservation is released.
-    const reason = ambiguousReason();
-    if (reason !== undefined)
-      markUngroupedDangling(pcbUuid, `ungrouped PCB write outcome unknown: ${reason}`);
-    else if (isBridgeTimeout(err))
-      markUngroupedDangling(pcbUuid, `ungrouped PCB write timed out: ${errorText(err)}`);
+    // Same rule as runInExternalGroup: settled before the reservation is released.
+    const settle = thrownSettlement(err, ambiguousReason());
+    if (settle)
+      markUngroupedDangling(pcbUuid, `${UNGROUPED_THROWN_REASON[settle.kind]}: ${settle.detail}`);
     throw err;
   } finally {
     writer.release();
@@ -996,6 +1023,10 @@ async function finishGroup<T>(
  * - beginCommandGroup missing (METHOD_NOT_FOUND / UNSUPPORTED_RUNTIME) → 'none'; caller compensates.
  * - fn throws → rollbackCommandGroup (native false → COMMAND_GROUP_ROLLBACK_FAILED);
  *   fn timeout → group left open and dangling, never rolled back.
+ * - fn throws in a joined external group or an ungrouped run → that group is marked dangling
+ *   (or an ungrouped-write marker is left) before release, unless the error proves nothing was
+ *   dispatched (isBridgeNotSent / pre-native guard refusal). Callers that can still read
+ *   should settle possibly dispatched errors inside fn instead (see L1_pcb_edit).
  * - handle.requestRollback(reason) → rollback instead of commit; returns rollback status.
  * - handle.markAmbiguous(reason) → no commit, no rollback: the group (internal or external) is
  *   left dangling, or an ungrouped run leaves an ungrouped-write marker; see `ambiguous`.

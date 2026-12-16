@@ -626,13 +626,15 @@ export function fieldVerdict(
   requested: unknown,
   before: Record<string, unknown> | undefined,
   after: Record<string, unknown>,
+  kind: PrimitiveEditKind,
 ): FieldVerdict {
   const name = stateKey(key);
-  // A hidden, null-for-undefined, getter-error or truncated read-back proves nothing (R6 #17).
-  if (!isObservableValue(after[name], isNullableKey(key))) return 'unverifiable';
+  // A hidden, null-for-undefined, getter-error or truncated read-back proves nothing (R6 #17);
+  // null is an observation only where this class's getter is declared nullable (R7 #11).
+  if (!isObservableValue(after[name], isNullableField(kind, key))) return 'unverifiable';
   if (POLYGON_KEYS.has(key)) return polygonVerdict(requested, before?.[name], after[name]);
   if (valuesMatch(requested, after[name], key)) return 'match';
-  if (before && requestedStateEqual([key], before, after)) return 'unchanged';
+  if (before && requestedStateEqual([key], before, after, kind)) return 'unchanged';
   return 'mismatch';
 }
 
@@ -654,10 +656,11 @@ export function compareEdit(
   nativeProps: Record<string, unknown>,
   before: Record<string, unknown> | undefined,
   after: Record<string, unknown>,
+  kind: PrimitiveEditKind,
 ): EditComparison {
   const fields = Object.entries(nativeProps).map(([property, requested]) => ({
     property,
-    verdict: fieldVerdict(property, requested, before, after),
+    verdict: fieldVerdict(property, requested, before, after, kind),
   }));
   return {
     fields,
@@ -671,16 +674,18 @@ export function compareEdit(
 /**
  * True when both states agree on every requested property (post == pre), and every requested
  * property is observable in both: a missing field, a getter error, a truncation marker, or a null
- * on a non-nullable field is never evidence of equality (review R6 #17).
+ * on a field this primitive class does not declare nullable is never evidence of equality
+ * (review R6 #17, R7 #11).
  */
 export function requestedStateEqual(
   keys: readonly string[],
   a: Record<string, unknown>,
   b: Record<string, unknown>,
+  kind: PrimitiveEditKind,
 ): boolean {
   return observedEqual(keys, (state, key) => state[stateKey(key)], a, b, {
     equal: stateValuesEqual,
-    nullable: isNullableKey,
+    nullable: (key) => isNullableField(kind, key),
   });
 }
 
@@ -696,24 +701,46 @@ export function pickRequestedState(
 
 // ── restore from snapshot ───────────────────────────────────────────────────
 
-const NULLABLE_KEYS = new Set([
-  'designator',
-  'name',
-  'manufacturer',
-  'manufacturerId',
-  'supplier',
-  'supplierId',
-  'designRuleBlindViaName',
-  'solderMaskExpansion',
-  'hole',
-  'solderMaskAndPasteMaskExpansion',
-  'heatWelding',
-]);
-const EMPTY_STRING_KEYS = new Set(['net', 'regionName', 'pourName']);
+/**
+ * Modify keys whose native getter legitimately returns null/undefined, per primitive class
+ * (pro-api-types-0.4.33.d.ts). The extension serialises an undefined getter result as null, so
+ * a null read-back is an observation only where the d.ts declares the getter nullable:
+ * IPCB_PrimitiveVia getState_DesignRuleBlindViaName/SolderMaskExpansion (17281/17310),
+ * IPCB_PrimitiveRegion getState_RegionName (21603), IPCB_PrimitiveFill getState_Net (22995),
+ * IPCB_PrimitivePad getState_Net/Hole/SolderMaskAndPasteMaskExpansion/HeatWelding
+ * (10370/10395/10555/10579) and the IPCB_PrimitiveComponent text getters (24534-24685).
+ * Line, arc, via, pour and polyline getState_Net and pour getState_PourName return string
+ * (17144, 17821, 18523, 22152, 22278, 23595): a null there is an unavailable getter (R7 #11).
+ */
+const NULLABLE_FIELDS: Record<PrimitiveEditKind, ReadonlySet<string>> = {
+  line: new Set(),
+  arc: new Set(),
+  via: new Set(['designRuleBlindViaName', 'solderMaskExpansion']),
+  string: new Set(),
+  region: new Set(['regionName']),
+  pour: new Set(),
+  fill: new Set(['net']),
+  dimension: new Set(),
+  pad: new Set(['net', 'hole', 'solderMaskAndPasteMaskExpansion', 'heatWelding']),
+  polyline: new Set(),
+  component: new Set([
+    'designator',
+    'name',
+    'manufacturer',
+    'manufacturerId',
+    'supplier',
+    'supplierId',
+  ]),
+};
+/**
+ * Nullable getters whose modify option accepts only a string (d.ts 29188, 30167, 26815):
+ * an observed "no value" is put back as the empty string, the documented clear.
+ */
+const EMPTY_STRING_KEYS = new Set(['net', 'regionName']);
 
-/** A null read-back of this modify key is a legitimate value, not an unavailable getter. */
-function isNullableKey(key: string): boolean {
-  return NULLABLE_KEYS.has(key) || EMPTY_STRING_KEYS.has(key);
+/** A null read-back of this kind's modify key is a legitimate value, not an unavailable getter. */
+export function isNullableField(kind: PrimitiveEditKind, key: string): boolean {
+  return NULLABLE_FIELDS[kind].has(key);
 }
 
 type RestoreValue = { ok: true; value: unknown } | { ok: false };
@@ -724,29 +751,36 @@ function singleContour(source: unknown[] | undefined): unknown[] | undefined {
   return source.length === 1 && Array.isArray(source[0]) ? (source[0] as unknown[]) : undefined;
 }
 
-function restoreValue(key: string, value: unknown): RestoreValue {
+/**
+ * The modify value that puts key back to its observed before value. Never manufactured: a
+ * missing field, a getter error, a truncation marker or a null from a non-nullable getter is
+ * not an observation, so nothing is restored from it (R7 #11).
+ */
+function restoreValue(kind: PrimitiveEditKind, key: string, value: unknown): RestoreValue {
+  const nullable = isNullableField(kind, key);
+  if (!isObservableValue(value, nullable)) return { ok: false };
   if (POLYGON_KEYS.has(key)) {
-    if (!isObservableValue(value)) return { ok: false };
     const source = singleContour(polygonSourceOf(value));
     // A multi-contour before-state cannot be restored through an IPCB_Polygon argument.
     return source ? { ok: true, value: taggedPolygon(source) } : { ok: false };
   }
-  if (value === null || value === undefined) {
-    if (NULLABLE_KEYS.has(key)) return { ok: true, value: null };
-    return EMPTY_STRING_KEYS.has(key) ? { ok: true, value: '' } : { ok: false };
-  }
-  return isObservableValue(value) ? { ok: true, value } : { ok: false };
+  if (value === null) return { ok: true, value: EMPTY_STRING_KEYS.has(key) ? '' : null };
+  return { ok: true, value };
 }
 
-/** Modify options that put the requested keys back to their before-state values. */
+/**
+ * Modify options that put the requested keys back to their before-state values. `missing`
+ * lists keys without an observable before value: the caller must not restore at all then.
+ */
 export function restoreProperties(
   keys: readonly string[],
   before: Record<string, unknown>,
+  kind: PrimitiveEditKind,
 ): { properties: Record<string, unknown>; missing: string[] } {
   const properties: Record<string, unknown> = {};
   const missing: string[] = [];
   for (const key of keys) {
-    const restored = restoreValue(key, before[stateKey(key)]);
+    const restored = restoreValue(kind, key, before[stateKey(key)]);
     if (restored.ok) properties[key] = restored.value;
     else missing.push(key);
   }
