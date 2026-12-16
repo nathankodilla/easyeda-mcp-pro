@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { EventEmitter } from 'node:events';
 import crypto from 'node:crypto';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -14,6 +15,7 @@ import {
 } from './protocol.js';
 import { EasyedaApiMethodSchema } from './types.js';
 import { SERVER_VERSION } from '../config/version.js';
+import { normalizeApiClassName } from './api-path-policy.js';
 import { NativeZoneHostWriterCoordinator } from './native-zone-host-writer.js';
 import { HostNativeZoneReservationService } from './host-native-zone-service.js';
 import { getGlobalMetricsCollector } from '../observability/index.js';
@@ -28,6 +30,9 @@ import {
   type LocalBridgeRelayEndpoint,
   type SharedBridgeSnapshot,
 } from './local-bridge-relay.js';
+import { withDocumentFocusLock } from '../tools/document-focus-lock.js';
+import { isFocusChangingNativePath } from '../tools/document-scope.js';
+import { isPcbWriteRequest } from '../tools/pcb-writer-admission.js';
 
 const PAIRING_TIMEOUT_MS = 10_000;
 const STALE_SWEEP_MS = 30_000;
@@ -128,6 +133,66 @@ function isVersionDriftSafeBridgeMethod(method: string, hotSwapEnabled: boolean)
 const FOLLOWER_ATTACH_ATTEMPTS = 20;
 const FOLLOWER_ATTACH_RETRY_MS = 50;
 const FOLLOWER_RESPONSE_TIMEOUT_GRACE_MS = 1_000;
+
+/**
+ * Owner-side coordination of calls forwarded by follower MCP processes (review R8 #6).
+ *
+ * Focus locks, focus epochs and PCB command-group/writer reservations live in each MCP
+ * process. A follower's own locks never see the owner's targeted switches or command groups,
+ * so the owner (which actually talks to EasyEDA) enforces what it can for relayed calls:
+ * - a relayed request runs under the owner's shared focus lock of the local scope, so it never
+ *   runs while one of the owner's own calls has focus parked on another document. The wait is
+ *   bounded well inside the follower's response grace, and a request whose wait ran out is
+ *   never dispatched later (refused as not sent);
+ * - relayed PCB writes (incl. native command-group begin/commit/rollback) and focus-changing
+ *   requests are refused: their writer admission / exclusive focus hold cannot be coordinated
+ *   with the owner's in-process state. Current followers refuse these before dispatch
+ *   (registry BRIDGE_FOLLOWER_UNCOORDINATED); this also covers followers of older builds.
+ * Both refusals use BRIDGE_NOT_READY, so callers classify them as not sent.
+ */
+const OWNER_FOCUS_SCOPE = 'local';
+const RELAYED_FOCUS_WAIT_MS = FOLLOWER_RESPONSE_TIMEOUT_GRACE_MS / 2;
+const RELAYED_FOCUS_CHANGING_METHODS = new Set([
+  'document.activate',
+  'project.open',
+  'project.create',
+  'project.close',
+]);
+
+/** Run relay work in the module's root async context, never inside a held focus lock. */
+const runInRootAsyncContext = AsyncLocalStorage.snapshot();
+
+function relayNotSent(message: string): Error {
+  return Object.assign(new Error(message), { code: 'BRIDGE_NOT_READY' });
+}
+
+function apiCallPath(params: unknown): string | undefined {
+  const path =
+    typeof params === 'object' && params !== null ? (params as { path?: unknown }).path : undefined;
+  return typeof path === 'string' ? path : undefined;
+}
+
+function relayedFocusChange(method: string, params: unknown): boolean {
+  if (RELAYED_FOCUS_CHANGING_METHODS.has(method)) return true;
+  if (method !== 'api.call') return false;
+  const path = apiCallPath(params);
+  return path === undefined || isFocusChangingNativePath(path);
+}
+
+/** pcb.* writes and non-getter native PCB_ calls (command groups included). */
+function relayedPcbWrite(method: string, params: unknown): boolean {
+  if (!isPcbWriteRequest(method, params)) return false;
+  if (method !== 'api.call') return true;
+  const className = (apiCallPath(params) ?? '').split('.')[0] ?? '';
+  return normalizeApiClassName(className).startsWith('PCB_');
+}
+
+/** Why a relayed request needs coordination the owner cannot give, if it does. */
+export function uncoordinatedRelayRequest(method: string, params: unknown): string | undefined {
+  if (relayedPcbWrite(method, params)) return 'a PCB write needs writer admission';
+  if (relayedFocusChange(method, params)) return 'a focus change needs the exclusive focus lock';
+  return undefined;
+}
 
 interface PendingRequest {
   resolve: (value: unknown) => void;
@@ -428,7 +493,7 @@ export class BridgeManager extends EventEmitter {
       token: ownership.relayAuthToken,
       maxPayloadBytes: this.config.BRIDGE_MAX_PAYLOAD_SIZE * CHUNK_AGGREGATE_MULTIPLIER,
       snapshot: () => this.createFollowerSnapshot(),
-      call: (method, params, options) => this.call(method, params, options),
+      call: (method, params, options) => this.callForFollower(method, params, options),
     });
 
     try {
@@ -442,6 +507,55 @@ export class BridgeManager extends EventEmitter {
         'local bridge follower relay unavailable; continuing with single-process ownership',
       );
     }
+  }
+
+  /**
+   * A request forwarded by a follower process (see OWNER_FOCUS_SCOPE above): refused when it
+   * needs coordination the owner cannot give, otherwise dispatched under the owner's shared
+   * focus lock with a bounded wait. Never dispatched after its wait was abandoned.
+   */
+  callForFollower(
+    method: string,
+    params: unknown,
+    options?: { timeoutMs?: number; traceparent?: string },
+  ): Promise<unknown> {
+    const uncoordinated = uncoordinatedRelayRequest(method, params);
+    if (uncoordinated !== undefined) {
+      return Promise.reject(
+        relayNotSent(
+          `BRIDGE_FOLLOWER_UNCOORDINATED: "${method}" was forwarded by another local MCP process, but ${uncoordinated} that the bridge owner cannot coordinate across processes. Nothing was sent; run it from the MCP process that owns the EasyEDA bridge.`,
+        ),
+      );
+    }
+    return runInRootAsyncContext(() => this.callUnderOwnerFocusLock(method, params, options));
+  }
+
+  private callUnderOwnerFocusLock(
+    method: string,
+    params: unknown,
+    options?: { timeoutMs?: number; traceparent?: string },
+  ): Promise<unknown> {
+    let state: 'waiting' | 'started' | 'abandoned' = 'waiting';
+    const locked = withDocumentFocusLock(OWNER_FOCUS_SCOPE, 'shared', () => {
+      if (state === 'abandoned') return Promise.resolve(undefined);
+      state = 'started';
+      return this.call(method, params, options);
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const busy = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        if (state !== 'waiting') return;
+        state = 'abandoned';
+        reject(
+          relayNotSent(
+            `DOCUMENT_FOCUS_BUSY: the bridge owner is switching or using EasyEDA document focus, so "${method}" forwarded by another local MCP process was not sent. Retry later.`,
+          ),
+        );
+      }, RELAYED_FOCUS_WAIT_MS);
+    });
+    // An abandoned waiter still settles later (granted or lock timeout); never unhandled.
+    locked.catch(() => undefined);
+    return Promise.race([locked, busy]).finally(() => clearTimeout(timer));
   }
 
   private async attachFollowerRelay(

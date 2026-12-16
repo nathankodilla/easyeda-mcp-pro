@@ -99,7 +99,7 @@ These tools are profile-gated. Set the `TOOL_PROFILE` environment variable to en
 | `easyeda_pcb_delete_component`                     | `full`         | `high`   | Delete components, tracks, vias, or other PCB primitives by ID. Each id is routed to the PCB class that owns it and counts as deleted only when the native delete returns true and a fresh id list no longer contains it.                                                                                                    |
 | `easyeda_pcb_delete_primitives`                    | `full`         | `high`   | Preview or delete up to 200 listed PCB primitives of one kind (not components). Apply needs confirmWrite and expectedCount, then re-reads every id; an unreadable inventory is never reported as deleted.                                                                                                                    |
 | `easyeda_pcb_edit_design_rules`                    | `full`         | `high`   | Preview or apply an edit to the focused PCB design rules (rule configuration, net, net-by-net or region rules) as an RFC 7396 merge patch or full replacement. Preview returns a diff. Apply needs confirmWrite, saves a JSON backup first, re-reads the rules and restores once on mismatch after an acknowledged write.    |
-| `easyeda_pcb_export_route_context`                 | `pro`          | `low`    | Export the board as a Specctra DSN file (PCB_ManufactureData.getDsnFile) — an open, vendor-neutral format supported by external autorouters such as FreeRouting. Re-import the routed result through EasyEDA Pro's own SES/DSN import, not through this server.                                                              |
+| `easyeda_pcb_export_route_context`                 | `pro`          | `medium` | Export the pinned PCB (expectedPcbUuid, else the focused one) as a Specctra DSN file into ARTIFACT_DIR for external autorouters such as FreeRouting. Nothing is written unless the extension verifies that PCB of projectId. Re-import routes via EasyEDA Pro SES/DSN import.                                                |
 | `easyeda_pcb_fanout`                               | `full`         | `high`   | Preview or apply batch fanout of vias and stubs for listed PCB components. The native call only acknowledges a job, so read-back compares track and via totals. Apply needs confirmWrite; Remove deletes fanout copper.                                                                                                      |
 | `easyeda_pcb_fills`                                | `core`         | `low`    | List native PCB Fill primitives separately from copper pours/zones, including net/layer, fill mode, line width, lock state, and a bounded normalized polygon representation. Netless fills are returned explicitly with netless=true. Read-only; no Fill mutation is exposed.                                                |
 | `easyeda_pcb_floorplan`                            | `full`         | `high`   | Translate CircuitIR physical constraints (keepouts, top/bottom side, connector-edge, thermal spacing) into a component group placement plan, then optionally apply it. CircuitIR devices carry no physical dimensions, so widths/heights must be supplied per device (confirmWrite required).                                |
@@ -3995,16 +3995,17 @@ Returns a JSON object matching the schema:
 
 ## `easyeda_pcb_export_route_context`
 
-**Profile:** `pro` | **Risk Level:** `low`
+**Profile:** `pro` | **Risk Level:** `medium`
 
-> Export the board as a Specctra DSN file (PCB_ManufactureData.getDsnFile) — an open, vendor-neutral format supported by external autorouters such as FreeRouting. Re-import the routed result through EasyEDA Pro's own SES/DSN import, not through this server.
+> Export the pinned PCB (expectedPcbUuid, else the focused one) as a Specctra DSN file into ARTIFACT_DIR for external autorouters such as FreeRouting. Nothing is written unless the extension verifies that PCB of projectId. Re-import routes via EasyEDA Pro SES/DSN import.
 
 ### Input Parameters
 
 | Parameter            | Type                 | Required | Description                                                                                                                                            |
 | -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `projectId`          | `string`             | Yes      |                                                                                                                                                        |
-| `filePath`           | `string (optional)`  | No       |                                                                                                                                                        |
+| `expectedPcbUuid`    | `string (optional)`  | No       | Expected focused PCB document UUID; without it the focused PCB is pinned. Nothing is written unless the extension verifies this PCB of projectId.      |
+| `filePath`           | `string (optional)`  | No       | Destination inside ARTIFACT_DIR (relative paths resolve against it).                                                                                   |
 | `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
 | `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
@@ -4017,6 +4018,7 @@ Returns a JSON object matching the schema:
   project_id: string;
   artifact_path: string(optional);
   byte_length: number(optional);
+  sha256: string(optional);
   exported: boolean;
   not_available: boolean(optional);
   error: string(optional);
