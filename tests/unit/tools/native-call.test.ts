@@ -15,6 +15,7 @@ import {
   trimTrailingUndefined,
   writeOutcomeForError,
 } from '../../../src/tools/native-call.js';
+import { RemoteRelayRouteError } from '../../../src/tools/registry.js';
 
 function contextWith(call: ReturnType<typeof vi.fn>): ToolContext {
   return {
@@ -156,6 +157,45 @@ describe('error classifiers', () => {
     expect(writeOutcomeForError(coded('x', 'METHOD_NOT_FOUND'))).toBe('not_attempted');
     expect(writeOutcomeForError(new Error('timed out after 1ms'))).toBe('unknown');
     expect(writeOutcomeForError(coded('native threw', 'INTERNAL'))).toBe('unknown');
+  });
+
+  it('classifies the remote relay error shape (review R6 #7)', () => {
+    const relay = (failure: Record<string, unknown>) =>
+      new RemoteRelayRouteError({ ok: false, status: 502, message: 'x', ...failure } as never);
+    // The extension's own TIMEOUT, relayed with an allowlisted classification.
+    const extensionTimeout = relay({
+      code: 'REMOTE_EXTENSION_ERROR',
+      message: 'deadline exceeded',
+      extensionErrorCode: 'TIMEOUT',
+    });
+    expect(isBridgeTimeout(extensionTimeout)).toBe(true);
+    expect(bridgeErrorCode(extensionTimeout)).toBe('TIMEOUT');
+    expect(writeOutcomeForError(extensionTimeout)).toBe('unknown');
+    // The gateway's own deadline.
+    const gatewayTimeout = relay({
+      status: 504,
+      code: 'REMOTE_EXTENSION_TIMEOUT',
+      message: 'Remote extension did not respond within 5ms.',
+    });
+    expect(isBridgeTimeout(gatewayTimeout)).toBe(true);
+    // An unclassified extension error is not a timeout; an unknown code is not trusted.
+    expect(isBridgeTimeout(relay({ code: 'REMOTE_EXTENSION_ERROR' }))).toBe(false);
+    expect(
+      isBridgeTimeout(relay({ code: 'REMOTE_EXTENSION_ERROR', extensionErrorCode: 'NOPE' })),
+    ).toBe(false);
+    // A forged plain object or non-relay error carrying `failure` is not trusted.
+    expect(isBridgeTimeout({ failure: { ok: false, code: 'REMOTE_EXTENSION_TIMEOUT' } })).toBe(
+      false,
+    );
+    // An unsupported remote method never ran: fail closed as unavailable.
+    const unsupported = relay({
+      status: 422,
+      code: 'REMOTE_TOOL_UNSUPPORTED',
+      message: 'METHOD_NOT_ALLOWED: no',
+    });
+    expect(isNativeUnavailable(unsupported)).toBe(true);
+    expect(isBridgeTimeout(unsupported)).toBe(false);
+    expect(isNativeUnavailable(relay({ code: 'REMOTE_EXTENSION_ERROR' }))).toBe(false);
   });
 
   it('extracts only well-formed codes', () => {

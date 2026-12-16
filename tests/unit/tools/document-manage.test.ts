@@ -900,3 +900,282 @@ describe('R5 review #6: linked deletion resolves first and grades every inventor
     expect(out).toMatchObject({ writeOutcome: 'not_applied', errorCode: 'NATIVE_DELETE_FAILED' });
   });
 });
+
+describe('R6 review #6: typed timeouts stop document operations', () => {
+  const timeout = () => {
+    throw Object.assign(new Error('deadline exceeded'), { code: 'TIMEOUT' });
+  };
+  const deleteP1 = { kind: 'pcb', action: 'delete', uuid: 'p1', confirmName: 'Main', ...APPLY };
+  const after = (paths: string[], path: string) => paths.slice(paths.indexOf(path) + 1);
+
+  it('refuses when the initial project identity read times out, with no further calls', async () => {
+    const { run, paths, writes } = setup(
+      pcbHandlers(
+        { pcbs: [{ uuid: 'p1', name: 'Main' }] },
+        { 'DMT_Project.getCurrentProjectInfo': timeout, 'DMT_Pcb.deletePcb': () => true },
+      ),
+    );
+    const out = await run(deleteP1);
+    expect(out).toMatchObject({ writeOutcome: 'not_attempted', errorCode: 'PREFLIGHT_TIMEOUT' });
+    expect(writes()).toEqual([]);
+    expect(paths).toEqual(['DMT_Project.getCurrentProjectInfo']);
+  });
+
+  it('refuses every apply without a readable project identity', async () => {
+    for (const info of [() => null, () => ({ uuid: ' ' })]) {
+      const { run, writes } = setup(
+        pcbHandlers(
+          { pcbs: [{ uuid: 'p1', name: 'Main' }] },
+          { 'DMT_Project.getCurrentProjectInfo': info, 'DMT_Pcb.deletePcb': () => true },
+        ),
+      );
+      const out = await run(deleteP1);
+      expect(out).toMatchObject({ writeOutcome: 'not_attempted', errorCode: 'PROJECT_UNKNOWN' });
+      expect(writes()).toEqual([]);
+    }
+  });
+
+  it('re-reads the project before a delete and refuses on a timeout or a switch', async () => {
+    for (const second of [timeout, () => ({ uuid: 'other' })]) {
+      let reads = 0;
+      const { run, writes } = setup(
+        pcbHandlers(
+          { pcbs: [{ uuid: 'p1', name: 'Main' }] },
+          {
+            'DMT_Project.getCurrentProjectInfo': () =>
+              ++reads === 1 ? { uuid: 'proj' } : second(),
+            'DMT_Pcb.deletePcb': () => true,
+          },
+        ),
+      );
+      const out = await run(deleteP1);
+      expect(out.writeOutcome).toBe('not_attempted');
+      expect(writes()).toEqual([]);
+    }
+  });
+
+  it('refuses a board write when the board guard read times out', async () => {
+    const { run, paths, writes } = setup({
+      ...common,
+      'DMT_Board.getAllBoardsInfo': () => [{ name: 'B1' }],
+      'DMT_SelectControl.getCurrentDocumentInfo': timeout,
+      'DMT_Board.deleteBoard': () => true,
+    });
+    const out = await run({
+      kind: 'board',
+      action: 'delete',
+      boardName: 'B1',
+      confirmName: 'B1',
+      ...APPLY,
+    });
+    expect(out).toMatchObject({ writeOutcome: 'not_attempted', errorCode: 'PREFLIGHT_TIMEOUT' });
+    expect(writes()).toEqual([]);
+    expect(after(paths, 'DMT_SelectControl.getCurrentDocumentInfo')).toEqual([]);
+  });
+
+  it('stops after a readiness timeout: unknown, no further reads', async () => {
+    const state = { pcbs: [{ uuid: 'p1', name: 'Main' }] as Array<Record<string, unknown>> };
+    const { run, paths } = setup(
+      pcbHandlers(state, {
+        'DMT_Project.waitForReady': timeout,
+        'DMT_Pcb.deletePcb': () => {
+          state.pcbs = [];
+          return true;
+        },
+      }),
+    );
+    const out = await run(deleteP1);
+    expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+    expect(out.errorCode).toBe('BRIDGE_TIMEOUT');
+    expect(after(paths, 'DMT_Project.waitForReady')).toEqual([]);
+  });
+
+  it.each([
+    ['target listing', 'DMT_Pcb.getAllPcbsInfo'],
+    ['counterpart listing', 'DMT_Schematic.getAllSchematicsInfo'],
+    ['project re-read', 'DMT_Project.getCurrentProjectInfo'],
+  ])('stops after a post-delete %s timeout: unknown, never verified', async (_s, path) => {
+    const state = { pcbs: [{ uuid: 'p1', name: 'Main' }] as Array<Record<string, unknown>> };
+    let deleted = false;
+    const base = pcbHandlers(state);
+    const { run, paths } = setup({
+      ...base,
+      [path]: (args, params) => (deleted ? timeout() : base[path]!(args, params)),
+      'DMT_Pcb.deletePcb': () => {
+        deleted = true;
+        state.pcbs = [];
+        return true;
+      },
+    });
+    const out = await run(deleteP1);
+    expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false, success: false });
+    expect(out.errorCode).toBe('BRIDGE_TIMEOUT');
+    const tail = after(paths, 'DMT_Pcb.deletePcb');
+    expect(tail.at(-1)).toBe(path);
+    expect(tail.filter((p) => p === path)).toHaveLength(1);
+  });
+
+  it('stops after a rename read-back timeout', async () => {
+    let renamed = false;
+    const { run, paths } = setup(
+      pcbHandlers(
+        { pcbs: [{ uuid: 'p1', name: 'Main' }] },
+        {
+          'DMT_Pcb.getAllPcbsInfo': () => (renamed ? timeout() : [{ uuid: 'p1', name: 'Main' }]),
+          'DMT_Pcb.modifyPcbName': () => {
+            renamed = true;
+            return true;
+          },
+        },
+      ),
+    );
+    const out = await run({ kind: 'pcb', action: 'rename', uuid: 'p1', newName: 'X', ...APPLY });
+    expect(out).toMatchObject({ writeOutcome: 'unknown', errorCode: 'BRIDGE_TIMEOUT' });
+    expect(after(paths, 'DMT_Pcb.modifyPcbName')).toEqual([
+      'DMT_Project.waitForReady',
+      'DMT_Pcb.getAllPcbsInfo',
+    ]);
+  });
+
+  it('refuses a preflight listing or focus timeout with PREFLIGHT_TIMEOUT', async () => {
+    for (const path of ['DMT_Pcb.getAllPcbsInfo', 'DMT_SelectControl.getCurrentDocumentInfo']) {
+      const { run, writes, paths } = setup(
+        pcbHandlers(
+          { pcbs: [{ uuid: 'p1', name: 'Main' }] },
+          { [path]: timeout, 'DMT_Pcb.deletePcb': () => true },
+        ),
+      );
+      const out = await run(deleteP1);
+      expect(out).toMatchObject({ writeOutcome: 'not_attempted', errorCode: 'PREFLIGHT_TIMEOUT' });
+      expect(writes()).toEqual([]);
+      expect(after(paths, path)).toEqual([]);
+    }
+  });
+});
+
+describe('R6 review #15: nested inventories', () => {
+  const linkedPcb = { uuid: 'p1', name: 'Module', parentBoardName: 'B1' };
+  const deleteP1 = { kind: 'pcb', action: 'delete', uuid: 'p1', confirmName: 'Module', ...APPLY };
+  const schematicWith = (page: unknown[], extra: Record<string, unknown> = {}) => ({
+    uuid: 's1',
+    name: 'Module',
+    parentBoardName: 'B1',
+    page,
+    ...extra,
+  });
+
+  it('refuses duplicate, blank, truncated or unobservable nested page identities', async () => {
+    const malformed = [
+      [{ uuid: 'a' }, { uuid: 'a' }],
+      [{ uuid: 'a' }, { uuid: ' ' }],
+      [{ uuid: 'a' }, { uuid: '[MaxDepth]' }],
+      [{ uuid: 'a' }, { uuid: 'ERROR: getter threw' }],
+    ];
+    for (const page of malformed) {
+      const { run, writes } = setup({
+        ...common,
+        'DMT_Pcb.getAllPcbsInfo': () => [linkedPcb],
+        'DMT_Schematic.getAllSchematicsInfo': () => [schematicWith(page)],
+        'DMT_Pcb.deletePcb': () => false,
+      });
+      const out = await run(deleteP1);
+      expect(out.writeOutcome).toBe('not_attempted');
+      expect(writes()).toEqual([]);
+    }
+  });
+
+  it('is unknown when a rejected delete changed a counterpart relationship field', async () => {
+    for (const changed of [{ parentBoardName: 'B2' }, { name: 'Renamed' }]) {
+      let deleted = false;
+      const { run } = setup({
+        ...common,
+        'DMT_Pcb.getAllPcbsInfo': () => [linkedPcb],
+        'DMT_Schematic.getAllSchematicsInfo': () => [
+          schematicWith([{ uuid: 'a' }], deleted ? changed : {}),
+        ],
+        'DMT_Pcb.deletePcb': () => {
+          deleted = true;
+          return false;
+        },
+      });
+      const out = await run(deleteP1);
+      expect(out.writeOutcome).toBe('unknown');
+      expect(out.readBack).toMatchObject({ affectedPreserved: false });
+    }
+  });
+
+  it('is unknown when a counterpart page inventory changed, in either direction', async () => {
+    for (const [before, afterPages] of [
+      [[{ uuid: 'a' }], [{ uuid: 'a' }, { uuid: 'b' }]],
+      [[{ uuid: 'a' }, { uuid: 'b' }], [{ uuid: 'a' }]],
+      [
+        [{ uuid: 'a' }, { uuid: 'b' }],
+        [{ uuid: 'a' }, { uuid: 'a' }],
+      ],
+    ]) {
+      let deleted = false;
+      const { run } = setup({
+        ...common,
+        'DMT_Pcb.getAllPcbsInfo': () => [linkedPcb],
+        'DMT_Schematic.getAllSchematicsInfo': () => [
+          schematicWith(deleted ? afterPages! : before!),
+        ],
+        'DMT_Pcb.deletePcb': () => {
+          deleted = true;
+          return false;
+        },
+      });
+      const out = await run(deleteP1);
+      expect(out.writeOutcome).toBe('unknown');
+    }
+  });
+
+  it("protects and grades the board's nested reuse-module symbol", async () => {
+    const board = {
+      name: 'B1',
+      pcb: { uuid: 'p1' },
+      schematic: { uuid: 's1', page: [{ uuid: 'pg1' }], cbbSymbol: { uuid: 'sym1' } },
+    };
+    const boardDelete = {
+      kind: 'board',
+      action: 'delete',
+      boardName: 'B1',
+      confirmName: 'B1',
+      ...APPLY,
+    };
+    const focused = setup({
+      ...common,
+      'DMT_SelectControl.getCurrentDocumentInfo': () => ({ documentType: 2, uuid: 'sym1' }),
+      'DMT_Board.getAllBoardsInfo': () => [board],
+      'DMT_Board.deleteBoard': () => true,
+    });
+    const a = await focused.run(boardDelete);
+    expect(a).toMatchObject({ writeOutcome: 'not_attempted', errorCode: 'TARGET_IS_FOCUSED' });
+    expect(focused.writes()).toEqual([]);
+
+    const malformed = setup({
+      ...common,
+      'DMT_Board.getAllBoardsInfo': () => [
+        { ...board, schematic: { ...board.schematic, cbbSymbol: { name: 'x' } } },
+      ],
+      'DMT_Board.deleteBoard': () => true,
+    });
+    const b = await malformed.run(boardDelete);
+    expect(b.writeOutcome).toBe('not_attempted');
+    expect(malformed.writes()).toEqual([]);
+
+    let deleted = false;
+    const changed = setup({
+      ...common,
+      'DMT_Board.getAllBoardsInfo': () => [
+        deleted ? { ...board, schematic: { ...board.schematic, cbbSymbol: null } } : board,
+      ],
+      'DMT_Board.deleteBoard': () => {
+        deleted = true;
+        return false;
+      },
+    });
+    const c = await changed.run(boardDelete);
+    expect(c.writeOutcome).toBe('unknown');
+  });
+});
