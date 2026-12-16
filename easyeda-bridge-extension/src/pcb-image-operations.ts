@@ -31,6 +31,10 @@ export interface PcbImageOperations {
 
 type NativeFn = (...args: unknown[]) => unknown;
 type ImageOutcome = 'created' | 'rolled_back' | 'not_created' | 'unknown';
+/** Native image stages whose timeout leaves the outcome unknown (`timedOutStages`). */
+type ImageTimeoutStage = 'create' | 'verify' | 'inventory' | 'delete';
+const TIMED_OUT = 'timeout' as const;
+type IdRead = Set<string> | undefined | typeof TIMED_OUT;
 
 /** Inline image bytes are capped well below the bridge frame. */
 export const MAX_IMAGE_BYTES = 512 * 1024;
@@ -72,6 +76,8 @@ interface ImageRun {
   /** True while the dispatcher-verified PCB is still focused. */
   guard: Guard;
   errors: string[];
+  /** Every native stage that timed out; any entry makes the outcome unknown. */
+  timeouts: ImageTimeoutStage[];
 }
 
 interface CreateReply {
@@ -221,15 +227,29 @@ export function createPcbImageOperations(
     return polygon;
   }
 
-  async function readIds(image: unknown): Promise<Set<string> | undefined> {
+  /** Image ids; undefined when unreadable, TIMED_OUT when the read timed out. */
+  async function readIds(image: unknown): Promise<IdRead> {
     try {
       const ids = await invoke(image, 'getAllPrimitiveId');
       return Array.isArray(ids) && ids.every((id) => typeof id === 'string')
         ? new Set(ids as string[])
         : undefined;
-    } catch {
-      return undefined;
+    } catch (error) {
+      return isNativeTimeout(error) ? TIMED_OUT : undefined;
     }
+  }
+
+  function noteTimeout(run: ImageRun, stage: ImageTimeoutStage): void {
+    if (!run.timeouts.includes(stage)) run.timeouts.push(stage);
+  }
+
+  /** Post-write id read: a timeout is recorded and read as unreadable, never as absence. */
+  async function readRunIds(run: ImageRun): Promise<Set<string> | undefined> {
+    const read = await readIds(run.runtime.image);
+    if (read !== TIMED_OUT) return read;
+    noteTimeout(run, 'inventory');
+    run.errors.push('Image ids read timed out.');
+    return undefined;
   }
 
   function readBackState(image: unknown) {
@@ -296,7 +316,9 @@ export function createPcbImageOperations(
       return deleted;
     } catch (error) {
       run.errors.push(`Image.delete threw: ${message(error)}`);
-      return isNativeTimeout(error) ? 'timeout' : false;
+      if (!isNativeTimeout(error)) return false;
+      noteTimeout(run, 'delete');
+      return 'timeout';
     }
   }
 
@@ -305,7 +327,7 @@ export function createPcbImageOperations(
     run.errors.push(
       'Image.delete timed out; outcome unknown. No retry or further write attempted.',
     );
-    const after = (await run.guard()) ? await readIds(run.runtime.image) : undefined;
+    const after = (await run.guard()) ? await readRunIds(run) : undefined;
     const remaining = after ? deleteIds.filter((id) => after.has(id)) : deleteIds;
     return { outcome: 'unknown' as const, rollbackTimedOut: true, remainingIds: remaining };
   }
@@ -322,21 +344,24 @@ export function createPcbImageOperations(
       errors.push(FOCUS_LOST);
       return { outcome: 'unknown' as const, rollback: 'failed' as const };
     }
-    return rollbackVerdict(run.before, await readIds(run.runtime.image), deleteIds);
+    return rollbackVerdict(run.before, await readRunIds(run), deleteIds);
   }
 
+  /** The read-back state, undefined on a definitive mismatch, or TIMED_OUT: a timed-out
+   * Image.get is never a mismatch, so it never triggers a compensating delete. */
   async function verifyCreated(
-    runtime: ImageRuntime,
-    request: ImageRequest,
+    run: ImageRun,
     id: string,
-    errors: string[],
-  ): Promise<Record<string, unknown> | undefined> {
+  ): Promise<Record<string, unknown> | undefined | typeof TIMED_OUT> {
+    const { runtime, request, errors } = run;
     let image: unknown;
     try {
       image = await invoke(runtime.image, 'get', id);
     } catch (error) {
       errors.push(`Image.get threw: ${message(error)}`);
-      return undefined;
+      if (!isNativeTimeout(error)) return undefined;
+      noteTimeout(run, 'verify');
+      return TIMED_OUT;
     }
     if (!image) {
       errors.push('Image.get returned nothing for the new image.');
@@ -369,7 +394,9 @@ export function createPcbImageOperations(
       return { timedOut: false, ...(returnedId ? { returnedId } : {}) };
     } catch (error) {
       run.errors.push(`Image.create threw: ${message(error)}`);
-      return { timedOut: isNativeTimeout(error) };
+      const timedOut = isNativeTimeout(error);
+      if (timedOut) noteTimeout(run, 'create');
+      return { timedOut };
     }
   }
 
@@ -380,9 +407,11 @@ export function createPcbImageOperations(
       return { outcome: 'unknown' as const, candidateIds: newIds };
     }
     const single = newIds.length === 1;
-    const state = single
-      ? await verifyCreated(run.runtime, run.request, id, run.errors)
-      : undefined;
+    const state = single ? await verifyCreated(run, id) : undefined;
+    if (state === TIMED_OUT) {
+      run.errors.push('Image.get timed out; outcome unknown. No deletion or retry attempted.');
+      return { outcome: 'unknown' as const, candidateIds: newIds };
+    }
     if (state) {
       return {
         outcome: 'created' as const,
@@ -412,7 +441,7 @@ export function createPcbImageOperations(
       run.errors.push(FOCUS_LOST);
       return { outcome: 'unknown' as const, ...returned };
     }
-    const after = await readIds(run.runtime.image);
+    const after = await readRunIds(run);
     if (!after) {
       run.errors.push('Image ids unreadable after create.');
       return { outcome: 'unknown' as const, ...returned };
@@ -439,13 +468,18 @@ export function createPcbImageOperations(
     const file = resolveFile(params.file);
     const polygon = await trace(runtime, file, request);
     await requireFocus(guard);
-    const before = await readIds(runtime.image);
+    const baseline = await readIds(runtime.image);
+    const before = baseline === TIMED_OUT ? undefined : baseline;
     if (!before) throw fail('INVENTORY_UNREADABLE', 'Image ids unreadable; nothing written.');
     await requireFocus(guard);
-    const run: ImageRun = { runtime, request, before, guard, errors: [] };
+    const run: ImageRun = { runtime, request, before, guard, errors: [], timeouts: [] };
     const created = await createImage(run, polygon);
     const settled = await settle(run, created);
-    return { warnings: [], ...settled, persisted: false, errors: run.errors };
+    const timeouts =
+      run.timeouts.length > 0
+        ? { timedOut: true, nativeStatus: 'timeout', timedOutStages: run.timeouts }
+        : {};
+    return { warnings: [], ...settled, ...timeouts, persisted: false, errors: run.errors };
   }
 
   return { addImage };

@@ -147,7 +147,21 @@ export function createSchematicComponentInspectionOperations({
       throw new Error('SCH_PrimitiveComponent class not found in EasyEDA Pro API');
     }
 
-    const all = (await componentClass.getAll(undefined, allPages !== false)) || [];
+    const native = await componentClass.getAll(undefined, allPages !== false);
+    if (!Array.isArray(native)) {
+      // An unreadable native inventory is never an empty schematic.
+      throw Object.assign(
+        new Error(
+          'SCH_PrimitiveComponent.getAll() returned no component array; inventory unreadable.',
+        ),
+        {
+          code: 'INVENTORY_UNREADABLE',
+          suggestion: 'Re-focus the schematic and read the component inventory again.',
+          data: { readable: false },
+        },
+      );
+    }
+    const all: unknown[] = native;
     const bom = all.filter(isBomComponent);
     const total = bom.length;
     const start = Math.max(0, offset);

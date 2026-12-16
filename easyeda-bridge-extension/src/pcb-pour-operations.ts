@@ -1,10 +1,13 @@
 import type { ApiRuntime, BridgeErrorFactory } from './api-runtime.js';
 import { createCopperWriteLatch, type CopperWriteLatch } from './copper-write-latch.js';
 import {
+  TIMED_OUT,
   attributeFill,
   changedSources,
   layerSignature,
   readPouredRecords,
+  returnedMatchesPostState,
+  returnedPouredByPour,
   type PourAttribution,
   type PouredRecord,
 } from './pcb-pour-evidence.js';
@@ -47,6 +50,18 @@ type Outcome = 'created_filled' | 'created_unfilled' | 'rolled_back' | 'not_crea
 type GroupState = 'none' | 'external' | 'open' | 'committed' | 'rolled_back' | 'dangling';
 type RollbackStatus = 'not_needed' | 'compensated' | 'partial' | 'failed';
 type CloseResult = 'ok' | 'failed' | 'timeout';
+/** Native stages whose timeout leaves the outcome unknown; reported as `timedOutStages`. */
+type TimeoutStage =
+  | 'create'
+  | 'verify'
+  | 'inventory'
+  | 'rebuild'
+  | 'readback'
+  | 'delete'
+  | 'commit'
+  | 'rollback'
+  | 'unexpected';
+type IdRead = Set<string> | undefined | typeof TIMED_OUT;
 
 interface PourRequest {
   netName: string;
@@ -89,15 +104,21 @@ interface GroupRun {
 interface RebuildAttempt {
   strategy: 'ids' | 'layer';
   returnedCount?: number | null;
+  /** Pour ids in the native return (getState_PourPrimitiveId); null when unreadable. */
+  returnedPourIds?: string[] | null;
+  /** True only when the new pour is in the native return and its records read back. */
+  matched?: boolean;
   fillCount?: number;
   error?: string;
   timedOut?: true;
-  readBack?: 'unreadable';
+  readBack?: 'unreadable' | 'timeout';
 }
 
 interface NativeRebuild {
   status: 'ok' | 'error' | 'non-array' | 'timeout';
   returnedCount: number | null;
+  /** Returned IPCB_PrimitivePoured records grouped by pour; undefined when unreadable. */
+  returned?: Map<string, PouredRecord[]>;
   error?: string;
 }
 
@@ -122,6 +143,8 @@ interface PourRun {
   rollbackReadBack?: RollbackReadBack;
   /** The outcome the run would have reported had its commitCommandGroup not timed out. */
   uncommittedOutcome?: Outcome;
+  /** Every native stage that timed out; any entry makes the outcome unknown. */
+  timeouts: TimeoutStage[];
 }
 
 interface RollbackReadBack {
@@ -209,14 +232,44 @@ function validPolygon(points: ReadonlyArray<[number, number]>): boolean {
   return nativeClosedPolyline(closedPolylineSource(points)) !== undefined;
 }
 
-/** Existing fill is no proof of a rebuild when native rejected or returned no array. */
-function rebuildStatus(
-  nativeStatus: NativeRebuild['status'],
-  fillCount: number,
-): 'error' | 'rebuilt' | 'no-copper' | 'unverified' {
-  if (nativeStatus === 'timeout') return 'unverified';
-  if (nativeStatus !== 'ok') return 'error';
-  return fillCount > 0 ? 'rebuilt' : 'no-copper';
+type RebuildItemStatus = 'error' | 'rebuilt' | 'no-copper' | 'unverified';
+type UnverifiedReason =
+  'timeout' | 'unsupported-inner-layer' | 'returned-unreadable' | 'omitted' | 'post-state-mismatch';
+
+function innerCopperLayer(layer: number | undefined): boolean {
+  return layer !== undefined && layer >= 15 && layer <= 44;
+}
+
+/**
+ * Existing fill is no proof of a rebuild. A target counts only when native accepted the call,
+ * its own IPCB_PrimitivePoured records are in the return (by getState_PourPrimitiveId) and
+ * read back attributed to it. rebuildCopperRegions excludes inner-layer copper and omits pours
+ * without a rebuild result (d.ts 0.4.33): such targets are unverified, never rebuilt.
+ */
+function rebuildVerdict(
+  native: NativeRebuild,
+  fill: PourAttribution,
+  pourId: string,
+  unsupported: boolean,
+): { status: RebuildItemStatus; reason?: UnverifiedReason } {
+  if (native.status === 'timeout') return { status: 'unverified', reason: 'timeout' };
+  if (native.status !== 'ok') return { status: 'error' };
+  if (unsupported) return { status: 'unverified', reason: 'unsupported-inner-layer' };
+  if (!native.returned) return { status: 'unverified', reason: 'returned-unreadable' };
+  const own = native.returned.get(pourId);
+  if (!own) return { status: 'unverified', reason: 'omitted' };
+  if (!returnedMatchesPostState(own, fill)) {
+    return { status: 'unverified', reason: 'post-state-mismatch' };
+  }
+  return { status: fill.fillCount > 0 ? 'rebuilt' : 'no-copper' };
+}
+
+function targetLayer(pourId: string, ...snapshots: PouredRecord[][]): number | undefined {
+  for (const records of snapshots) {
+    const found = records.find((record) => record.pourId === pourId);
+    if (found) return found.layer;
+  }
+  return undefined;
 }
 
 export function boundingRectangle(points: ReadonlyArray<[number, number]>): ZoneRectangle {
@@ -256,6 +309,11 @@ export function createPcbPourOperations(
     run.focusLost = true;
     run.errors.push(FOCUS_LOST);
     return false;
+  }
+
+  /** Record a native timeout: the call may still finish, so no later stage may mutate. */
+  function noteTimeout(run: PourRun, stage: TimeoutStage): void {
+    if (!run.timeouts.includes(stage)) run.timeouts.push(stage);
   }
 
   /** Stop without commit, rollback or delete; an open group is reported dangling. */
@@ -387,15 +445,20 @@ export function createPcbPourOperations(
     return { classes, capabilities };
   }
 
-  async function readIds(pour: unknown): Promise<Set<string> | undefined> {
+  /** Pour ids; undefined when unreadable, TIMED_OUT when the read timed out. */
+  async function readIds(pour: unknown): Promise<IdRead> {
     try {
       const ids = await invoke(pour, 'getAllPrimitiveId');
       return Array.isArray(ids) && ids.every((id) => typeof id === 'string')
         ? new Set(ids as string[])
         : undefined;
-    } catch {
-      return undefined;
+    } catch (error) {
+      return isNativeTimeout(error) ? TIMED_OUT : undefined;
     }
+  }
+
+  function idSet(read: IdRead): Set<string> | undefined {
+    return read === TIMED_OUT ? undefined : read;
   }
 
   async function assertNet(classes: PourClasses, netName: string): Promise<void> {
@@ -496,7 +559,10 @@ export function createPcbPourOperations(
       }
     } catch (error) {
       run.errors.push(`${name} threw: ${message(error)}`);
-      if (isNativeTimeout(error)) result = 'timeout';
+      if (isNativeTimeout(error)) {
+        result = 'timeout';
+        noteTimeout(run, action);
+      }
     }
     run.group.state =
       result === 'ok' ? (action === 'commit' ? 'committed' : 'rolled_back') : 'dangling';
@@ -532,44 +598,60 @@ export function createPcbPourOperations(
     };
   }
 
-  /** Restoration needs full pre/post id equality: pourAbsent plus baselineIntact. */
+  /** Restoration needs full pre/post id equality: pourAbsent plus baselineIntact. A timed-out
+   * read stops the proof there (no second read) and leaves it unproven. */
   async function rollbackProof(
     run: PourRun,
     checkIds: readonly string[],
   ): Promise<RollbackReadBack> {
-    if (!(await held(run))) {
-      return { pourAbsent: null, baselineIntact: null, layerCopperMatchesBaseline: null };
-    }
+    const none = { pourAbsent: null, baselineIntact: null, layerCopperMatchesBaseline: null };
+    if (!(await held(run))) return none;
     const ids = await readIds(run.classes.pour);
+    if (ids === TIMED_OUT) {
+      noteTimeout(run, 'inventory');
+      return none;
+    }
     const records = await readPouredRecords(run.classes.poured, readState);
+    if (records === TIMED_OUT) noteTimeout(run, 'readback');
     const layer = run.request.layer;
     return {
       ...idProof(run, ids, checkIds),
-      layerCopperMatchesBaseline: records
+      layerCopperMatchesBaseline: Array.isArray(records)
         ? layerSignature(records, layer) === layerSignature(run.baselinePoured, layer)
         : null,
     };
   }
 
-  /** After a timed-out rollback: no delete or other write, one diagnostic pour-id read. */
+  /** After a timed-out rollback or delete: no further write, one diagnostic pour-id read. */
   async function rollbackTimedOut(run: PourRun, checkIds: readonly string[]): Promise<Outcome> {
-    const ids = (await held(run)) ? await readIds(run.classes.pour) : undefined;
-    run.rollbackReadBack = { ...idProof(run, ids, checkIds), layerCopperMatchesBaseline: null };
+    const read = (await held(run)) ? await readIds(run.classes.pour) : undefined;
+    if (read === TIMED_OUT) noteTimeout(run, 'inventory');
+    const proof = idProof(run, idSet(read), checkIds);
+    run.rollbackReadBack = { ...proof, layerCopperMatchesBaseline: null };
     run.rollback = run.rollbackReadBack.pourAbsent === true ? 'partial' : 'failed';
-    return 'unknown';
+    return stopUnknown(run);
   }
 
-  /** Exact-id compensation; a baseline id is never ours and is never deleted. */
-  async function deleteExact(run: PourRun, ids: readonly string[]): Promise<void> {
+  /** Exact-id compensation; a baseline id is never ours and is never deleted. A timeout is
+   * kept as TIMED_OUT: the delete may still complete, so it is never read as a failure. */
+  async function deleteExact(
+    run: PourRun,
+    ids: readonly string[],
+  ): Promise<typeof TIMED_OUT | undefined> {
     const owned = ids.filter((id) => !run.baselineIds.has(id));
     if (owned.length < ids.length) run.errors.push('Refused to delete a pre-existing pour id.');
-    if (owned.length === 0 || !(await held(run))) return;
+    if (owned.length === 0 || !(await held(run))) return undefined;
     try {
       const deleted = await invoke(run.classes.pour, 'delete', owned);
       if (deleted !== true) run.errors.push('Pour.delete did not return true.');
     } catch (error) {
       run.errors.push(`Pour.delete threw: ${message(error)}`);
+      if (isNativeTimeout(error)) {
+        noteTimeout(run, 'delete');
+        return TIMED_OUT;
+      }
     }
+    return undefined;
   }
 
   /** Undo our writes: own group → rollbackCommandGroup, else exact-id delete; then read back. */
@@ -583,7 +665,11 @@ export function createPcbPourOperations(
     const closed =
       run.group.mechanism === 'command-group' ? await closeGroup(run, 'rollback') : 'failed';
     if (closed === 'timeout') return rollbackTimedOut(run, checkIds);
-    if (closed !== 'ok' && deleteIds.length > 0) await deleteExact(run, deleteIds);
+    const deleted = closed !== 'ok' ? await deleteExact(run, deleteIds) : undefined;
+    if (deleted === TIMED_OUT) {
+      run.errors.push('Pour.delete timed out and may still complete; no further write or retry.');
+      return rollbackTimedOut(run, checkIds);
+    }
     const proof = await rollbackProof(run, checkIds);
     run.rollbackReadBack = proof;
     const restored =
@@ -623,7 +709,8 @@ export function createPcbPourOperations(
   }
 
   /** A timed-out create may still finish: one read-back, no rollback, delete or retry. */
-  function createTimedOut(run: PourRun, createError: string, ids: Set<string> | undefined) {
+  function createTimedOut(run: PourRun, createError: string, read: IdRead) {
+    const ids = idSet(read);
     const seen = ids ? [...ids].filter((id) => !run.baselineIds.has(id)) : null;
     run.errors.push(createError);
     const evidence = seen ? `new pour ids ${JSON.stringify(seen)}` : 'pour ids unreadable';
@@ -635,10 +722,25 @@ export function createPcbPourOperations(
     polygon: unknown,
   ): Promise<{ newId: string; adopted: boolean } | { outcome: Outcome }> {
     const { returnedId, createError, timedOut } = await nativeCreate(run, polygon);
+    if (timedOut) noteTimeout(run, 'create');
     if (!(await held(run))) return { outcome: stopUnknown(run, createError) };
     const ids = await readIds(run.classes.pour);
+    if (ids === TIMED_OUT) noteTimeout(run, 'inventory');
     if (timedOut && createError) return { outcome: createTimedOut(run, createError, ids) };
+    if (ids === TIMED_OUT) {
+      const why = 'Pour ids read timed out after create; no rollback, delete or retry attempted.';
+      return { outcome: stopUnknown(run, createError ? `${createError} ${why}` : why) };
+    }
     if (!ids) return { outcome: await undoUnreadable(run, returnedId) };
+    return attributeCreate(run, ids, returnedId, createError);
+  }
+
+  async function attributeCreate(
+    run: PourRun,
+    ids: Set<string>,
+    returnedId: string | undefined,
+    createError: string | undefined,
+  ): Promise<{ newId: string; adopted: boolean } | { outcome: Outcome }> {
     const own = returnedId ? [returnedId] : [];
     const newIds = [...ids].filter((id) => !run.baselineIds.has(id));
     if (newIds.length === 0) return { outcome: await noPourCreated(run, createError, ids) };
@@ -657,19 +759,26 @@ export function createPcbPourOperations(
    * With the inventory unreadable, a returned id is ours only when it is absent from the
    * baseline and reads back with this request's pourName nonce.
    */
-  async function provenOwn(run: PourRun, id: string): Promise<boolean> {
+  async function provenOwn(run: PourRun, id: string): Promise<boolean | typeof TIMED_OUT> {
     if (run.baselineIds.has(id) || !(await held(run))) return false;
     try {
       const pour = await invoke(run.classes.pour, 'get', id);
       return Boolean(pour) && readState(pour, 'PourName') === run.request.pourName;
-    } catch {
-      return false;
+    } catch (error) {
+      if (!isNativeTimeout(error)) return false;
+      noteTimeout(run, 'verify');
+      return TIMED_OUT;
     }
   }
 
-  /** Post-create ids unreadable: delete only a returned id with proven ownership. */
+  /** Post-create ids unreadable: delete only a returned id with proven ownership. A timed-out
+   * ownership read stops every later native call (no rollback or delete). */
   async function undoUnreadable(run: PourRun, returnedId: string | undefined): Promise<Outcome> {
-    const own = returnedId && (await provenOwn(run, returnedId)) ? [returnedId] : [];
+    const proven = returnedId ? await provenOwn(run, returnedId) : false;
+    if (proven === TIMED_OUT) {
+      return stopUnknown(run, 'Pour.get timed out proving ownership; no rollback or delete.');
+    }
+    const own = returnedId && proven ? [returnedId] : [];
     return undo(run, own, own, 'Pour ids unreadable after create.');
   }
 
@@ -708,13 +817,17 @@ export function createPcbPourOperations(
     }
   }
 
-  async function verifyPour(run: PourRun, id: string): Promise<string[]> {
+  /** Read-back mismatches, or TIMED_OUT: a timed-out read is never a mismatch to compensate. */
+  async function verifyPour(run: PourRun, id: string): Promise<string[] | typeof TIMED_OUT> {
     if (!(await held(run))) return [FOCUS_LOST];
     let pour: unknown;
     try {
       pour = await invoke(run.classes.pour, 'get', id);
     } catch (error) {
-      return [`Pour.get threw: ${message(error)}`];
+      if (!isNativeTimeout(error)) return [`Pour.get threw: ${message(error)}`];
+      noteTimeout(run, 'verify');
+      run.errors.push(`Pour.get threw: ${message(error)}`);
+      return TIMED_OUT;
     }
     if (!pour) return ['Pour.get returned nothing for the new pour.'];
     const s = (key: string) => readState(pour, key);
@@ -748,29 +861,53 @@ export function createPcbPourOperations(
       );
   }
 
-  async function rebuildOnce(run: PourRun, attempt: RebuildAttempt, id: string): Promise<boolean> {
-    if (!(await held(run))) return false;
+  /** Native rebuild for the new pour; its own returned Poured records, or undefined. */
+  async function nativeRebuildOnce(
+    run: PourRun,
+    attempt: RebuildAttempt,
+    id: string,
+  ): Promise<PouredRecord[] | undefined> {
     try {
       const returned =
         attempt.strategy === 'ids'
           ? await invoke(run.classes.pour, 'rebuildCopperRegions', [id])
           : await invoke(run.classes.pour, 'rebuildCopperRegionsByLayer', run.request.layer);
       attempt.returnedCount = Array.isArray(returned) ? returned.length : null;
+      const grouped = returnedPouredByPour(returned, readState);
+      attempt.returnedPourIds = grouped ? [...grouped.keys()] : null;
+      return grouped?.get(id);
     } catch (error) {
       attempt.error = message(error);
-      if (isNativeTimeout(error)) attempt.timedOut = true;
+      if (isNativeTimeout(error)) {
+        attempt.timedOut = true;
+        noteTimeout(run, 'rebuild');
+      }
+      return undefined;
     }
+  }
+
+  async function rebuildOnce(run: PourRun, attempt: RebuildAttempt, id: string): Promise<boolean> {
+    if (!(await held(run))) return false;
+    const own = await nativeRebuildOnce(run, attempt, id);
     if (!(await held(run))) return false;
     const records = await readPouredRecords(run.classes.poured, readState);
+    if (records === TIMED_OUT) {
+      attempt.readBack = 'timeout';
+      attempt.timedOut = true;
+      noteTimeout(run, 'readback');
+      return false;
+    }
     if (!records) {
       attempt.readBack = 'unreadable';
       return false;
     }
     run.fill = attributeFill(records, id);
     attempt.fillCount = run.fill.fillCount;
+    attempt.matched = returnedMatchesPostState(own, run.fill);
     run.collateral = changedSources(run.baselinePoured, records).filter((key) => key !== id);
     // A timed-out rebuild may still be running: its read-back is evidence, never success.
-    return run.fill.fillCount > 0 && !attempt.timedOut;
+    // Copper counts only when native returned this pour's own records and they read back.
+    return run.fill.fillCount > 0 && !attempt.timedOut && attempt.matched;
   }
 
   /** Rebuild by id first, then by layer; success only by Poured attribution to the new id. */
@@ -816,6 +953,10 @@ export function createPcbPourOperations(
     const id = created.newId;
     const mismatches = await verifyPour(run, id);
     if (run.focusLost) return stopUnknown(run);
+    if (mismatches === TIMED_OUT) {
+      if (!created.adopted) run.pourId = id;
+      return stopUnknown(run, 'Pour.get timed out verifying the new pour; no rebuild or rollback.');
+    }
     if (created.adopted && run.effective?.pourName !== run.request.pourName) {
       return attributionFailure(run, id);
     }
@@ -840,6 +981,10 @@ export function createPcbPourOperations(
       return await executePour(run, polygon);
     } catch (error) {
       run.errors.push(`Unexpected failure: ${message(error)}`);
+      if (isNativeTimeout(error)) {
+        noteTimeout(run, 'unexpected');
+        return stopUnknown(run);
+      }
       if (run.group.state === 'open') await closeGroup(run, 'rollback');
       return 'unknown';
     }
@@ -860,6 +1005,9 @@ export function createPcbPourOperations(
       ...(run.uncommittedOutcome
         ? { commitTimedOut: true, uncommittedOutcome: run.uncommittedOutcome }
         : {}),
+      ...(run.timeouts.length > 0
+        ? { timedOut: true, nativeStatus: 'timeout', timedOutStages: run.timeouts }
+        : {}),
       collateralPourIds: run.collateral,
       boardGeometry,
       warnings: run.warnings,
@@ -875,9 +1023,9 @@ export function createPcbPourOperations(
     const boardGeometry = await checkBoardGeometry(request);
     const polygon = buildPolygon(classes, request);
     await requireFocus(pin);
-    const baselineIds = await readIds(classes.pour);
+    const baselineIds = idSet(await readIds(classes.pour));
     const baselinePoured = await readPouredRecords(classes.poured, readState);
-    if (!baselineIds || !baselinePoured) {
+    if (!baselineIds || !Array.isArray(baselinePoured)) {
       throw fail('INVENTORY_UNREADABLE', 'Pour/Poured inventory unreadable; nothing written.');
     }
     await requireFocus(pin);
@@ -901,10 +1049,12 @@ export function createPcbPourOperations(
       errors: [],
       collateral: [],
       rollback: 'not_needed',
+      timeouts: [],
     };
     latch.requiresReconciliation = true;
     const outcome = await guardedExecute(run, polygon);
-    const settled = outcome !== 'unknown' && run.group.state !== 'dangling';
+    const settled =
+      outcome !== 'unknown' && run.group.state !== 'dangling' && run.timeouts.length === 0;
     if (settled) latch.requiresReconciliation = false;
     return pourResult(run, outcome, boardGeometry);
   }
@@ -959,7 +1109,7 @@ export function createPcbPourOperations(
       if (!Array.isArray(ids)) throw fail('INVENTORY_UNREADABLE', 'Pour ids unreadable.');
       return ids as string[];
     }
-    const all = await readIds(pour);
+    const all = idSet(await readIds(pour));
     if (!all) throw fail('INVENTORY_UNREADABLE', 'Pour ids unreadable.');
     const missing = request.pourIds.filter((id) => !all.has(id));
     if (missing.length > 0)
@@ -980,7 +1130,7 @@ export function createPcbPourOperations(
     ]);
     const targets = await rebuildTargets(classes.pour, request);
     const before = await readPouredRecords(classes.poured, readState);
-    if (!before)
+    if (!Array.isArray(before))
       throw fail('INVENTORY_UNREADABLE', 'Poured inventory unreadable; nothing rebuilt.');
     // Latch before the native call; release only after an accepted native return and a
     // readable post-state. Native error, non-array return or unreadable read-back keep it.
@@ -988,7 +1138,8 @@ export function createPcbPourOperations(
     latch.requiresReconciliation = true;
     const native = await invokeRebuild(classes.pour, request, targets);
     const focused = await pcbFocusHeld(readFirstPath, pin);
-    const after = focused ? await readPouredRecords(classes.poured, readState) : undefined;
+    const read = focused ? await readPouredRecords(classes.poured, readState) : undefined;
+    const after = Array.isArray(read) ? read : undefined;
     if (native.status === 'ok' && after) latch.requiresReconciliation = false;
     const result = rebuildResult(
       request.strategy,
@@ -998,7 +1149,13 @@ export function createPcbPourOperations(
       after,
       native,
     );
-    return focused ? result : { ...result, focusChanged: true };
+    const timedOut = native.status === 'timeout' || read === TIMED_OUT;
+    return {
+      ...result,
+      ...(timedOut ? { timedOut: true } : {}),
+      ...(read === TIMED_OUT ? { readBackTimedOut: true } : {}),
+      ...(focused ? {} : { focusChanged: true }),
+    };
   }
 
   async function invokeRebuild(
@@ -1011,9 +1168,13 @@ export function createPcbPourOperations(
         request.strategy === 'ids'
           ? await invoke(pour, 'rebuildCopperRegions', targets)
           : await invoke(pour, 'rebuildCopperRegionsByLayer', request.layer);
-      return Array.isArray(returned)
-        ? { status: 'ok', returnedCount: returned.length }
-        : { status: 'non-array', returnedCount: null };
+      if (!Array.isArray(returned)) return { status: 'non-array', returnedCount: null };
+      const grouped = returnedPouredByPour(returned, readState);
+      return {
+        status: 'ok',
+        returnedCount: returned.length,
+        ...(grouped ? { returned: grouped } : {}),
+      };
     } catch (caught) {
       const status = isNativeTimeout(caught) ? 'timeout' : 'error';
       return { status, returnedCount: null, error: message(caught) };
@@ -1034,26 +1195,34 @@ export function createPcbPourOperations(
       persisted: false,
       nativeStatus: native.status,
       nativeReturnedCount: native.returnedCount,
+      returnedPourIds: native.returned ? [...native.returned.keys()] : null,
     };
     const extra = native.error !== undefined ? { error: native.error } : {};
     if (!after) {
       const results = targets.map((pourId) => ({ pourId, status: 'unverified' as const }));
-      return { ...base, ...extra, complete: false, results, collateralPourIds: [] };
+      const unverified = { unverifiedPourIds: targets, allTargetsVerified: false };
+      return { ...base, ...extra, complete: false, results, collateralPourIds: [], ...unverified };
     }
     const changed = changedSources(before, after);
     const results = targets.map((pourId) => {
       const fill = attributeFill(after, pourId);
-      const status = rebuildStatus(native.status, fill.fillCount);
-      return { pourId, status, ...fill, changed: changed.includes(pourId) };
+      const unsupported =
+        strategy === 'ids' && innerCopperLayer(targetLayer(pourId, before, after));
+      const verdict = rebuildVerdict(native, fill, pourId, unsupported);
+      return { pourId, ...verdict, ...fill, changed: changed.includes(pourId) };
     });
-    const collateralPourIds = changed.filter((key) => !targets.includes(key));
+    const unverifiedPourIds = results
+      .filter((item) => item.status === 'unverified')
+      .map((item) => item.pourId);
     return {
       ...base,
       ...extra,
       complete: true,
       copperChanged: changed.length > 0,
       results,
-      collateralPourIds,
+      collateralPourIds: changed.filter((key) => !targets.includes(key)),
+      unverifiedPourIds,
+      allTargetsVerified: results.every((item) => item.status === 'rebuilt'),
     };
   }
 

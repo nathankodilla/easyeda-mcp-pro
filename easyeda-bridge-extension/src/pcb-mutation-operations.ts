@@ -1,5 +1,6 @@
 import type { ApiRuntime } from './api-runtime.js';
 import { createCopperWriteLatch, type CopperWriteLatch } from './copper-write-latch.js';
+import { readPcbFocusPin, type PcbFocusPin } from './pcb-write-continuity.js';
 import { snapshotNativeZoneSources, type ZoneInventory } from './zone-create-evidence.js';
 
 export interface PcbMutationOperationDependencies {
@@ -962,6 +963,22 @@ export async function readNativeZoneInventory(
   return { sources, derived };
 }
 
+/** The legacy rebuild only runs against the request's verified PCB pin. */
+function requireRebuildPin(params: Record<string, unknown>): PcbFocusPin {
+  const pin = readPcbFocusPin(params);
+  if (!pin) {
+    throw new Error(
+      'pcb.rebuildCopper requires expectedPcbUuid (the pinned PCB); no copper was rebuilt.',
+    );
+  }
+  return pin;
+}
+
+function identityMatchesPin(identity: string, pin: PcbFocusPin): boolean {
+  const [project, pcb] = JSON.parse(identity) as [string, string];
+  return pcb === pin.pcbUuid && (pin.projectUuid === undefined || project === pin.projectUuid);
+}
+
 export interface PcbMutationOperations {
   addZone(params: Record<string, unknown>): Promise<unknown>;
   rebuildCopper(params: Record<string, unknown>): Promise<CopperRebuildResult>;
@@ -1009,11 +1026,19 @@ export function createPcbMutationOperations({
     }
     latch.inProgress = true;
     try {
+      const pin = requireRebuildPin(params);
       await requireActivePcbContext();
 
+      // The request pin, verified by the dispatcher, is held for the whole run: a focus
+      // captured after any await must still be that PCB, never a newly focused one.
       const initialFocus = await focusedPcbIdentity(readFirstPath);
       if (!initialFocus) {
         throw new Error('Active PCB project/document identity unavailable; no copper was rebuilt.');
+      }
+      if (!identityMatchesPin(initialFocus, pin)) {
+        throw new Error(
+          'The focused PCB is not the requested expectedPcbUuid; no copper was rebuilt.',
+        );
       }
       const { pourClass, pouredClass } = requireCopperRebuildRuntime(readFirstPath);
       const targets = await resolvePours(pourClass, params);

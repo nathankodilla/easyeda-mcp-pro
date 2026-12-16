@@ -97,20 +97,75 @@ function createOperations(
     if (options.activeError) throw options.activeError;
     return { documentId: 'pcb-1' };
   });
+  const raw = createPcbMutationOperations({
+    callFirst,
+    readFirstPath,
+    requireActivePcbContext,
+    deletePrimitives,
+  });
+  // The server always pins pcb.rebuildCopper; default the request pin to the focused PCB.
+  const operations = {
+    ...raw,
+    rebuildCopper: (params: Record<string, unknown>) =>
+      raw.rebuildCopper(
+        'expectedPcbUuid' in params ? params : { expectedPcbUuid: 'pcb-one', ...params },
+      ),
+  };
   return {
     callFirst,
     deletePrimitives,
     requireActivePcbContext,
-    operations: createPcbMutationOperations({
-      callFirst,
-      readFirstPath,
-      requireActivePcbContext,
-      deletePrimitives,
-    }),
+    operations,
   };
 }
 
 describe('createPcbMutationOperations', () => {
+  describe('legacy rebuild request pin (review r4 #2)', () => {
+    function pinnedWorld(identityDocuments: string[]) {
+      const poured = fakePouredWithFills('poured-1', 'pour-1');
+      const target = fakePour('pour-1', { rebuildResult: poured });
+      const world = createOperations({
+        identityDocuments,
+        pourClass: {
+          get: vi.fn(async () => target.primitive),
+          getAll: vi.fn(async () => [target.primitive]),
+        },
+        pouredClass: { getAll: vi.fn(async () => []) },
+      });
+      return { ...world, target };
+    }
+
+    it('refuses when focus moved to another PCB before the identity capture', async () => {
+      // The dispatcher validated pcb-one; focus is pcb-two by the time the rebuild reads it.
+      const { operations, target } = pinnedWorld(['pcb-two']);
+      await expect(
+        operations.rebuildCopper({ pourIds: ['pour-1'], expectedPcbUuid: 'pcb-one' }),
+      ).rejects.toThrow('not the requested expectedPcbUuid');
+      expect(target.rebuildCopperRegion).not.toHaveBeenCalled();
+    });
+
+    it('refuses a pinned project mismatch', async () => {
+      const { operations, target } = pinnedWorld(['pcb-one']);
+      await expect(
+        operations.rebuildCopper({
+          pourIds: ['pour-1'],
+          expectedPcbUuid: 'pcb-one',
+          expectedProjectUuid: 'project-2',
+        }),
+      ).rejects.toThrow('not the requested expectedPcbUuid');
+      expect(target.rebuildCopperRegion).not.toHaveBeenCalled();
+    });
+
+    it('refuses a request without a pin before any native call', async () => {
+      const { operations, target, requireActivePcbContext } = pinnedWorld(['pcb-one']);
+      await expect(
+        operations.rebuildCopper({ pourIds: ['pour-1'], expectedPcbUuid: undefined }),
+      ).rejects.toThrow('requires expectedPcbUuid');
+      expect(requireActivePcbContext).not.toHaveBeenCalled();
+      expect(target.rebuildCopperRegion).not.toHaveBeenCalled();
+    });
+  });
+
   it('fails closed for zone creation without invoking a native method', async () => {
     const { callFirst, operations } = createOperations();
 

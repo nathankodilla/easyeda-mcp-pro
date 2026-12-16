@@ -2,7 +2,12 @@
 // only by IPCB_PrimitivePoured.getState_PourPrimitiveId; geometry is snapshotted as JSON
 // so later comparisons never depend on mutable native objects.
 
+import { isNativeTimeout } from './pcb-write-continuity.js';
+
 type StateReader = (primitive: unknown, key: string) => unknown;
+
+/** A native read that timed out: it may still be running, so it is neither data nor absence. */
+export const TIMED_OUT = 'timeout' as const;
 
 export interface PouredRecord {
   pouredId: string;
@@ -76,11 +81,12 @@ export function pouredRecord(item: unknown, readState: StateReader): PouredRecor
   }
 }
 
-/** Snapshot every Poured primitive; undefined (never empty) when the inventory is unreadable. */
+/** Snapshot every Poured primitive; undefined (never empty) when the inventory is unreadable,
+ * TIMED_OUT when the native read timed out. */
 export async function readPouredRecords(
   pouredClass: unknown,
   readState: StateReader,
-): Promise<PouredRecord[] | undefined> {
+): Promise<PouredRecord[] | undefined | typeof TIMED_OUT> {
   const getAll = (pouredClass as { getAll?: unknown } | null)?.getAll;
   if (typeof getAll !== 'function') return undefined;
   try {
@@ -90,8 +96,8 @@ export async function readPouredRecords(
     return records.every((record) => record !== undefined)
       ? (records as PouredRecord[])
       : undefined;
-  } catch {
-    return undefined;
+  } catch (error) {
+    return isNativeTimeout(error) ? TIMED_OUT : undefined;
   }
 }
 
@@ -140,4 +146,36 @@ export function attributeFill(records: readonly PouredRecord[], pourId: string):
     pouredIds: owned.map((record) => record.pouredId),
     fillCount: owned.reduce((sum, record) => sum + record.fillCount, 0),
   };
+}
+
+/**
+ * rebuildCopperRegions / rebuildCopperRegionsByLayer return value grouped by owning Pour id
+ * (getState_PourPrimitiveId). undefined when it is not an array or any record is unreadable:
+ * an unreadable return is never evidence that a pour was rebuilt.
+ */
+export function returnedPouredByPour(
+  returned: unknown,
+  readState: StateReader,
+): Map<string, PouredRecord[]> | undefined {
+  if (!Array.isArray(returned)) return undefined;
+  const records = returned.map((item) => pouredRecord(item, readState));
+  if (records.some((record) => record === undefined)) return undefined;
+  const grouped = new Map<string, PouredRecord[]>();
+  for (const record of records as PouredRecord[]) {
+    if (record.pourId === undefined) continue;
+    grouped.set(record.pourId, [...(grouped.get(record.pourId) ?? []), record]);
+  }
+  return grouped;
+}
+
+/** The pour's returned Poured records are all attributed to it in the post-state read. */
+export function returnedMatchesPostState(
+  returned: readonly PouredRecord[] | undefined,
+  post: PourAttribution,
+): boolean {
+  return (
+    returned !== undefined &&
+    returned.length > 0 &&
+    returned.every((record) => post.pouredIds.includes(record.pouredId))
+  );
 }
