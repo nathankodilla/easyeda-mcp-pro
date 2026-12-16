@@ -692,7 +692,9 @@ function confirmWriteResponse(tool: ToolDefinition, raw: Record<string, unknown>
 
 function assertNoTerminalRelayFailure(prepared: PreparedToolContext): void {
   const failure = prepared.getTerminalRelayFailure?.();
-  if (failure) throw failure;
+  // An outcome-unknown timeout only blocks further dispatch; the handler's own
+  // `unknown` result (dangling group, candidates) is the more precise report.
+  if (failure && TERMINAL_RELAY_CODES.has(failure.failure.code)) throw failure;
 }
 
 /** Targeted calls switch focus (caller holds the exclusive lock); others run guarded in place. */
