@@ -49,6 +49,7 @@ import { registerLibraryManageTools } from './L1_library_manage.js';
 import { registerPcbJobsTools } from './L1_pcb_jobs.js';
 import { registerPcbLayerTools } from './L1_pcb_layers.js';
 import { registerSchematicConnectorTools } from './L1_schematic_connectors.js';
+import { registerPlaceCbbTools } from './L1_place_cbb.js';
 import { type ToolRegistry } from './registry.js';
 
 export function registerBuiltinTools(registry: ToolRegistry, config: EnvConfig): void {
@@ -98,6 +99,7 @@ export function registerBuiltinTools(registry: ToolRegistry, config: EnvConfig):
   registerPcbJobsTools(registry, config);
   registerPcbLayerTools(registry, config);
   registerSchematicConnectorTools(registry, config);
+  registerPlaceCbbTools(registry, config);
   registerDesignRulesTools(registry, config);
   registerWorkflowTools(registry, config);
   registerSchematicLayoutTools(registry, config);

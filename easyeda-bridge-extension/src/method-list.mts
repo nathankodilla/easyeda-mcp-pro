@@ -84,6 +84,7 @@ export const METHOD_LIST: readonly string[] = [
   'schematic.listPrimitiveIds',
   'schematic.listRectangles',
   'schematic.modifyPrimitive',
+  'schematic.placeCbbCircuit',
   'schematic.placeComponent',
   'schematic.primitiveBounds',
   'schematic.recreatePrimitiveSnapshot',

@@ -19,6 +19,7 @@ export const EasyedaApiMethodSchema = z.enum([
   'schematic.getSheetInfo',
   'schematic.primitiveBounds',
   'schematic.placeComponent',
+  'schematic.placeCbbCircuit',
   'schematic.restorePrimitiveSnapshot',
   'schematic.recreatePrimitiveSnapshot',
   'schematic.addWire',

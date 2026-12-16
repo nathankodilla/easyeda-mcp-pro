@@ -849,6 +849,7 @@ describe('BridgeManager - method registry hash', () => {
       'sys.convertLibrary',
       'sys.exportFile',
       'sys.compare',
+      'schematic.placeCbbCircuit',
       'api.call',
       'api.execute',
       'board.exportGerbers',

@@ -13,6 +13,7 @@ import type { PcbWriteOperations } from './pcb-write-operations.js';
 import type { ProjectOperations } from './project-operations.js';
 import type { createDeviceMetadataOperations } from './device-metadata-operations.js';
 import type { ReadOnlyOperations } from './read-only-operations.js';
+import type { SchematicCbbOperations } from './schematic-cbb-operations.js';
 import type { SchematicTransactionOperations } from './schematic-transaction-operations.js';
 import { assertSchematicReadOperationScope } from './schematic-read-scope.js';
 import type { SysCompareOperations } from './sys-compare-operations.js';
@@ -39,6 +40,7 @@ export interface DispatcherDomainRouterDependencies {
   pcbImageOperations: PcbImageOperations;
   sysFileOperations: SysFileOperations;
   sysCompareOperations: SysCompareOperations;
+  schematicCbbOperations: SchematicCbbOperations;
 }
 
 export type DispatcherDomainRouteResult = { handled: false } | { handled: true; value: unknown };
@@ -212,6 +214,8 @@ export function createDispatcherDomainRouter(
         params.primitiveId as string,
         (params.property as Record<string, unknown>) || {},
       ),
+    'schematic.placeCbbCircuit': (params) =>
+      dependencies.schematicCbbOperations.placeCbbCircuit(params),
     'schematic.primitiveBounds': (params) =>
       dependencies.readOnlyOperations.primitiveBounds(params),
     'schematic.recreatePrimitiveSnapshot': (params) =>

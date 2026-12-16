@@ -239,6 +239,12 @@ function createDependencies() {
         params,
       })),
     },
+    schematicCbbOperations: {
+      placeCbbCircuit: vi.fn(async (params: Record<string, unknown>) => ({
+        method: 'schematic.placeCbbCircuit',
+        params,
+      })),
+    },
     schematicTransactionOperations: {
       noteNativeWireMutation: vi.fn(),
       beginNativeWireMutation: vi.fn(() => 1),
@@ -411,6 +417,7 @@ const expectedMethods = [
   'schematic.listPrimitiveIds',
   'schematic.listRectangles',
   'schematic.modifyPrimitive',
+  'schematic.placeCbbCircuit',
   'schematic.primitiveBounds',
   'schematic.recreatePrimitiveSnapshot',
   'schematic.restorePrimitiveSnapshot',
@@ -1035,6 +1042,7 @@ describe('createDispatcherDomainRouter', () => {
     ['sys.convertLibrary', 'sysFileOperations', 'convertLibrary'],
     ['sys.exportFile', 'sysFileOperations', 'exportFile'],
     ['sys.compare', 'sysCompareOperations', 'compare'],
+    ['schematic.placeCbbCircuit', 'schematicCbbOperations', 'placeCbbCircuit'],
   ] as const)('routes %s without PCB/schematic project scoping', async (method, owner, handler) => {
     const deps = createDependencies();
     const router = createDispatcherDomainRouter(deps);
