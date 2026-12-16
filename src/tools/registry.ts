@@ -15,6 +15,7 @@ import { getGlobalMetricsCollector, type ObservabilityCategory } from '../observ
 import { requiredScopeForRisk, type RemoteIdentity } from '../remote/scope.js';
 import { type RemoteRiskLevel } from '../remote/protocol.js';
 import { type RemoteGatewayToolResult } from '../remote/gateway.js';
+import { remoteCommandGroupScope, runInCommandGroupScope } from './pcb-command-group.js';
 
 // ── Structured error codes ────────────────────────────────────────────────
 
@@ -490,6 +491,8 @@ interface PreparedToolContext {
   release?: () => void;
   /** Critical relay failures must survive domain tools' best-effort read fallbacks. */
   getTerminalRelayFailure?: () => RemoteRelayRouteError | undefined;
+  /** Bridge/session namespace for server-side PCB command-group tracking (remote relay). */
+  commandGroupScope?: string;
 }
 
 const TERMINAL_RELAY_CODES = new Set([
@@ -595,6 +598,8 @@ async function contextForRemoteRelay(
     },
     release: grantId ? () => void gateway.revokeInvocationGrant(grantId) : undefined,
     getTerminalRelayFailure: () => terminalRelayFailure,
+    // Requests route to this resolved relay session, so command-group state is scoped to it.
+    commandGroupScope: remoteCommandGroupScope(sessionId),
   };
 }
 
@@ -728,7 +733,9 @@ async function executeToolWithMetrics(
             },
           }
         : prepared.context;
-    const result = await tool.handler(wrappedContext, parsed);
+    const result = await runInCommandGroupScope(prepared.commandGroupScope, () =>
+      tool.handler(wrappedContext, parsed),
+    );
     assertNoTerminalRelayFailure(prepared);
     const resultWithTarget =
       targetDocument && result && typeof result === 'object' && !Array.isArray(result)

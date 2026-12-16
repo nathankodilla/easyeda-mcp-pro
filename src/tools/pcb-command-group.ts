@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import {
   bridgeErrorCode,
   callNative,
@@ -12,8 +14,8 @@ import type { ToolContext } from './types.js';
 
 /**
  * Server-side tracking of native PCB command groups (PCB_Document.beginCommandGroup /
- * commitCommandGroup / rollbackCommandGroup, EDA v4.1.93+, beta). Keyed by PCB document
- * UUID. Only round-2 multi-step PCB writers use runInPcbCommandGroup; the
+ * commitCommandGroup / rollbackCommandGroup, EDA v4.1.93+, beta). Keyed by the bridge/session
+ * scope (see runInCommandGroupScope) plus the PCB document UUID. Only round-2 multi-step PCB writers use runInPcbCommandGroup; the
  * easyeda_pcb_command_group tool manages user-opened ("external") groups.
  *
  * Rules: a timeout inside a group leaves it dangling (never auto-rollback, outcome unknown);
@@ -45,10 +47,72 @@ export interface TrackedCommandGroup {
   closing?: 'commit' | 'rollback';
 }
 
+/**
+ * Records keyed by scopedKey(pcbUuid): the bridge/session scope of the current tool call plus
+ * the PCB UUID, so independent remote sessions never see, join, close or forget each other's
+ * groups (review R4 #9). Local single-session mode uses one fixed scope.
+ */
 const groups = new Map<string, TrackedCommandGroup>();
+/** Active external-group writers per scoped key + native group id (one generation). */
+const activeWriters = new Map<string, number>();
+
+const LOCAL_SCOPE = 'local';
+const scopeStorage = new AsyncLocalStorage<string>();
+
+/**
+ * Run fn (a tool handler) with command-group state namespaced to one bridge/session identity.
+ * The registry calls this for every remote-relay invocation with the resolved session id; a
+ * call outside any scope (local bridge, tests) uses the single local scope.
+ */
+export function runInCommandGroupScope<T>(scope: string | undefined, fn: () => T): T {
+  return scope === undefined ? fn() : scopeStorage.run(scope, fn);
+}
+
+/** Scope for a remote-relay call: the resolved relay session, or a private unresolved scope. */
+export function remoteCommandGroupScope(sessionId: string | undefined): string {
+  return sessionId ? `remote-session:${sessionId}` : `remote-unresolved:${randomUUID()}`;
+}
+
+function scopedKey(pcbUuid: string): string {
+  return `${scopeStorage.getStore() ?? LOCAL_SCOPE}\u0000${pcbUuid}`;
+}
+
+function writerKey(pcbUuid: string, groupId: string): string {
+  return `${scopedKey(pcbUuid)}\u0000${groupId}`;
+}
+
+/** Writers currently running inside this generation (native id) of the tracked group. */
+export function activeWriterCount(pcbUuid: string, groupId: string | undefined): number {
+  return groupId === undefined ? 0 : (activeWriters.get(writerKey(pcbUuid, groupId)) ?? 0);
+}
+
+export interface WriterReservation {
+  /** Idempotent; call in `finally`. */
+  release(): void;
+}
+
+/**
+ * Atomically (no await) register a writer joining external group groupId. While any writer of
+ * a generation is active, that group cannot be committed, rolled back or forgotten, so a later
+ * generation can never open underneath the writer (review R4 #6). Release in `finally`.
+ */
+export function reserveExternalWriter(pcbUuid: string, groupId: string): WriterReservation {
+  const key = writerKey(pcbUuid, groupId);
+  activeWriters.set(key, (activeWriters.get(key) ?? 0) + 1);
+  let released = false;
+  return {
+    release() {
+      if (released) return;
+      released = true;
+      const left = (activeWriters.get(key) ?? 1) - 1;
+      if (left > 0) activeWriters.set(key, left);
+      else activeWriters.delete(key);
+    },
+  };
+}
 
 export function getOpenGroup(pcbUuid: string): TrackedCommandGroup | undefined {
-  const group = groups.get(pcbUuid);
+  const group = groups.get(scopedKey(pcbUuid));
   return group ? { ...group } : undefined;
 }
 
@@ -67,15 +131,20 @@ export function recordBegin(
     state: 'open',
     openedAt: now,
   };
-  groups.set(pcbUuid, group);
+  groups.set(scopedKey(pcbUuid), group);
   return { ...group };
 }
 
-/** Forget the tracked group. With groupId, only if it matches. Returns whether one was removed. */
+/**
+ * Forget the tracked group. With groupId, only if it matches. Never while a writer of that
+ * generation is active. Returns whether one was removed.
+ */
 export function recordClosed(pcbUuid: string, groupId?: string): boolean {
-  const group = groups.get(pcbUuid);
+  const key = scopedKey(pcbUuid);
+  const group = groups.get(key);
   if (!group || (groupId !== undefined && group.groupId !== groupId)) return false;
-  groups.delete(pcbUuid);
+  if (activeWriterCount(pcbUuid, group.groupId) > 0) return false;
+  groups.delete(key);
   return true;
 }
 
@@ -85,7 +154,8 @@ export function markDangling(
   reason: string,
   unknownGroup?: { name: string; owner: TrackedCommandGroup['owner'] },
 ): TrackedCommandGroup {
-  const existing = groups.get(pcbUuid);
+  const key = scopedKey(pcbUuid);
+  const existing = groups.get(key);
   const group: TrackedCommandGroup = existing
     ? { ...existing, state: 'dangling', danglingReason: reason }
     : {
@@ -96,7 +166,7 @@ export function markDangling(
         openedAt: Date.now(),
         danglingReason: reason,
       };
-  groups.set(pcbUuid, group);
+  groups.set(key, group);
   return { ...group };
 }
 
@@ -105,10 +175,11 @@ export function markDangling(
  * a later group on the same PCB is never touched by a stale completion.
  */
 export function markDanglingIfCurrent(pcbUuid: string, groupId: string, reason: string): boolean {
-  const group = groups.get(pcbUuid);
+  const key = scopedKey(pcbUuid);
+  const group = groups.get(key);
   if (group?.groupId !== groupId) return false;
   const { closing: _closing, ...rest } = group;
-  groups.set(pcbUuid, { ...rest, state: 'dangling', danglingReason: reason });
+  groups.set(key, { ...rest, state: 'dangling', danglingReason: reason });
   return true;
 }
 
@@ -125,8 +196,9 @@ export interface CloseReservation {
  * Atomically (no await) reserve a commit/rollback of groupId. While held, the record carries
  * `closing`; joins, forgets, begins and other closes on this PCB are refused. Every completion
  * transition is conditional on this reservation (record identity) and so on the original group
- * id. Returns undefined when a begin or another close is in flight, or when a different open
- * group is tracked. With no record, a placeholder is tracked for the duration of the close.
+ * id. Returns undefined when a begin or another close is in flight, when a different open
+ * group is tracked, or while a writer that joined this group is still running.
+ * With no record, a placeholder is tracked for the duration of the close.
  */
 export function reserveClose(
   pcbUuid: string,
@@ -134,30 +206,32 @@ export function reserveClose(
   groupId: string,
   fallback: { name: string; owner: TrackedCommandGroup['owner'] },
 ): CloseReservation | undefined {
-  const existing = groups.get(pcbUuid);
+  const key = scopedKey(pcbUuid);
+  const existing = groups.get(key);
   if (existing?.closing || isBeginInFlight(existing)) return undefined;
   if (existing?.state === 'open' && existing.groupId !== groupId) return undefined;
+  if (activeWriterCount(pcbUuid, existing?.groupId ?? groupId) > 0) return undefined;
   const record: TrackedCommandGroup = existing
     ? { ...existing, groupId: existing.groupId ?? groupId, closing: action }
     : { pcbUuid, groupId, ...fallback, state: 'open', openedAt: Date.now(), closing: action };
-  groups.set(pcbUuid, record);
-  const held = () => groups.get(pcbUuid) === record;
+  groups.set(key, record);
+  const held = () => groups.get(key) === record;
   return {
     closed() {
       if (!held()) return false;
-      groups.delete(pcbUuid);
+      groups.delete(key);
       return true;
     },
     dangling(reason) {
       if (!held()) return false;
       const { closing: _closing, ...rest } = record;
-      groups.set(pcbUuid, { ...rest, state: 'dangling', danglingReason: reason });
+      groups.set(key, { ...rest, state: 'dangling', danglingReason: reason });
       return true;
     },
     release() {
       if (!held()) return;
-      if (existing) groups.set(pcbUuid, existing);
-      else groups.delete(pcbUuid);
+      if (existing) groups.set(key, existing);
+      else groups.delete(key);
     },
   };
 }
@@ -165,6 +239,7 @@ export function reserveClose(
 /** Test-only: clear all tracked groups. */
 export function resetPcbCommandGroupsForTests(): void {
   groups.clear();
+  activeWriters.clear();
 }
 
 export const DANGLING_GROUP_HINT =
@@ -304,7 +379,8 @@ export function reserveGroup(
   name: string,
   owner: TrackedCommandGroup['owner'],
 ): GroupReservation | undefined {
-  if (groups.has(pcbUuid)) return undefined;
+  const key = scopedKey(pcbUuid);
+  if (groups.has(key)) return undefined;
   const reservation: TrackedCommandGroup = {
     pcbUuid,
     name,
@@ -312,15 +388,15 @@ export function reserveGroup(
     state: 'open',
     openedAt: Date.now(),
   };
-  groups.set(pcbUuid, reservation);
-  const held = () => groups.get(pcbUuid) === reservation;
+  groups.set(key, reservation);
+  const held = () => groups.get(key) === reservation;
   return {
     release: () => {
-      if (held()) groups.delete(pcbUuid);
+      if (held()) groups.delete(key);
     },
     dangling: (reason, groupId) => {
       if (!held()) return false;
-      groups.set(pcbUuid, {
+      groups.set(key, {
         ...reservation,
         ...(groupId !== undefined ? { groupId } : {}),
         state: 'dangling',
@@ -456,24 +532,27 @@ function makeHandle(begin: { mechanism: CommandGroupMechanism; groupId?: string 
   return { handle, rollbackReason: () => rollbackReason };
 }
 
-/** Run fn inside an already open (server-tracked, user-owned) group: never begin/commit. */
+/**
+ * Run fn inside an already open (server-tracked, user-owned) group: never begin/commit. The
+ * caller has checked the record synchronously; the writer reservation is taken before the
+ * first await and held until fn settles, so the group cannot be closed underneath it.
+ */
 async function runInExternalGroup<T>(
   pcbUuid: string,
-  group: TrackedCommandGroup,
+  groupId: string,
   fn: (handle: PcbCommandGroupHandle) => Promise<T>,
 ): Promise<PcbCommandGroupRun<T>> {
-  const { handle } = makeHandle({ mechanism: 'external-group', groupId: group.groupId });
+  const writer = reserveExternalWriter(pcbUuid, groupId);
+  const { handle } = makeHandle({ mechanism: 'external-group', groupId });
   try {
     const result = await fn(handle);
-    return { result, mechanism: 'external-group', rollback: 'not_needed', groupId: group.groupId };
+    return { result, mechanism: 'external-group', rollback: 'not_needed', groupId };
   } catch (err) {
-    if (isBridgeTimeout(err) && group.groupId !== undefined)
-      markDanglingIfCurrent(
-        pcbUuid,
-        group.groupId,
-        `timeout inside external group: ${errorText(err)}`,
-      );
+    if (isBridgeTimeout(err))
+      markDanglingIfCurrent(pcbUuid, groupId, `timeout inside external group: ${errorText(err)}`);
     throw err;
+  } finally {
+    writer.release();
   }
 }
 
@@ -597,7 +676,7 @@ export async function runInPcbCommandGroup<T>(
   opts: PcbCommandGroupOptions,
   fn: (handle: PcbCommandGroupHandle) => Promise<T>,
 ): Promise<PcbCommandGroupRun<T>> {
-  const tracked = groups.get(opts.pcbUuid);
+  const tracked = getOpenGroup(opts.pcbUuid);
   if (tracked?.state === 'dangling') {
     throw new PcbCommandGroupError(
       'COMMAND_GROUP_DANGLING',
@@ -613,7 +692,8 @@ export async function runInPcbCommandGroup<T>(
   }
   if (tracked?.owner === 'internal' || tracked?.closing || isBeginInFlight(tracked))
     throw busyError(tracked?.groupId);
-  if (tracked) return runInExternalGroup(opts.pcbUuid, tracked, fn);
+  if (tracked?.groupId !== undefined) return runInExternalGroup(opts.pcbUuid, tracked.groupId, fn);
+  if (tracked) throw busyError();
   const begin = await beginReserved(ctx, name, opts);
   if (begin.mechanism === 'none') return runUngrouped(fn);
   const { handle, rollbackReason } = makeHandle(begin);
