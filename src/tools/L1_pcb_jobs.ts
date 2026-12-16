@@ -36,8 +36,10 @@ import {
   refuseOp,
   refusedBeforeNative,
   runNativeOp,
+  TIMEOUT_READ_SKIPPED,
   type OpFrame,
 } from './native-op-runner.js';
+import { isBridgeTimeout } from './native-call.js';
 import { currentPcbProjectId } from './L1_pcb_primitives.js';
 import { type ToolRegistry } from './registry.js';
 import { type ToolContext, type ToolDefinition } from './types.js';
@@ -60,8 +62,9 @@ const arrangeOutputSchema = nativeOpOutputSchema.extend({
       requested: z.boolean(),
       pageUuid: z.string().optional(),
       verified: z.boolean(),
-      /** Whether copySchematicPage changed the design: none (refused before native),
-       * applied (copy read back) or unknown (timeout, no UUID, or unverifiable copy). */
+      /** Whether copySchematicPage changed the design: none (refused before native or not
+       * called), applied (a new page read back in the source schematic) or unknown (timeout,
+       * no UUID, a UUID that existed before the copy, or an unverifiable copy). */
       mutation: z.enum(['none', 'applied', 'unknown']).optional(),
       error: z.string().optional(),
       warning: z.string().optional(),
@@ -358,6 +361,7 @@ async function cancelJob(ctx: ToolContext, input: AutoJobInput, raw: unknown): P
       ...applyGate(input.mode, input.confirmWrite),
     ],
     readState: (c, pin) => readStatus(c, pin, jobId),
+    timeoutReadState: (c, pin) => readStatus(c, pin, jobId),
     preflight: (s) => {
       if (!s) return [`JOB_NOT_FOUND: no status for ${jobId}.`];
       return isTerminalJobState(s.state) ? [`JOB_FINISHED: job is already ${s.state}.`] : [];
@@ -461,7 +465,45 @@ function arrangeStep(input: ArrangeInput): { path: string; args: unknown[] } {
 
 type Backup = NonNullable<ArrangeOutput['backup']>;
 
+interface PageSnapshot {
+  /** Every page UUID in the project before the copy. */
+  ids: Set<string>;
+  /** Schematic that owns the pinned page: the copy must land there. */
+  parentSchematicUuid: string;
+}
+
+function pageRow(row: unknown): { uuid: string; parent: string } | undefined {
+  if (!isRecord(row)) return undefined;
+  const { uuid, parentSchematicUuid: parent } = row;
+  if (typeof uuid !== 'string' || uuid === '' || typeof parent !== 'string' || parent === '')
+    return undefined;
+  return { uuid, parent };
+}
+
+/** Page identities before the copy; any malformed row makes freshness unprovable. */
+async function snapshotPages(ctx: ToolContext, pin: PinnedTargetDocument): Promise<PageSnapshot> {
+  const path = 'DMT_Schematic.getAllSchematicPagesInfo';
+  const raw = await pinnedCall(ctx, pin, path);
+  const rows = Array.isArray(raw) ? raw.map(pageRow) : [undefined];
+  const ids = new Set(rows.map((row) => row?.uuid ?? ''));
+  const source = rows.find((row) => row?.uuid === pin.uuid);
+  if (rows.some((row) => row === undefined) || ids.size !== rows.length || !source)
+    throw invalidResult(`${path} (malformed rows or no pinned page)`);
+  return { ids, parentSchematicUuid: source.parent };
+}
+
 async function backupPage(ctx: ToolContext, pin: PinnedTargetDocument): Promise<Backup> {
+  let snapshot: PageSnapshot;
+  try {
+    snapshot = await snapshotPages(ctx, pin);
+  } catch (error) {
+    return {
+      requested: true,
+      verified: false,
+      mutation: 'none',
+      error: `BACKUP_FRESHNESS_UNPROVABLE: ${describeError(error, 'page list before copy')}`,
+    };
+  }
   let copied: unknown;
   try {
     copied = await pinnedCall(ctx, pin, 'DMT_Schematic.copySchematicPage', [pin.uuid], {
@@ -484,19 +526,35 @@ async function backupPage(ctx: ToolContext, pin: PinnedTargetDocument): Promise<
       error: 'BACKUP_FAILED: copySchematicPage returned no page UUID.',
     };
   }
-  return verifyBackup(ctx, pin, copied);
+  return verifyBackup(ctx, pin, copied, snapshot);
+}
+
+/** The returned page must be new (absent before the copy) and live in the source schematic. */
+async function backupProblem(
+  ctx: ToolContext,
+  pin: PinnedTargetDocument,
+  copied: string,
+  snapshot: PageSnapshot,
+): Promise<string | undefined> {
+  if (snapshot.ids.has(copied))
+    return `BACKUP_NOT_FRESH: copySchematicPage returned ${copied}, a page that existed before the copy.`;
+  const info = await pinnedCall(ctx, pin, 'DMT_Schematic.getSchematicPageInfo', [copied]);
+  if (!isRecord(info) || info.uuid !== copied)
+    return 'BACKUP_UNVERIFIED: the copied page could not be read back.';
+  if (info.parentSchematicUuid !== snapshot.parentSchematicUuid)
+    return `BACKUP_UNVERIFIED: the copied page belongs to ${String(info.parentSchematicUuid)}, not ${snapshot.parentSchematicUuid}.`;
+  return undefined;
 }
 
 async function verifyBackup(
   ctx: ToolContext,
   pin: PinnedTargetDocument,
   copied: string,
+  snapshot: PageSnapshot,
 ): Promise<Backup> {
   let error: string | undefined;
   try {
-    const info = await pinnedCall(ctx, pin, 'DMT_Schematic.getSchematicPageInfo', [copied]);
-    if (!isRecord(info) || info.uuid !== copied)
-      error = 'BACKUP_UNVERIFIED: the copied page could not be read back.';
+    error = await backupProblem(ctx, pin, copied, snapshot);
   } catch (caught) {
     error = describeError(caught, 'getSchematicPageInfo');
   }
@@ -616,6 +674,19 @@ async function readAfterInventory(
   }
 }
 
+/** Inventory read-back takes two calls, so a timed-out arrange is not read back at all. */
+async function arrangeReadBack(
+  ctx: ToolContext,
+  pin: PinnedTargetDocument,
+  run: ArrangeRun,
+): Promise<{ state?: SchematicInventory; error?: string }> {
+  if (run.error === undefined) return readAfterInventory(ctx, pin);
+  if (refusedBeforeNative(run.error)) return {};
+  return isBridgeTimeout(run.error)
+    ? { error: TIMEOUT_READ_SKIPPED }
+    : readAfterInventory(ctx, pin);
+}
+
 async function applyArrange(
   ctx: ToolContext,
   frame: OpFrame,
@@ -636,10 +707,7 @@ async function applyArrange(
   } catch (error) {
     run.error = error;
   }
-  const after =
-    run.error !== undefined && refusedBeforeNative(run.error)
-      ? {}
-      : await readAfterInventory(ctx, pin);
+  const after = await arrangeReadBack(ctx, pin, run);
   const outcome = arrangeOutcome(run, before, after.state);
   return {
     ...buildOpOutput(frame, [], {

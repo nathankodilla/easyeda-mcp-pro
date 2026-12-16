@@ -22,6 +22,9 @@ class FakeEda {
   wires = ['w1'];
   schComponents: Json[] = [{ primitiveId: 'u1', x: 10, y: 10, rotation: 0 }];
   pages = new Set(['page-1']);
+  /** Overrides the page listing (malformed-row tests). */
+  pageRows: unknown[] | undefined;
+  parentOf: (id: string) => string = () => 'sch-1';
   faults = new Map<string, Fault>();
   calls: Array<{ method: string; params: Json; timeoutMs?: number }> = [];
   arrangeEffect: () => void = () => {
@@ -70,7 +73,12 @@ class FakeEda {
       return 'page-copy';
     },
     'DMT_Schematic.getSchematicPageInfo': ([id]) =>
-      this.pages.has(id as string) ? { uuid: id, name: 'P1 copy' } : null,
+      this.pages.has(id as string)
+        ? { uuid: id, name: 'P1 copy', parentSchematicUuid: this.parentOf(id as string) }
+        : null,
+    'DMT_Schematic.getAllSchematicPagesInfo': () =>
+      this.pageRows ??
+      [...this.pages].map((uuid) => ({ uuid, name: uuid, parentSchematicUuid: 'sch-1' })),
     'SCH_Document.autoRouting': () => {
       this.arrangeEffect();
       return { success: true };
@@ -244,6 +252,17 @@ describe('PCB auto job and schematic auto-arrange tools (stream F)', () => {
       expect(out).toMatchObject({ writeOutcome: 'applied', verified: true });
     });
 
+    it('reads a timed-out cancel back with exactly one status call (R3 #17)', async () => {
+      await job({ action: 'start_route', ...apply });
+      eda.faults.set('PCB_Document.cancelAutoJob', 'timeout');
+      eda.calls = [];
+      const out = await job({ action: 'cancel', jobId: 'job-1', ...apply });
+      expect(out.writeOutcome).toBe('unknown');
+      const paths = eda.nativePaths();
+      const after = paths.slice(paths.indexOf('PCB_Document.cancelAutoJob') + 1);
+      expect(after).toEqual(['PCB_Document.getAutoJobStatus']);
+    });
+
     it('refuses to cancel a finished job', async () => {
       eda.jobs['job-9'] = { jobId: 'job-9', state: 'completed', progress: 100 };
       const out = await job({ action: 'cancel', jobId: 'job-9', ...apply });
@@ -410,6 +429,58 @@ describe('PCB auto job and schematic auto-arrange tools (stream F)', () => {
       const out = await arrange({ action: 'route', backupPage: false, ...apply });
       expect(out.writeOutcome).toBe('unknown');
       expect(eda.nativePaths().filter((p) => p === 'SCH_Document.autoRouting')).toHaveLength(1);
+    });
+
+    it('refuses a backup whose returned UUID existed before the copy (R3 #11)', async () => {
+      for (const returned of ['page-1', 'page-old']) {
+        eda = new FakeEda();
+        ctx = contextFor(eda);
+        eda.focused = { uuid: 'page-1', documentType: 1, parentProjectUuid: 'proj-1' };
+        eda.pages.add('page-old');
+        (eda as unknown as { handlers: Record<string, unknown> }).handlers[
+          'DMT_Schematic.copySchematicPage'
+        ] = () => returned;
+        const out = await arrange({ action: 'route', ...apply });
+        expect(out.writeOutcome).toBe('unknown');
+        expect(out.backup).toMatchObject({ verified: false, mutation: 'unknown' });
+        expect((out.backup as Json).error).toMatch(/BACKUP_NOT_FRESH/);
+        expect(eda.nativePaths()).not.toContain('SCH_Document.autoRouting');
+      }
+    });
+
+    it('refuses a backup copy that landed in another schematic', async () => {
+      eda.parentOf = (id) => (id === 'page-copy' ? 'sch-other' : 'sch-1');
+      const out = await arrange({ action: 'route', ...apply });
+      expect(out.writeOutcome).toBe('unknown');
+      expect((out.backup as Json).error).toMatch(/belongs to sch-other/);
+      expect(eda.nativePaths()).not.toContain('SCH_Document.autoRouting');
+    });
+
+    it('refuses to copy or arrange when the page list cannot prove freshness', async () => {
+      const lists: unknown[][] = [
+        [{ uuid: 'page-1', parentSchematicUuid: 'sch-1' }, null],
+        [{ uuid: 'page-1' }],
+        [{ uuid: 'page-other', parentSchematicUuid: 'sch-1' }],
+      ];
+      for (const rows of lists) {
+        eda.calls = [];
+        eda.pageRows = rows;
+        const out = await arrange({ action: 'route', ...apply });
+        expect(out.writeOutcome).toBe('not_attempted');
+        expect(out.backup).toMatchObject({ mutation: 'none', verified: false });
+        expect((out.backup as Json).error).toMatch(/BACKUP_FRESHNESS_UNPROVABLE/);
+        expect(eda.nativePaths()).not.toContain('DMT_Schematic.copySchematicPage');
+        expect(eda.nativePaths()).not.toContain('SCH_Document.autoRouting');
+      }
+    });
+
+    it('makes no inventory read-back after an arrange timeout (R3 #17)', async () => {
+      eda.faults.set('SCH_Document.autoRouting', 'timeout');
+      const out = await arrange({ action: 'route', backupPage: false, ...apply });
+      expect(out.writeOutcome).toBe('unknown');
+      const index = eda.calls.findIndex((c) => c.params.path === 'SCH_Document.autoRouting');
+      expect(eda.calls.slice(index + 1)).toEqual([]);
+      expect((out.errors as string[]).join(' ')).toMatch(/READ_BACK_SKIPPED/);
     });
 
     it('refuses when the focused document is a PCB', async () => {

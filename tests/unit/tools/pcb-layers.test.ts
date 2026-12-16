@@ -469,6 +469,61 @@ describe('PCB layer tools (stream F)', () => {
     });
   });
 
+  describe('timeout read-back budget (R3 #17)', () => {
+    const afterCall = (path: string): string[] => {
+      const methods = pcb.calls.map((c) => (c.params?.path as string | undefined) ?? c.method);
+      return methods.slice(methods.indexOf(path) + 1);
+    };
+
+    it('skips the two-call net-color read-back after a timeout', async () => {
+      pcb.faults.set('PCB_Net.setNetColor', 'timeout');
+      const out = await layerTool({
+        action: 'set_net_color',
+        net: 'GND',
+        netColor: { r: 1, g: 2, b: 3, alpha: 1 },
+        ...apply,
+      });
+      expect(out.writeOutcome).toBe('unknown');
+      expect(afterCall('PCB_Net.setNetColor')).toEqual([]);
+      expect((out.errors as string[]).join(' ')).toMatch(/READ_BACK_SKIPPED/);
+    });
+
+    it('skips the multi-call stackup read-back after a timeout', async () => {
+      for (const [action, extra] of [
+        ['overwrite_current', { configuration: stack('Next', 0.07) }],
+        ['set_default', { configurationName: 'Thick' }],
+      ] as const) {
+        pcb = new FakePcb();
+        ctx = contextFor(pcb);
+        const path =
+          action === 'overwrite_current'
+            ? 'PCB_Layer.overwriteCurrentPhysicalStackingConfiguration'
+            : 'PCB_Layer.setAsDefaultPhysicalStackingConfiguration';
+        pcb.faults.set(path, 'timeout');
+        const out = await stackTool({ action, ...extra, ...apply });
+        expect(out.writeOutcome).toBe('unknown');
+        expect(afterCall(path)).toEqual([]);
+      }
+    });
+
+    it('reads layers back with exactly one call after a lock or remove timeout', async () => {
+      pcb.faults.set('PCB_Layer.lockLayer', 'timeout');
+      const lock = await layerTool({ action: 'lock', layers: [1], ...apply });
+      expect(lock.writeOutcome).toBe('unknown');
+      expect(afterCall('PCB_Layer.lockLayer')).toEqual(['PCB_Layer.getAllLayers']);
+      pcb.calls = [];
+      pcb.faults.set('PCB_Layer.removeLayer', 'timeout');
+      const remove = await layerTool({
+        action: 'remove_custom',
+        layer: 71,
+        acknowledgeLayerLoss: true,
+        ...apply,
+      });
+      expect(remove.writeOutcome).toBe('unknown');
+      expect(afterCall('PCB_Layer.removeLayer')).toEqual(['PCB_Layer.getAllLayers']);
+    });
+  });
+
   describe('stackup edit', () => {
     it('backs up the current stackup and deep-compares an overwrite', async () => {
       const next = stack('Next', 0.07);
