@@ -632,6 +632,13 @@ type ModifyResult =
   | { status: 'unacknowledged'; after: Record<string, unknown>; comparison: EditComparison }
   /** Unacknowledged write, state matches neither snapshot nor request: someone else's edit? */
   | { status: 'unattributed'; after: Record<string, unknown>; comparison: EditComparison }
+  /** The reply names no primitive, or another one: nothing is attributed or restored. */
+  | {
+      status: 'misidentified';
+      returned: string | undefined;
+      after: Record<string, unknown>;
+      comparison: EditComparison;
+    }
   | { status: 'unverified'; acknowledged: boolean; error: string }
   | {
       status: 'mismatch';
@@ -641,8 +648,19 @@ type ModifyResult =
       restore?: RestoreOutcome;
     };
 
-function acknowledged(reply: unknown): boolean {
-  return nativeState(reply) !== undefined || nativePrimitiveId(reply) !== undefined;
+/**
+ * What a native modify reply says about the requested primitive: 'none' for the documented
+ * undefined (serialised as null), 'requested' only when the reply identifies exactly that
+ * primitive, and 'other' for any reply that names a different primitive or none at all. Only
+ * 'requested' attributes a change to this call or authorises restoring the snapshot (R6 #2).
+ */
+type ModifyAck = { kind: 'none' } | { kind: 'requested' } | { kind: 'other'; returned?: string };
+
+function modifyAck(reply: unknown, id: string): ModifyAck {
+  if (reply === undefined || reply === null) return { kind: 'none' };
+  const returned = nativePrimitiveId(reply);
+  if (returned === id) return { kind: 'requested' };
+  return { kind: 'other', ...(returned !== undefined ? { returned } : {}) };
 }
 
 function modifyProbe(mc: ModifyContext): Probe {
@@ -727,11 +745,16 @@ async function modifyInGroup(
 ): Promise<ModifyResult> {
   const sent = await sendModify(mc);
   if ('error' in sent) return { status: 'not_sent', error: sent.error };
-  const ack = acknowledged(sent.reply);
+  const reply = modifyAck(sent.reply, mc.id);
+  const ack = reply.kind === 'requested';
   const read = await readState(mc.ctx, mc.cls, mc.id, mc.pin.opts);
   stopOnTimeout(read, `${mc.cls}.get read-back`, handle);
   if (!read.state)
     return { status: 'unverified', acknowledged: ack, error: read.error ?? 'read-back failed' };
+  if (reply.kind === 'other') {
+    const comparison = compareEdit(mc.nativeProps, mc.before, read.state);
+    return { status: 'misidentified', returned: reply.returned, after: read.state, comparison };
+  }
   if (!ack && requestedStateEqual(mc.keys, mc.before, read.state)) {
     return { status: 'not_applied', after: read.state };
   }
@@ -824,6 +847,21 @@ const MODIFY_FINALIZERS: Record<ModifyResult['status'], ModifyFinalizer> = {
         errors: [
           'NATIVE_UNDEFINED: modify returned no primitive and the read-back matches neither the snapshot nor the request.',
           'RESTORE_SKIPPED: the write was not acknowledged, so the observed change cannot be attributed to this call (another writer may have edited it); the snapshot was not restored and no rollback was requested.',
+        ],
+      },
+      { ...extras, comparison: result.comparison },
+    );
+  },
+  misidentified: (mc, run, extras) => {
+    const result = run.result as Extract<ModifyResult, { status: 'misidentified' }>;
+    return editOutput(
+      {
+        mode: 'apply',
+        writeOutcome: 'unknown',
+        readBack: readBackOf(mc, result.after),
+        errors: [
+          `NATIVE_IDENTITY_MISMATCH: modify returned ${result.returned ?? 'no primitive id'} instead of ${mc.id}; the reply does not acknowledge the requested primitive.`,
+          'RESTORE_SKIPPED: the observed state cannot be attributed to this call (another writer may have edited it); the snapshot was not restored and no rollback was requested.',
         ],
       },
       { ...extras, comparison: result.comparison },
@@ -1418,8 +1456,10 @@ interface ReturnedRead {
 }
 
 /**
- * Add one chunk's items: every non-null item must identify itself as one of the requested
- * ids, once. Returns an error for a malformed chunk (the whole read is then unreadable).
+ * Add one chunk's items: every item must identify itself as one of the requested ids, once.
+ * The native array overload omits unmatched ids (d.ts ~28101), so a null/undefined element is
+ * malformed evidence, never "absent" (review R6 #16). A valid empty array stays readable.
+ * Returns an error for a malformed chunk (the whole read is then unreadable).
  */
 function addReturnedChunk(
   found: Map<string, Record<string, unknown>>,
@@ -1429,7 +1469,8 @@ function addReturnedChunk(
 ): string | undefined {
   if (!Array.isArray(items)) return `READ_BACK_UNREADABLE: ${where} returned no list.`;
   for (const item of items) {
-    if (item === null || item === undefined) continue;
+    if (item === null || item === undefined)
+      return `READ_BACK_UNREADABLE: ${where} returned a null element; the native list omits unmatched ids, so the read is not evidence.`;
     const id = nativePrimitiveId(item);
     if (id === undefined || !chunk.includes(id) || found.has(id))
       return `READ_BACK_UNREADABLE: ${where} returned ${id ?? 'an unidentified item'}, which is not one requested id; the read is not evidence.`;

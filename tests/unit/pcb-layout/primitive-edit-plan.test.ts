@@ -351,3 +351,34 @@ describe('pad-pair groups', () => {
     expect(padPairGroupsEqual(groups, added)).toBe(false);
   });
 });
+
+describe('unobservable values never prove equality (review R6 #17)', () => {
+  it('requires every requested field to be observable in both snapshots', () => {
+    expect(requestedStateEqual(['lineWidth'], {}, {})).toBe(false);
+    expect(requestedStateEqual(['lineWidth'], { LineWidth: null }, { LineWidth: null })).toBe(
+      false,
+    );
+    expect(
+      requestedStateEqual(['lineWidth'], { LineWidth: 'ERROR: x' }, { LineWidth: 'ERROR: x' }),
+    ).toBe(false);
+    expect(requestedStateEqual(['lineWidth'], { LineWidth: 10 }, { LineWidth: 10 })).toBe(true);
+    // A legitimately nullable field may read back null.
+    expect(
+      requestedStateEqual(['manufacturer'], { Manufacturer: null }, { Manufacturer: null }),
+    ).toBe(true);
+  });
+
+  it('grades a hidden or failed read-back field unverifiable, not unchanged or matched', () => {
+    expect(fieldVerdict('lineWidth', 12, {}, {})).toBe('unverifiable');
+    expect(fieldVerdict('lineWidth', 12, { LineWidth: 10 }, { LineWidth: 'ERROR: x' })).toBe(
+      'unverifiable',
+    );
+    expect(fieldVerdict('manufacturer', null, { Manufacturer: 'A' }, {})).toBe('unverifiable');
+  });
+
+  it('never restores from a truncated before value', () => {
+    expect(restoreProperties(['lineWidth'], { LineWidth: '[Circular]' }).missing).toEqual([
+      'lineWidth',
+    ]);
+  });
+});

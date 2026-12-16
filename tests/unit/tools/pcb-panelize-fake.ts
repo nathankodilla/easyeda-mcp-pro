@@ -11,6 +11,8 @@ export type PanelFault =
   | 'undefined_after_write'
   /** createPanelize: generate nothing and return undefined. */
   | 'undefined'
+  /** createPanelize: add only a panel render primitive (no ordinary ids), return undefined. */
+  | 'undefined_render_only'
   /** createPanelize: generate, then return a result with a non-string render id. */
   | 'malformed'
   /** createPanelize: generate, then also list the baseline id `staleId` (default line-1). */
@@ -149,6 +151,10 @@ export class FakePanelPcb {
 
   private createPanelize(args: unknown[], fault: PanelFault | undefined): unknown {
     if (fault === 'undefined') return null;
+    if (fault === 'undefined_render_only') {
+      this.renders.set(`render-${this.nextId++}`, { Row: 1, Column: 1 });
+      return null;
+    }
     const { render, ids } = this.generate((args[0] as Json) ?? {});
     if (fault === 'undefined_after_write') return null;
     if (fault === 'malformed') return { renderPrimitiveId: 42, primitiveIds: ids };

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isObservableValue, observedEqual } from './observable-value.js';
 
 /**
  * Pure planning and read-back logic for the round-2 PCB editing tools
@@ -627,9 +628,11 @@ export function fieldVerdict(
   after: Record<string, unknown>,
 ): FieldVerdict {
   const name = stateKey(key);
+  // A hidden, null-for-undefined, getter-error or truncated read-back proves nothing (R6 #17).
+  if (!isObservableValue(after[name], isNullableKey(key))) return 'unverifiable';
   if (POLYGON_KEYS.has(key)) return polygonVerdict(requested, before?.[name], after[name]);
   if (valuesMatch(requested, after[name], key)) return 'match';
-  if (before && stateValuesEqual(key, before[name], after[name])) return 'unchanged';
+  if (before && requestedStateEqual([key], before, after)) return 'unchanged';
   return 'mismatch';
 }
 
@@ -665,13 +668,20 @@ export function compareEdit(
   };
 }
 
-/** True when both states agree on every requested property (post == pre). */
+/**
+ * True when both states agree on every requested property (post == pre), and every requested
+ * property is observable in both: a missing field, a getter error, a truncation marker, or a null
+ * on a non-nullable field is never evidence of equality (review R6 #17).
+ */
 export function requestedStateEqual(
   keys: readonly string[],
   a: Record<string, unknown>,
   b: Record<string, unknown>,
 ): boolean {
-  return keys.every((key) => stateValuesEqual(key, a[stateKey(key)], b[stateKey(key)]));
+  return observedEqual(keys, (state, key) => state[stateKey(key)], a, b, {
+    equal: stateValuesEqual,
+    nullable: isNullableKey,
+  });
 }
 
 /** Requested properties only, as read back (keeps outputs small). */
@@ -701,6 +711,11 @@ const NULLABLE_KEYS = new Set([
 ]);
 const EMPTY_STRING_KEYS = new Set(['net', 'regionName', 'pourName']);
 
+/** A null read-back of this modify key is a legitimate value, not an unavailable getter. */
+function isNullableKey(key: string): boolean {
+  return NULLABLE_KEYS.has(key) || EMPTY_STRING_KEYS.has(key);
+}
+
 type RestoreValue = { ok: true; value: unknown } | { ok: false };
 
 /** A flat source, or the only contour of a one-element nested source; else undefined. */
@@ -709,12 +724,9 @@ function singleContour(source: unknown[] | undefined): unknown[] | undefined {
   return source.length === 1 && Array.isArray(source[0]) ? (source[0] as unknown[]) : undefined;
 }
 
-function isUnreadableMarker(value: unknown): boolean {
-  return typeof value === 'string' && (value.startsWith('ERROR:') || value === '[MaxDepth]');
-}
-
 function restoreValue(key: string, value: unknown): RestoreValue {
   if (POLYGON_KEYS.has(key)) {
+    if (!isObservableValue(value)) return { ok: false };
     const source = singleContour(polygonSourceOf(value));
     // A multi-contour before-state cannot be restored through an IPCB_Polygon argument.
     return source ? { ok: true, value: taggedPolygon(source) } : { ok: false };
@@ -723,7 +735,7 @@ function restoreValue(key: string, value: unknown): RestoreValue {
     if (NULLABLE_KEYS.has(key)) return { ok: true, value: null };
     return EMPTY_STRING_KEYS.has(key) ? { ok: true, value: '' } : { ok: false };
   }
-  return isUnreadableMarker(value) ? { ok: false } : { ok: true, value };
+  return isObservableValue(value) ? { ok: true, value } : { ok: false };
 }
 
 /** Modify options that put the requested keys back to their before-state values. */
