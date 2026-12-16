@@ -40,7 +40,9 @@ import { type ToolContext } from './types.js';
 import {
   PANELIZE_INVENTORY_CLASSES,
   classifyOwnership,
+  classInventoryDelta,
   compareRequested,
+  crossClassConflict,
   judgeModify,
   panelizeParamProblems,
   panelizeParamWarnings,
@@ -262,9 +264,13 @@ async function readClassIds(
   }
 }
 
-/** Add one valid class read; an id another class also lists makes the class unusable. */
+/**
+ * Add one valid (per-class unique) class read. The union keeps every id for conservative
+ * ownership checks; an id another class also lists makes the class unusable unless the two
+ * classes are a documented association (a Pour and its Poured share an id; review R6 #11).
+ */
 function mergeClass(inventory: Inventory, cls: string, ids: string[]): string | undefined {
-  const shared = ids.find((id) => inventory.ids.has(id));
+  const shared = crossClassConflict(cls, ids, inventory.classes);
   for (const id of ids) inventory.ids.add(id);
   if (shared !== undefined) {
     return `NATIVE_RESULT_INVALID: ${cls}.getAllPrimitiveId listed ${shared}, which another class also lists.`;
@@ -676,10 +682,9 @@ type CreateResult =
       compensation?: Compensation;
     };
 
+/** Reconcile two complete inventories class by class (never by the union alone). */
 function newIdsOf(after: Inventory, baseline: Inventory) {
-  const added = [...after.ids].filter((id) => !baseline.ids.has(id));
-  const missing = [...baseline.ids].filter((id) => !after.ids.has(id));
-  return { added, missing };
+  return classInventoryDelta(baseline.classes, after.classes);
 }
 
 /** One inventory sweep, stopping at the first failed class read; never a retry. */
@@ -727,16 +732,39 @@ const CREATE_DIAGNOSTIC: ProbeRead = {
     'POST_STATE_UNREAD: after a timeout no inventory sweep is sent (no single read can prove the panel state); inspect the PCB.',
 };
 
-/** One inventory sweep (stopping at the first failed class read), then the render id. */
-function inventoryProbe(cc: CreateContext, renderId?: string): Probe {
+/**
+ * How a dispatched create's render side effect is excluded: by reading an identified render id
+ * back as gone, by a native command-group rollback (which also undoes the render), or not at all.
+ */
+type RenderEvidence = { renderId: string } | 'group-rolled-back' | 'unobservable';
+
+/** No inventory lists panel render primitives: equal ordinary inventories are only diagnostic. */
+function renderUnobservable(probed: ProbeRead): ProbeRead {
+  return {
+    unchanged: false,
+    readBack: { ...(probed.readBack as Record<string, unknown>), ordinaryInventoryUnchanged: true },
+    error:
+      'RENDER_UNOBSERVABLE: the create was dispatched without returning a render primitive id and no command group rolled it back; no native inventory lists panel render primitives, so an unchanged ordinary inventory cannot exclude a render-only change. Inspect the PCB.',
+  };
+}
+
+/** One inventory sweep (stopping at the first failed class read), then the render evidence. */
+function inventoryProbe(cc: CreateContext, render: RenderEvidence): Probe {
   return {
     async read() {
       const probed = await probeInventory(cc);
-      if (probed.unchanged !== true || renderId === undefined) return probed;
-      return withRenderCheck(cc, renderId, probed);
+      if (probed.unchanged !== true || render === 'group-rolled-back') return probed;
+      if (render === 'unobservable') return renderUnobservable(probed);
+      return withRenderCheck(cc, render.renderId, probed);
     },
     diagnose: () => Promise.resolve(CREATE_DIAGNOSTIC),
   };
+}
+
+/** Render evidence for a create: an identified render id, else whether a group rolled back. */
+function renderEvidence(renderId: string | undefined, groupRolledBack: boolean): RenderEvidence {
+  if (renderId !== undefined) return { renderId };
+  return groupRolledBack ? 'group-rolled-back' : 'unobservable';
 }
 
 function renderIdOf(parsed: PanelizeCreateParse): string | undefined {
@@ -955,11 +983,13 @@ const RENDER_CAP: Record<RollbackStatus, RollbackStatus> = {
 /** Read back only when compensation may have restored the pre-state; flag a timeout. */
 async function probeAfterCompensation(
   cc: CreateContext,
+  parsed: PanelizeCreateParse,
   rollback: RollbackStatus,
   x: Extras,
 ): Promise<ProbeRead | undefined> {
   if (rollback === 'failed' || rollback === 'partial') return undefined;
-  const probed = await inventoryProbe(cc).read();
+  // No group rolled this create back: only an identified render id can exclude a render.
+  const probed = await inventoryProbe(cc, renderEvidence(renderIdOf(parsed), false)).read();
   if (probed.timedOut === true) markExternalDangling(x, 'read-back after compensation timed out');
   return probed;
 }
@@ -972,10 +1002,11 @@ async function finalizeCompensated(
   const comp = result.compensation as Compensation;
   const needed = result.ownership.fresh.length > 0 || comp.refused.length > 0;
   let rollback: RollbackStatus = needed ? compensationStatus(comp) : 'not_needed';
-  // Any non-undefined result may have left a panel render primitive behind.
+  // Any non-undefined result may have left a panel render primitive behind. An undefined
+  // result names none, so its read-back can never exclude one either (inventoryProbe).
   const renderMayRemain = result.parsed.kind !== 'undefined';
   if (renderMayRemain) rollback = RENDER_CAP[rollback];
-  const probed = await probeAfterCompensation(cc, rollback, x);
+  const probed = await probeAfterCompensation(cc, result.parsed, rollback, x);
   const unchanged = probed?.unchanged === true;
   if (rollback === 'compensated' && !unchanged) rollback = 'partial';
   return output(
@@ -1018,7 +1049,7 @@ function finalizeRejected(
   if (result.rolledBack)
     return gradeGroupRollback(
       run,
-      inventoryProbe(cc, renderIdOf(result.parsed)),
+      inventoryProbe(cc, renderEvidence(renderIdOf(result.parsed), run.rollback === 'compensated')),
       [result.reason],
       withFacts,
     );
@@ -1069,7 +1100,9 @@ async function applyCreate(prepared: Prepared, ctx: ToolContext): Promise<PcbPan
       (h) => createInGroup(cc, h),
     );
   } catch (err) {
-    return handleRunError(err, cc.stage, inventoryProbe(cc), extras);
+    const rolledBack = isPcbCommandGroupError(err) && err.code === 'COMMAND_GROUP_ROLLED_BACK';
+    const evidence = renderEvidence(cc.stage.facts.renderPrimitiveId, rolledBack);
+    return handleRunError(err, cc.stage, inventoryProbe(cc, evidence), extras);
   }
   return finalizeCreate(cc, run);
 }

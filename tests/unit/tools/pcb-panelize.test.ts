@@ -180,14 +180,59 @@ describe('easyeda_pcb_panelize', () => {
       expect(pcb.deletes()).toEqual([]);
     });
 
-    it('reports not_applied for undefined without a group only after an unchanged read-back', async () => {
+    it('never claims not_applied for undefined without a group: a render-only change is invisible', async () => {
       pcb.groupSupported = false;
       pcb.faults.set('PCB_Document.createPanelize', 'undefined');
       const out = await run({ ...APPLY, ...CREATE });
       expect(out).toMatchObject({
-        writeOutcome: 'not_applied',
+        writeOutcome: 'unknown',
+        verified: false,
         commandGroup: { mechanism: 'none' },
+        // Equal ordinary inventories stay as diagnostic evidence only.
+        readBack: { newPrimitiveIds: [], ordinaryInventoryUnchanged: true },
       });
+      expect(errorsOf(out)).toContain('RENDER_UNOBSERVABLE');
+      expect(pcb.deletes()).toEqual([]);
+    });
+
+    it('reports unknown when an undefined create left only a render primitive behind', async () => {
+      pcb.groupSupported = false;
+      pcb.faults.set('PCB_Document.createPanelize', 'undefined_render_only');
+      const out = await run({ ...APPLY, ...CREATE });
+      expect(pcb.renders.size).toBe(1);
+      expect([...pcb.primitives.keys()]).toEqual(BASELINE);
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect(errorsOf(out)).toContain('RENDER_UNOBSERVABLE');
+      expect(pcb.deletes()).toEqual([]);
+    });
+
+    it('reports unknown when a group-less create throws and the ordinary inventory is unchanged', async () => {
+      pcb.groupSupported = false;
+      pcb.faults.set('PCB_Document.createPanelize', 'throw');
+      const out = await run({ ...APPLY, ...CREATE });
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect(errorsOf(out)).toContain('RENDER_UNOBSERVABLE');
+    });
+
+    it('keeps the baseline complete when a Pour and its Poured share one id', async () => {
+      pcb.groupSupported = false;
+      pcb.inventoryReply.set('PCB_PrimitivePour', ['e336']);
+      pcb.inventoryReply.set('PCB_PrimitivePoured', ['e336']);
+      pcb.faults.set('PCB_Document.createPanelize', 'stale');
+      const out = await run({ ...APPLY, ...CREATE });
+      expect(out).toMatchObject({ ownership: { baselineComplete: true, freshCount: 10 } });
+      // Fresh generated primitives remain eligible for compensation.
+      expect(pcb.deletes().flatMap((d) => d.ids)).toHaveLength(10);
+      expect([...pcb.primitives.keys()]).toEqual(BASELINE);
+    });
+
+    it('still rejects an id listed by two classes without a documented association', async () => {
+      pcb.groupSupported = false;
+      pcb.inventoryReply.set('PCB_PrimitiveFill', ['e336']);
+      pcb.inventoryReply.set('PCB_PrimitivePoured', ['e336']);
+      pcb.faults.set('PCB_Document.createPanelize', 'stale');
+      const out = await run({ ...APPLY, ...CREATE });
+      expect(out).toMatchObject({ ownership: { baselineComplete: false, freshCount: 0 } });
       expect(pcb.deletes()).toEqual([]);
     });
 
@@ -440,6 +485,21 @@ describe('easyeda_pcb_panelize', () => {
       });
       expect(warningsOf(out)).toContain('MODIFY_RENDER_ONLY');
       expect(pcb.writes()).toEqual([]);
+    });
+
+    it('never claims not_applied for a rejected modify whose field reads back null (R6 #17)', async () => {
+      pcb.renders.get(renderId)!.Row = null;
+      pcb.faults.set('PCB_Document.modifyPanelize', 'false');
+      const out = await run({ ...APPLY, ...modify({ rows: 4 }) });
+      expect(out.writeOutcome).toBe('unknown');
+      expect(out.comparison).toEqual([{ property: 'row', verdict: 'unverifiable' }]);
+    });
+
+    it('never claims not_applied when a field getter failed in both snapshots (R6 #17)', async () => {
+      pcb.renders.get(renderId)!.Row = 'ERROR: getter threw';
+      pcb.faults.set('PCB_Document.modifyPanelize', 'false');
+      const out = await run({ ...APPLY, ...modify({ rows: 4 }) });
+      expect(out.writeOutcome).toBe('unknown');
     });
 
     it('verifies every requested field that reads back', async () => {

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isObservableValue, observedEqual } from './observable-value.js';
 
 /**
  * Pure planning and verification helpers for PCB_Document.createPanelize / modifyPanelize
@@ -265,6 +266,58 @@ export function validateIdInventory(reply: unknown): { ids: string[] } | { probl
   return { ids: reply as string[] };
 }
 
+/**
+ * Documented cross-class identity associations: a source Pour and its derived Poured share one
+ * primitive id (live observation, docs/SAFETY_MODEL.md "POUR2 source e336 ... Poured e336").
+ * Every other id listed by two classes is still malformed evidence (review R6 #11).
+ */
+const SHARED_ID_CLASS_PAIRS: ReadonlyArray<readonly [string, string]> = Object.freeze([
+  ['PCB_PrimitivePour', 'PCB_PrimitivePoured'] as const,
+]);
+
+/** True when classes a and b may legitimately list the same primitive id. */
+export function sharedIdAllowed(a: string, b: string): boolean {
+  return SHARED_ID_CLASS_PAIRS.some(([x, y]) => (a === x && b === y) || (a === y && b === x));
+}
+
+/**
+ * The first id of cls's (already per-class unique) inventory that another class also lists,
+ * unless that pair of classes is a documented association; undefined when none conflicts.
+ */
+export function crossClassConflict(
+  cls: string,
+  ids: readonly string[],
+  classes: ReadonlyMap<string, ReadonlySet<string>>,
+): string | undefined {
+  for (const id of ids) {
+    for (const [other, listed] of classes) {
+      if (other !== cls && listed.has(id) && !sharedIdAllowed(cls, other)) return id;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Per-class inventory reconciliation: ids a class lists now but did not before (added) and ids
+ * it listed before but no longer does (missing), each reported once. Comparing the union alone
+ * would hide a shared id vanishing from just one of its classes.
+ */
+export function classInventoryDelta(
+  baseline: ReadonlyMap<string, ReadonlySet<string>>,
+  after: ReadonlyMap<string, ReadonlySet<string>>,
+): { added: string[]; missing: string[] } {
+  const added = new Set<string>();
+  const missing = new Set<string>();
+  const none: ReadonlySet<string> = new Set();
+  for (const cls of new Set([...baseline.keys(), ...after.keys()])) {
+    const before = baseline.get(cls) ?? none;
+    const now = after.get(cls) ?? none;
+    for (const id of now) if (!before.has(id)) added.add(id);
+    for (const id of before) if (!now.has(id)) missing.add(id);
+  }
+  return { added: [...added], missing: [...missing] };
+}
+
 /** Baseline evidence per class: a class is present only when its read was complete and valid. */
 export interface ClassBaseline {
   complete: boolean;
@@ -348,7 +401,10 @@ export function compareRequested(
 ): FieldComparison[] {
   return Object.entries(requested).map(([property, value]) => {
     const read = after ? readField(after, property) : { found: false };
-    if (!read.found) return { property, verdict: 'unverifiable' as const };
+    // Null (an undefined getter), `ERROR:` and truncation markers are not read-backs (R6 #17).
+    if (!read.found || !isObservableValue(read.value)) {
+      return { property, verdict: 'unverifiable' as const };
+    }
     return { property, verdict: valuesEqual(read.value, value) ? 'match' : 'mismatch' };
   });
 }
@@ -357,19 +413,26 @@ export type ModifyJudgement =
   'verified' | 'unverified' | 'mismatch' | 'not_applied' | 'rejected_changed' | 'rejected_unknown';
 
 /**
- * True only when both identified states were read, every listed property is observable in
- * both, and the states are equal: equality of states that hide the fields proves nothing.
+ * True only when both identified states were read, every listed property holds an observable
+ * value in both (present, not null, not an `ERROR:`/truncation marker; review R6 #17), and the
+ * states are equal: equality of states that hide the fields proves nothing.
  */
 export function provesUnchanged(
   properties: readonly string[],
   before: Record<string, unknown> | undefined,
   after: Record<string, unknown> | undefined,
 ): boolean {
-  if (before === undefined || after === undefined || properties.length === 0) return false;
-  const observable = properties.every(
-    (key) => readField(before, key).found && readField(after, key).found,
+  if (before === undefined || after === undefined) return false;
+  const observed = observedEqual(
+    properties,
+    (state, key) => readField(state, key).value,
+    before,
+    after,
+    {
+      equal: (_key, left, right) => valuesEqual(left, right),
+    },
   );
-  return observable && valuesEqual(before, after);
+  return observed && valuesEqual(before, after);
 }
 
 /**

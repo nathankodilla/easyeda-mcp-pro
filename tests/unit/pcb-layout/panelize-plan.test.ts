@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest';
 import {
   PANELIZE_INVENTORY_CLASSES,
   PRIMITIVE_TYPE_CLASS,
+  classInventoryDelta,
   classifyOwnership,
   compareRequested,
+  crossClassConflict,
+  sharedIdAllowed,
   judgeModify,
   planDeletion,
   provesUnchanged,
@@ -186,6 +189,47 @@ describe('panelize plan', () => {
       expect(judgeModify(false, unverifiable, { Row: 1 }, undefined)).toBe('rejected_unknown');
       // Equal states that hide the requested field prove nothing.
       expect(judgeModify(false, unverifiable, { Id: 'r' }, { Id: 'r' })).toBe('rejected_unknown');
+    });
+  });
+
+  describe('review R6 #11/#17', () => {
+    it('allows only the documented Pour/Poured shared id', () => {
+      expect(sharedIdAllowed('PCB_PrimitivePoured', 'PCB_PrimitivePour')).toBe(true);
+      expect(sharedIdAllowed('PCB_PrimitiveFill', 'PCB_PrimitivePoured')).toBe(false);
+      const classes = new Map([['PCB_PrimitivePour', new Set(['e336'])]]);
+      expect(crossClassConflict('PCB_PrimitivePoured', ['e336'], classes)).toBeUndefined();
+      expect(crossClassConflict('PCB_PrimitiveFill', ['e336'], classes)).toBe('e336');
+    });
+
+    it('reconciles inventories class by class, not by the union', () => {
+      const before = new Map([
+        ['PCB_PrimitivePour', new Set(['e336'])],
+        ['PCB_PrimitivePoured', new Set(['e336'])],
+      ]);
+      const after = new Map([
+        ['PCB_PrimitivePour', new Set(['e336'])],
+        ['PCB_PrimitivePoured', new Set<string>()],
+      ]);
+      expect(classInventoryDelta(before, after)).toEqual({ added: [], missing: ['e336'] });
+      expect(classInventoryDelta(before, before)).toEqual({ added: [], missing: [] });
+    });
+
+    it('never proves unchanged from null, getter-error or truncated fields', () => {
+      expect(provesUnchanged(['row'], { Row: null }, { Row: null })).toBe(false);
+      expect(provesUnchanged(['row'], { Row: 'ERROR: x' }, { Row: 'ERROR: x' })).toBe(false);
+      expect(provesUnchanged(['row'], { Row: '[MaxDepth]' }, { Row: '[MaxDepth]' })).toBe(false);
+      expect(
+        provesUnchanged(['row', 'column'], { Row: 1, Column: null }, { Row: 1, Column: null }),
+      ).toBe(false);
+    });
+
+    it('treats an unobservable read-back field as unverifiable, never a mismatch', () => {
+      expect(compareRequested({ row: 2 }, { Row: null })).toEqual([
+        { property: 'row', verdict: 'unverifiable' },
+      ]);
+      expect(compareRequested({ row: 2 }, { Row: 'ERROR: boom' })).toEqual([
+        { property: 'row', verdict: 'unverifiable' },
+      ]);
     });
   });
 });
