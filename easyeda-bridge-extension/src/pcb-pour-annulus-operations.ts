@@ -1,4 +1,5 @@
 import type { PcbReadOperationDependencies } from './pcb-read-operations.js';
+import { isNativeTimeout } from './pcb-write-continuity.js';
 
 const MAX_POURS = 256;
 const MAX_COMPONENTS = 1200;
@@ -10,6 +11,12 @@ const unavailable = (reason: string) => ({
   reason,
   electricalContinuity: 'UNKNOWN',
 });
+/** A native read that threw: a timeout stays typed (it may still be running), never a
+ * plain read failure. The throw already stopped every later native call. */
+const readFailed = (reason: string, error: unknown) =>
+  isNativeTimeout(error)
+    ? { ...unavailable(`${reason.replace(/-failed$/, '')}-timed-out`), timedOut: true }
+    : unavailable(reason);
 
 type NativeObject = Record<string, unknown>;
 interface SelectedPad {
@@ -309,8 +316,8 @@ export function createPourAnnulusGeometryReader(deps: PcbReadOperationDependenci
         pads,
         electricalContinuity: 'UNKNOWN',
       };
-    } catch {
-      return unavailable('native-annulus-read-failed');
+    } catch (error) {
+      return readFailed('native-annulus-read-failed', error);
     }
   };
 }
@@ -425,7 +432,7 @@ async function viaContour(raw: unknown, deps: PcbReadOperationDependencies) {
       via,
       electricalContinuity: 'UNKNOWN',
     };
-  } catch {
-    return unavailable('native-via-contour-read-failed');
+  } catch (error) {
+    return readFailed('native-via-contour-read-failed', error);
   }
 }

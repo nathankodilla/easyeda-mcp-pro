@@ -107,6 +107,12 @@ function fixture(mode = '') {
         throw Error('beta failure');
       },
     };
+  if (mode === 'timeout')
+    runtime.PCB_PrimitivePoured = {
+      getAll: async () => {
+        throw Object.assign(Error('native call timed out'), { code: 'TIMEOUT' });
+      },
+    };
   const operations = createPcbReadOperations({
     requireActivePcbContext: vi.fn(async () => undefined),
     readFirstPath: <T>(paths: readonly string[]) =>
@@ -370,5 +376,35 @@ describe('bounded native pour annulus geometry', () => {
       });
     }
     expect(pour.getCopperRegion).not.toHaveBeenCalled();
+  });
+});
+
+describe('pour annulus reader timeouts (review r5 pattern sweep)', () => {
+  it('keeps a native timeout typed instead of a plain read failure', async () => {
+    const { operations, pour } = fixture('timeout');
+    expect(await operations.listPourAnnulusGeometry(requested)).toEqual({
+      evidence: 'unavailable',
+      reason: 'native-annulus-read-timed-out',
+      electricalContinuity: 'UNKNOWN',
+      timedOut: true,
+    });
+    expect(pour.getCopperRegion).not.toHaveBeenCalled();
+    const plain = fixture('throw');
+    expect(await plain.operations.listPourAnnulusGeometry(requested)).toMatchObject({
+      reason: 'native-annulus-read-failed',
+    });
+  });
+
+  it('keeps a via contour timeout typed', async () => {
+    const { operations } = fixture('timeout');
+    const result = (await operations.listPourAnnulusGeometry({
+      kind: 'via',
+      pourPrimitiveId: 'p1',
+      expectedNet: 'GND',
+      expectedLayer: 1,
+      fillId: 'copper0',
+      viaPrimitiveId: 'v1',
+    })) as Record<string, unknown>;
+    expect(result).toMatchObject({ reason: 'native-via-contour-read-timed-out', timedOut: true });
   });
 });

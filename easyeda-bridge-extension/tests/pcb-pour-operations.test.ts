@@ -115,6 +115,7 @@ function makeWorld(options: WorldOptions = {}) {
       const state = pours.get(id);
       return state ? pourObject(state) : undefined;
     }),
+    getAll: vi.fn(async () => [...pours.values()].map(pourObject)),
     getAllPrimitiveId: vi.fn(async (_net?: unknown, layer?: unknown) =>
       [...pours.values()].filter((p) => layer === undefined || p.layer === layer).map((p) => p.id),
     ),
@@ -254,6 +255,7 @@ describe('pcb.addPour capability matrix', () => {
         returnedCount: 2,
         returnedPourIds: ['p-old', 'p-new1'],
         matched: true,
+        evidence: 'matched',
         fillCount: 1,
       },
     ]);
@@ -1014,18 +1016,18 @@ describe('pcb.addPour / pcb.rebuildPours timeouts and rebuild attribution (revie
     });
   });
 
-  it('#10: an inner-layer target of rebuildCopperRegions is unsupported, never rebuilt', async () => {
-    const world = makeWorld();
+  it('#10: an inner-layer target of rebuildCopperRegions is refused before any write', async () => {
+    const latch = createCopperWriteLatch();
+    const world = makeWorld({ latch });
     world.pours.set('p-in', { ...world.pours.get('p-old')!, id: 'p-in', layer: 15 });
-    const result = (await world.operations.rebuildPours({
-      strategy: 'ids',
-      pourIds: ['p-in'],
-    })) as PourResult;
-    expect(result.results[0]).toMatchObject({
-      status: 'unverified',
-      reason: 'unsupported-inner-layer',
+    await expect(
+      world.operations.rebuildPours({ strategy: 'ids', pourIds: ['p-old', 'p-in'] }),
+    ).rejects.toMatchObject({
+      code: 'POUR_LAYER_STRATEGY_REQUIRED',
+      data: { innerPourIds: ['p-in'], requiredStrategy: 'layer' },
     });
-    expect(result.allTargetsVerified).toBe(false);
+    expect(world.pour.rebuildCopperRegions).not.toHaveBeenCalled();
+    expect(latch).toEqual({ inProgress: false, requiresReconciliation: false });
   });
 
   it('#10: a returned record the post-state does not attribute is unverified', async () => {
@@ -1052,5 +1054,327 @@ describe('pcb.addPour / pcb.rebuildPours timeouts and rebuild attribution (revie
     })) as PourResult;
     expect(result).toMatchObject({ nativeStatus: 'timeout', timedOut: true });
     expect(result.results[0]).toMatchObject({ status: 'unverified', reason: 'timeout' });
+  });
+});
+
+describe('returned Poured evidence and the reconciliation latch (review r5 #12)', () => {
+  const timeout = () => Object.assign(new Error('native call timed out'), { code: 'TIMEOUT' });
+  const mocked = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
+  const pouredGetAll = (world: ReturnType<typeof makeWorld>) =>
+    (world.classes.PCB_PrimitivePoured as { getAll: ReturnType<typeof vi.fn> }).getAll;
+  const emptyPoured = (id: string, pourId: string, layer = 1) => ({
+    getState_PrimitiveId: () => id,
+    getState_PourPrimitiveId: () => pourId,
+    getState_Layer: () => layer,
+    getState_PourFills: () => [],
+  });
+  const rebuildOld = async (world: ReturnType<typeof makeWorld>) =>
+    (await world.operations.rebuildPours({ strategy: 'ids', pourIds: ['p-old'] })) as PourResult;
+
+  it('an existing-id return with empty PourFills over unchanged old copper is unverified', async () => {
+    const latch = createCopperWriteLatch();
+    const world = makeWorld({ latch, fill: 'never' });
+    mocked(world.pour.rebuildCopperRegions).mockResolvedValueOnce([emptyPoured('f-old', 'p-old')]);
+    const result = await rebuildOld(world);
+    expect(result.results[0]).toMatchObject({ status: 'unverified', reason: 'returned-unfilled' });
+    expect(result).toMatchObject({ allTargetsVerified: false, unverifiedPourIds: ['p-old'] });
+    expect(latch.requiresReconciliation).toBe(true);
+  });
+
+  it('a return identical to unchanged old copper is unchanged, not rebuilt, and releases the latch', async () => {
+    const latch = createCopperWriteLatch();
+    const world = makeWorld({ latch, fill: 'never' });
+    mocked(world.pour.rebuildCopperRegions).mockResolvedValueOnce([
+      pouredFake('f-old', 'p-old', 1),
+    ]);
+    const result = await rebuildOld(world);
+    expect(result.results[0]).toMatchObject({ status: 'unchanged', reason: 'unchanged-copper' });
+    expect(result).toMatchObject({
+      nativeStatus: 'ok',
+      complete: true,
+      allTargetsVerified: false,
+      unverifiedPourIds: ['p-old'],
+      unchangedPourIds: ['p-old'],
+    });
+    expect(latch.requiresReconciliation).toBe(false);
+  });
+
+  it('an unchanged return keeps the latch when another target is omitted', async () => {
+    const latch = createCopperWriteLatch();
+    const world = makeWorld({ latch, fill: 'never' });
+    world.pours.set('p-2', { ...world.pours.get('p-old')!, id: 'p-2' });
+    mocked(world.pour.rebuildCopperRegions).mockResolvedValueOnce([
+      pouredFake('f-old', 'p-old', 1),
+    ]);
+    const result = (await world.operations.rebuildPours({
+      strategy: 'ids',
+      pourIds: ['p-old', 'p-2'],
+    })) as PourResult;
+    expect(result.results.map((item: { status: string }) => item.status)).toEqual([
+      'unchanged',
+      'unverified',
+    ]);
+    expect(latch.requiresReconciliation).toBe(true);
+  });
+
+  it('an unchanged return keeps the latch when the post-state read times out', async () => {
+    const latch = createCopperWriteLatch();
+    const world = makeWorld({ latch, fill: 'never' });
+    mocked(world.pour.rebuildCopperRegions).mockResolvedValueOnce([
+      pouredFake('f-old', 'p-old', 1),
+    ]);
+    pouredGetAll(world)
+      .mockImplementationOnce(async () => world.getPoured())
+      .mockRejectedValueOnce(timeout());
+    const result = await rebuildOld(world);
+    expect(result).toMatchObject({ complete: false, readBackTimedOut: true });
+    expect(latch.requiresReconciliation).toBe(true);
+  });
+
+  it('refuses strategy ids before any write when pour layers are unreadable or time out', async () => {
+    const slow = makeWorld();
+    mocked(slow.pour.getAll).mockRejectedValueOnce(timeout());
+    await expect(rebuildOld(slow)).rejects.toMatchObject({
+      code: 'PREFLIGHT_UNAVAILABLE',
+      data: { timedOut: true },
+    });
+    expect(slow.pour.rebuildCopperRegions).not.toHaveBeenCalled();
+    const dup = makeWorld();
+    const getAll = mocked(dup.pour.getAll);
+    const original = getAll.getMockImplementation()!;
+    getAll.mockImplementationOnce(async () => {
+      const all = (await original()) as unknown[];
+      return [...all, ...all];
+    });
+    await expect(rebuildOld(dup)).rejects.toMatchObject({ code: 'PREFLIGHT_UNAVAILABLE' });
+    const noLayer = makeWorld();
+    mocked(noLayer.pour.getAll).mockResolvedValueOnce([{ getState_PrimitiveId: () => 'p-old' }]);
+    await expect(rebuildOld(noLayer)).rejects.toMatchObject({
+      code: 'PREFLIGHT_UNAVAILABLE',
+      data: { unreadablePourIds: ['p-old'] },
+    });
+    expect(noLayer.pour.rebuildCopperRegions).not.toHaveBeenCalled();
+  });
+
+  it('a returned record whose geometry differs from the post-state is unverified', async () => {
+    const world = makeWorld({ fill: 'never' });
+    // Same Poured id and owner, but two fills returned while one reads back.
+    mocked(world.pour.rebuildCopperRegions).mockResolvedValueOnce([
+      pouredFake('f-old', 'p-old', 1, 2),
+    ]);
+    const result = await rebuildOld(world);
+    expect(result.results[0]).toMatchObject({
+      status: 'unverified',
+      reason: 'post-state-mismatch',
+    });
+  });
+
+  it('a returned record on another layer than the post-state is unverified', async () => {
+    const world = makeWorld({ fill: 'never' });
+    mocked(world.pour.rebuildCopperRegions).mockResolvedValueOnce([
+      pouredFake('f-old', 'p-old', 2),
+    ]);
+    const result = await rebuildOld(world);
+    expect(result.results[0]).toMatchObject({ reason: 'post-state-mismatch' });
+  });
+
+  it('an omitted target keeps the latch held', async () => {
+    const latch = createCopperWriteLatch();
+    const world = makeWorld({ latch, fill: 'never' });
+    const result = await rebuildOld(world);
+    expect(result.results[0]).toMatchObject({ status: 'unverified', reason: 'omitted' });
+    expect(latch.requiresReconciliation).toBe(true);
+    await expect(world.operations.addPour(PARAMS)).rejects.toMatchObject({
+      code: 'RECONCILIATION_REQUIRED',
+    });
+  });
+
+  it('duplicate Poured ids in the return are unreadable evidence', async () => {
+    const world = makeWorld();
+    const rebuild = mocked(world.pour.rebuildCopperRegions);
+    const original = rebuild.getMockImplementation()!;
+    rebuild.mockImplementationOnce(async (ids: string[]) => {
+      const returned = (await original(ids)) as unknown[];
+      return [...returned, ...returned];
+    });
+    const result = await rebuildOld(world);
+    expect(result.results[0]).toMatchObject({ reason: 'returned-unreadable' });
+    expect(result.returnedPourIds).toBeNull();
+  });
+
+  it('addPour: an empty returned record for the new pour never proves copper', async () => {
+    const world = makeWorld();
+    const rebuild = mocked(world.pour.rebuildCopperRegions);
+    const original = rebuild.getMockImplementation()!;
+    rebuild.mockImplementationOnce(async (ids: string[]) => {
+      await original(ids);
+      return [emptyPoured('f-p-new1', 'p-new1')];
+    });
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.outcome).not.toBe('created_filled');
+    expect(result.rebuild[0]).toMatchObject({ matched: false, evidence: 'unfilled' });
+  });
+
+  it('allowUnfilled: unreadable copper after the rebuild is unknown, not created_unfilled', async () => {
+    const latch = createCopperWriteLatch();
+    const world = makeWorld({ latch, fill: 'never' });
+    const getAll = pouredGetAll(world);
+    getAll
+      .mockImplementationOnce(async () => world.getPoured())
+      .mockImplementationOnce(async () => {
+        throw new Error('poured busy');
+      });
+    const result = (await world.operations.addPour({
+      ...PARAMS,
+      allowUnfilled: true,
+    })) as PourResult;
+    expect(result.outcome).toBe('unknown');
+    expect(result.rebuild[0]).toMatchObject({ readBack: 'unreadable' });
+    expect(world.pours.has('p-new1')).toBe(true);
+    expect(latch.requiresReconciliation).toBe(true);
+  });
+
+  it('allowUnfilled without a rebuild API reads copper once; unreadable is unknown', async () => {
+    const world = makeWorld({ rebuildByIds: false });
+    const getAll = pouredGetAll(world);
+    getAll
+      .mockImplementationOnce(async () => world.getPoured())
+      .mockImplementationOnce(async () => {
+        throw new Error('poured busy');
+      });
+    const result = (await world.operations.addPour({
+      ...PARAMS,
+      allowUnfilled: true,
+    })) as PourResult;
+    expect(result.outcome).toBe('unknown');
+    expect(getAll.mock.calls).toHaveLength(2);
+  });
+
+  it('allowUnfilled: a timed-out copper read stops with a dangling group, no commit', async () => {
+    const world = makeWorld({ rebuildByIds: false });
+    const getAll = pouredGetAll(world);
+    getAll.mockImplementationOnce(async () => world.getPoured()).mockRejectedValueOnce(timeout());
+    const result = (await world.operations.addPour({
+      ...PARAMS,
+      allowUnfilled: true,
+    })) as PourResult;
+    expect(result).toMatchObject({ outcome: 'unknown', timedOutStages: ['readback'] });
+    expect(result.commandGroup.state).toBe('dangling');
+    expect(world.document.commitCommandGroup).not.toHaveBeenCalled();
+  });
+
+  it('allowUnfilled: copper present but not proven by the return is unknown', async () => {
+    const world = makeWorld();
+    const rebuild = mocked(world.pour.rebuildCopperRegions);
+    const original = rebuild.getMockImplementation()!;
+    rebuild.mockImplementationOnce(async (ids: string[]) => {
+      await original(ids);
+      return [];
+    });
+    const result = (await world.operations.addPour({
+      ...PARAMS,
+      allowUnfilled: true,
+    })) as PourResult;
+    expect(result.outcome).toBe('unknown');
+    expect(result.commandGroup.state).toBe('committed');
+  });
+});
+
+describe('pour inventories and read-back identity (review r5 pattern sweep)', () => {
+  const timeout = () => Object.assign(new Error('native call timed out'), { code: 'TIMEOUT' });
+  const mocked = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
+
+  it('refuses before any write on duplicate or blank pour ids', async () => {
+    for (const ids of [
+      ['p-old', 'p-old'],
+      ['p-old', ' '],
+    ]) {
+      const world = makeWorld();
+      mocked(world.pour.getAllPrimitiveId).mockResolvedValueOnce(ids);
+      await expect(world.operations.addPour(PARAMS)).rejects.toMatchObject({
+        code: 'INVENTORY_UNREADABLE',
+      });
+      expect(world.pour.create).not.toHaveBeenCalled();
+    }
+  });
+
+  it('refuses before any write on duplicate Poured ids', async () => {
+    const world = makeWorld();
+    const getAll = (world.classes.PCB_PrimitivePoured as { getAll: ReturnType<typeof vi.fn> })
+      .getAll;
+    getAll.mockImplementationOnce(async () => [...world.getPoured(), ...world.getPoured()]);
+    await expect(
+      world.operations.rebuildPours({ strategy: 'ids', pourIds: ['p-old'] }),
+    ).rejects.toMatchObject({ code: 'INVENTORY_UNREADABLE' });
+    expect(world.pour.rebuildCopperRegions).not.toHaveBeenCalled();
+  });
+
+  it('a malformed owning pour id makes a Poured record unreadable', async () => {
+    const world = makeWorld();
+    const getAll = (world.classes.PCB_PrimitivePoured as { getAll: ReturnType<typeof vi.fn> })
+      .getAll;
+    getAll.mockImplementationOnce(async () => [
+      { ...pouredFake('f-x', 'p-old', 1), getState_PourPrimitiveId: () => '' },
+    ]);
+    await expect(
+      world.operations.rebuildPours({ strategy: 'ids', pourIds: ['p-old'] }),
+    ).rejects.toMatchObject({ code: 'INVENTORY_UNREADABLE' });
+  });
+
+  it('a timed-out baseline read is typed and stops before the second read', async () => {
+    const world = makeWorld();
+    mocked(world.pour.getAllPrimitiveId).mockRejectedValueOnce(timeout());
+    const getAll = (world.classes.PCB_PrimitivePoured as { getAll: ReturnType<typeof vi.fn> })
+      .getAll;
+    await expect(world.operations.addPour(PARAMS)).rejects.toMatchObject({
+      code: 'INVENTORY_UNREADABLE',
+      data: { timedOut: true },
+    });
+    expect(getAll).not.toHaveBeenCalled();
+  });
+
+  it('layer targets must be unique ids; a timeout stays typed', async () => {
+    const dup = makeWorld({ rebuildByLayer: true });
+    mocked(dup.pour.getAllPrimitiveId).mockResolvedValueOnce(['p-old', 'p-old']);
+    await expect(
+      dup.operations.rebuildPours({ strategy: 'layer', layer: 1 }),
+    ).rejects.toMatchObject({ code: 'INVENTORY_UNREADABLE' });
+    const slow = makeWorld({ rebuildByLayer: true });
+    mocked(slow.pour.getAllPrimitiveId).mockRejectedValueOnce(timeout());
+    await expect(
+      slow.operations.rebuildPours({ strategy: 'layer', layer: 1 }),
+    ).rejects.toMatchObject({ code: 'INVENTORY_UNREADABLE', data: { timedOut: true } });
+    expect(slow.pour.rebuildCopperRegionsByLayer).not.toHaveBeenCalled();
+  });
+
+  it('a Pour.get read-back of another primitive is never verification evidence', async () => {
+    const world = makeWorld();
+    const get = mocked(world.pour.get);
+    const original = get.getMockImplementation()!;
+    get.mockImplementationOnce(async () => original('p-old'));
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.outcome).not.toBe('created_filled');
+    expect(result.effective).toBeNull();
+    expect(world.pour.rebuildCopperRegions).not.toHaveBeenCalled();
+  });
+
+  it('a Pour.get of another pour never proves ownership of an unreadable-inventory id', async () => {
+    const world = makeWorld({ commandGroup: false });
+    const ids = mocked(world.pour.getAllPrimitiveId);
+    ids.mockImplementationOnce(ids.getMockImplementation()!).mockImplementationOnce(async () => {
+      throw new Error('unreadable');
+    });
+    const get = mocked(world.pour.get);
+    const original = get.getMockImplementation()!;
+    // An existing pour object that carries the same pourName nonce but another id.
+    world.pours.set('p-other', {
+      ...world.pours.get('p-old')!,
+      id: 'p-other',
+      name: PARAMS.pourName,
+    });
+    get.mockImplementationOnce(async () => original('p-other'));
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.outcome).toBe('unknown');
+    expect(world.pour.delete).not.toHaveBeenCalled();
   });
 });

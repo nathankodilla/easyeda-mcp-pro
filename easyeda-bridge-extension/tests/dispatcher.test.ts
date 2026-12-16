@@ -494,7 +494,12 @@ describe('createDispatcher', () => {
     });
     const dispatcher = createDispatcher(
       makeToolkit({
-        PCB_PrimitivePour: { getAllPrimitiveId: async () => ['p1'], rebuildCopperRegions },
+        PCB_PrimitivePour: {
+          getAllPrimitiveId: async () => ['p1'],
+          // Strategy ids reads pour layers first: an inner-layer target is refused.
+          getAll: async () => [{ getState_PrimitiveId: () => 'p1', getState_Layer: () => 1 }],
+          rebuildCopperRegions,
+        },
         PCB_PrimitivePoured: { getAll: async () => [] },
       }),
     );

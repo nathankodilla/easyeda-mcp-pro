@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { MAX_IMAGE_BYTES, createPcbImageOperations } from '../src/pcb-image-operations.js';
 
-function bridgeError(code: string, message: string, suggestion: string): Error {
-  return Object.assign(new Error(message), { code, suggestion });
+function bridgeError(code: string, message: string, suggestion: string, data?: unknown): Error {
+  return Object.assign(new Error(message), { code, suggestion, data });
 }
 
 const readState = (obj: unknown, key: string): unknown => {
@@ -330,5 +330,53 @@ describe('pcb.addImage timed-out compensation and one-sided verdicts (review r3)
       });
       expect(image.delete).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('pcb.addImage inventories and read-back identity (review r5 pattern sweep)', () => {
+  const timeout = () => Object.assign(new Error('native call timed out'), { code: 'TIMEOUT' });
+
+  it('refuses before any write on a duplicate or blank image id inventory', async () => {
+    for (const ids of [
+      ['img-old', 'img-old'],
+      ['img-old', ''],
+    ]) {
+      const { operations, image } = make();
+      image.getAllPrimitiveId.mockResolvedValueOnce(ids);
+      await expect(operations.addImage(PARAMS)).rejects.toMatchObject({
+        code: 'INVENTORY_UNREADABLE',
+      });
+      expect(image.create).not.toHaveBeenCalled();
+    }
+  });
+
+  it('a Image.get read-back of another primitive never verifies the new image', async () => {
+    const { operations, image } = make();
+    image.get.mockImplementationOnce(async () => ({
+      getState_PrimitiveId: () => 'img-impostor',
+      getState_X: () => 100,
+      getState_Y: () => 200,
+      getState_Layer: () => 3,
+      getState_Width: () => 50,
+    }));
+    const result = (await operations.addImage(PARAMS)) as Result;
+    expect(result.outcome).not.toBe('created');
+    expect(result.errors.join(' ')).toContain('img-impostor');
+  });
+
+  it('keeps baseline and trace timeouts typed on the pre-write refusal', async () => {
+    const baseline = make();
+    baseline.image.getAllPrimitiveId.mockRejectedValueOnce(timeout());
+    await expect(baseline.operations.addImage(PARAMS)).rejects.toMatchObject({
+      code: 'INVENTORY_UNREADABLE',
+      data: { timedOut: true },
+    });
+    const traced = make();
+    traced.math.convertImageToComplexPolygon.mockRejectedValueOnce(timeout());
+    await expect(traced.operations.addImage(PARAMS)).rejects.toMatchObject({
+      code: 'IMAGE_TRACE_FAILED',
+      data: { timedOut: true },
+    });
+    expect(traced.image.create).not.toHaveBeenCalled();
   });
 });
