@@ -352,4 +352,50 @@ describe('easyeda_schematic_add_connector', () => {
     expect(out.writeOutcome).toBe('not_attempted');
     expect(creates()).toHaveLength(0);
   });
+
+  /** Route SCH_PrimitiveComponent.get through `get`; everything else to the fake page. */
+  function overrideGet(get: (id: string) => unknown) {
+    const calls = ctx.bridge.call as unknown as ReturnType<typeof vi.fn>;
+    calls.mockImplementation(async (_m: string, params: Json, opts?: { timeoutMs?: number }) => {
+      const path = params.path as string;
+      const args = (params.args as unknown[]) ?? [];
+      page.calls.push({ path, args, params, timeoutMs: opts?.timeoutMs });
+      if (path === 'SCH_PrimitiveComponent.get') return { result: get(args[0] as string) };
+      return { result: page.call(path, args) };
+    });
+  }
+
+  it('does not verify a fresh id whose get() returns another primitive (R5 #13)', async () => {
+    page.components.existing = {
+      ComponentType: 'short_symbol',
+      X: 5,
+      Y: 6,
+      Rotation: 0,
+      Mirror: false,
+      PrimitiveId: 'existing',
+    };
+    // Same geometry and type, but the read-back object is the pre-existing flag.
+    overrideGet(() => ({ state: page.components.existing }));
+    const out = await run({ kind: 'short_circuit_flag', x: 5, y: 6, ...apply });
+    expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+    expect((out.readBack as Json).primitiveId).toBe('p1');
+    expect((out.errors as string[]).join(' ')).toMatch(/READ_BACK_IDENTITY_MISMATCH/);
+  });
+
+  it('does not verify a read-back without a PrimitiveId (R5 #13)', async () => {
+    overrideGet((id) => {
+      const { PrimitiveId: _omitted, ...anonymous } = page.components[id]!;
+      return { state: anonymous };
+    });
+    const out = await run({ kind: 'short_circuit_flag', x: 5, y: 6, ...apply });
+    expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+    expect((out.errors as string[]).join(' ')).toMatch(/READ_BACK_IDENTITY_MISSING/);
+  });
+
+  it('keeps a timed-out read-back unknown, never applied (R5 #14 pattern)', async () => {
+    page.faults.set('SCH_PrimitiveComponent.get', 'timeout');
+    const out = await run({ kind: 'short_circuit_flag', x: 5, y: 6, ...apply });
+    expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+    expect(page.calls.filter((c) => c.path === 'SCH_PrimitiveComponent.get')).toHaveLength(1);
+  });
 });

@@ -166,6 +166,8 @@ function notSent(run: StepRun): boolean {
 interface ReadResult<S> {
   state?: S;
   error?: string;
+  /** The read-back timed out: kept typed, never treated as merely missing state. */
+  timedOut?: boolean;
 }
 
 async function readSafe<S>(
@@ -176,7 +178,7 @@ async function readSafe<S>(
   try {
     return { state: await read(ctx) };
   } catch (err) {
-    return { error: describeError(err, 'read-back') };
+    return { error: describeError(err, 'read-back'), timedOut: isBridgeTimeout(err) };
   }
 }
 
@@ -250,9 +252,10 @@ function acknowledgedOutcome<S>(
     return { ...base, writeOutcome: 'applied', verified: false, errors: [], warnings };
   }
   if (after.state === undefined) {
+    // A timed-out read-back leaves the post-state unknown even after an acknowledgement.
     return {
       ...base,
-      writeOutcome: 'applied',
+      writeOutcome: after.timedOut ? 'unknown' : 'applied',
       verified: false,
       errors: [after.error ?? 'READ_BACK_FAILED'],
       warnings: [],
@@ -383,8 +386,10 @@ export async function resolveSelectionTarget(
 async function readSelectedIds(ctx: ToolContext, pinned: PinnedTargetDocument): Promise<string[]> {
   const path = `${SELECT_CONTROL[domainOf(pinned)]}.getAllSelectedPrimitives_PrimitiveId`;
   const ids = await callNative(ctx, path, [], pinnedNativeOptions(pinned));
+  // A blank or repeated id makes the selection unreadable rather than shorter.
   if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string' && id !== ''))
     throw invalidResult(path);
+  if (new Set(ids).size !== ids.length) throw invalidResult(path);
   return ids as string[];
 }
 

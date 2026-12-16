@@ -190,15 +190,22 @@ async function executeSteps(
   return { results };
 }
 
+/** Post-write read; `timedOut` keeps a read-back timeout typed instead of "no state". */
+interface ReadAfter<S> {
+  state?: S;
+  error?: string;
+  timedOut?: boolean;
+}
+
 async function readAfter<S>(
   ctx: ToolContext,
   read: (ctx: ToolContext, target: PinTarget) => Promise<S>,
   target: PinTarget,
-): Promise<{ state?: S; error?: string }> {
+): Promise<ReadAfter<S>> {
   try {
     return { state: await read(ctx, target) };
   } catch (error) {
-    return { error: describeError(error, 'read-back') };
+    return { error: describeError(error, 'read-back'), timedOut: isBridgeTimeout(error) };
   }
 }
 
@@ -211,7 +218,7 @@ function readAfterRun<S>(
   op: SetupOp<S>,
   target: PinTarget,
   run: StepRun,
-): Promise<{ state?: S; error?: string }> {
+): Promise<ReadAfter<S>> {
   if (notSent(run)) return Promise.resolve({});
   const failure = run.failure;
   if (failure?.kind !== 'threw' || !isBridgeTimeout(failure.error)) {
@@ -258,7 +265,7 @@ function applyFailure<S>(
   op: SetupOp<S>,
   run: StepRun,
   before: S,
-  after: { state?: S; error?: string },
+  after: ReadAfter<S>,
   plan: NativeStepPlan[],
 ): SetupOutput {
   const failure = run.failure as NonNullable<StepRun['failure']>;
@@ -286,13 +293,14 @@ function applySuccess<S>(
   op: SetupOp<S>,
   run: StepRun,
   before: S,
-  after: { state?: S; error?: string },
+  after: ReadAfter<S>,
   plan: NativeStepPlan[],
 ): SetupOutput {
   if (after.state === undefined) {
+    // A timed-out read-back leaves the post-state unknown even after an acknowledgement.
     return buildOutput(op, plan, [], {
       mode: 'apply',
-      writeOutcome: 'applied',
+      writeOutcome: after.timedOut ? 'unknown' : 'applied',
       verified: false,
       readBack: { before: op.summarize(before), results: run.results },
       errors: [`READ_BACK_FAILED: ${after.error ?? 'no state'} Native acknowledged the write.`],
@@ -393,8 +401,10 @@ async function readLayers(ctx: ToolContext, target: PinTarget): Promise<LayerIte
   return layers;
 }
 
-/** `getTheNumberOfCopperLayers` is @alpha: any failure or odd shape falls back to counting
- * enabled SIGNAL/PLANE copper layers from the layer list. */
+/** `getTheNumberOfCopperLayers` is @alpha: a missing method or odd shape falls back to
+ * counting enabled SIGNAL/PLANE copper layers from the layer list. A timeout, guard refusal
+ * or native throw propagates typed: it is never a capability gap, so no further native call
+ * (and, in preflight, no write) follows it. */
 async function readNativeCopperCount(
   ctx: ToolContext,
   target: PinTarget,
@@ -409,8 +419,7 @@ async function readNativeCopperCount(
       ),
     );
   } catch (error) {
-    // A focus change is never an @alpha gap: fail closed instead of falling back.
-    if (isTargetGuardRefusal(error)) throw error;
+    if (!isNativeUnavailable(error)) throw error;
     return undefined;
   }
 }
@@ -767,9 +776,18 @@ async function readComponentIds(
   const reply = await ctx.bridge.call<typeof params, unknown>('pcb.listComponents', params);
   const items = (reply as { items?: unknown } | null)?.items;
   if (!Array.isArray(items)) throw invalidResult('pcb.listComponents');
-  return items
-    .map((item) => (item as { primitiveId?: unknown } | null)?.primitiveId)
-    .filter((id): id is string => typeof id === 'string' && id !== '');
+  // A short page, blank or repeated identity makes the inventory unreadable, never shorter.
+  if (totalOf(reply, 'pcb.listComponents') !== items.length) {
+    throw invalidResult('pcb.listComponents (incomplete inventory)');
+  }
+  const ids = items.map((item) => (item as { primitiveId?: unknown } | null)?.primitiveId);
+  if (!ids.every((id): id is string => typeof id === 'string' && id !== '')) {
+    throw invalidResult('pcb.listComponents (blank primitiveId)');
+  }
+  if (new Set(ids).size !== ids.length) {
+    throw invalidResult('pcb.listComponents (duplicated primitiveId)');
+  }
+  return ids;
 }
 
 function fanoutAccepted(result: unknown): boolean {

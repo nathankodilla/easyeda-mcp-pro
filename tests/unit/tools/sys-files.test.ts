@@ -340,6 +340,51 @@ describe('easyeda_library_import', () => {
     });
   });
 
+  it('stops the item read-back at the first LIB_*.get timeout (codex-r5 #14)', async () => {
+    const call = vi.fn(async (method: string, params: Record<string, any>) => {
+      if (method === 'sys.importLibrary') return importReply;
+      if (method === 'api.call') {
+        if (params.path === 'LIB_Device.get') throw timeout();
+        return { result: { uuid: params.args[0], libraryUuid: params.args[1] } };
+      }
+      throw new Error(method);
+    });
+    const { run } = setup(call);
+    const out = await run(NAME, {
+      filePath: 'lib.elibz',
+      libraryUuid: 'L',
+      mode: 'apply',
+      confirmWrite: true,
+    });
+    const reads = call.mock.calls.filter(([m]) => m === 'api.call').map(([, p]) => p.path);
+    expect(reads).toEqual(['LIB_Device.get']);
+    expect(out).toMatchObject({ success: false, writeOutcome: 'unknown', verified: false });
+    expect(out.errors.join(' ')).toContain('BRIDGE_TIMEOUT');
+    expect(out.library.unresolved).toHaveLength(2);
+  });
+
+  it('does not verify an import result that repeats an item uuid (codex-r5 #14)', async () => {
+    const call = vi.fn(async (method: string, params: Record<string, any>) => {
+      if (method === 'sys.importLibrary') {
+        return {
+          result: {
+            ...importReply.result,
+            devices: [importReply.result.devices[0], importReply.result.devices[0]],
+          },
+        };
+      }
+      return { result: { uuid: params.args[0], libraryUuid: params.args[1] } };
+    });
+    const { run } = setup(call);
+    const out = await run(NAME, {
+      filePath: 'lib.elibz',
+      libraryUuid: 'L',
+      mode: 'apply',
+      confirmWrite: true,
+    });
+    expect(out).toMatchObject({ success: false, writeOutcome: 'unknown', verified: false });
+  });
+
   it('converts in the import RPC and dry-runs conversion in preview', async () => {
     const call = vi.fn(async (method: string) =>
       method === 'sys.convertLibrary' ? { converted: { byteLength: 3 } } : { result: null },
@@ -630,6 +675,19 @@ describe('easyeda_compare_designs', () => {
     const out3 = await unreadable.run(NAME, { kind: 'netlist', first: 'a', second: 'b' });
     expect(out3).toMatchObject({ documentsVerified: false });
     expect(out3).not.toHaveProperty('identical');
+  });
+
+  it('stops document read-backs at the first timeout instead of trying another kind (codex-r5 #14)', async () => {
+    const call = vi.fn(async (method: string) => {
+      if (method === 'sys.compare') return { total: 0, truncated: false, differences: [] };
+      throw timeout();
+    });
+    const { run } = setup(call);
+    const out = await run(NAME, { kind: 'netlist', first: 'a', second: 'b' });
+    expect(call.mock.calls.filter(([m]) => m === 'api.call')).toHaveLength(1);
+    expect(out).toMatchObject({ documentsVerified: false });
+    expect(out).not.toHaveProperty('identical');
+    expect(out.note).toMatch(/timed out/);
   });
 
   it('maps pcb sources and options to native shapes', async () => {

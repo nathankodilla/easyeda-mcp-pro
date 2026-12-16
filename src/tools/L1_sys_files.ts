@@ -608,32 +608,87 @@ const LIBRARY_HINT =
  * The getter must return the item itself, owned by the import's library: every ILIB_*Item
  * declares libraryUuid, so a missing or different one is a conflicting ownership claim.
  */
-async function resolves(ctx: ToolContext, kind: LibraryKind, id: string, lib: string) {
+type ResolveResult = 'resolved' | 'unresolved' | 'timeout';
+
+async function resolves(
+  ctx: ToolContext,
+  kind: LibraryKind,
+  id: string,
+  lib: string,
+): Promise<ResolveResult> {
   try {
     const item = await callNative(ctx, `${LIBRARY_KINDS[kind]}.get`, [id, lib], { maxDepth: 2 });
-    if (typeof item !== 'object' || item === null) return false;
+    if (typeof item !== 'object' || item === null) return 'unresolved';
     const record = item as { uuid?: unknown; libraryUuid?: unknown };
-    return record.uuid === id && record.libraryUuid === lib;
-  } catch {
-    return false;
+    return record.uuid === id && record.libraryUuid === lib ? 'resolved' : 'unresolved';
+  } catch (error) {
+    // A timeout stays typed: it stops every later read instead of reading as "missing".
+    return isBridgeTimeout(error) ? 'timeout' : 'unresolved';
   }
 }
 
+interface ItemReadBack {
+  counts: Record<string, number>;
+  unresolved: Array<{ kind: string; uuid: string }>;
+  checked: number;
+  /** A LIB_*.get timed out; no later item was read. */
+  timedOut: boolean;
+  /** The native result names the same item uuid twice within a kind. */
+  duplicated: boolean;
+}
+
+function importedItems(result: ImportResult) {
+  return (Object.keys(LIBRARY_KINDS) as LibraryKind[]).flatMap((kind) =>
+    result[kind].map((item) => ({ kind, uuid: item.uuid })),
+  );
+}
+
+function hasDuplicateItems(result: ImportResult): boolean {
+  return (Object.keys(LIBRARY_KINDS) as LibraryKind[]).some(
+    (kind) => new Set(result[kind].map((item) => item.uuid)).size !== result[kind].length,
+  );
+}
+
 /** Every imported item must resolve via LIB_*.get; unreadable is never proof of import. */
-async function readBackItems(ctx: ToolContext, result: ImportResult) {
+async function readBackItems(ctx: ToolContext, result: ImportResult): Promise<ItemReadBack> {
+  const counts: Record<string, number> = Object.fromEntries(
+    (Object.keys(LIBRARY_KINDS) as LibraryKind[]).map((kind) => [kind, result[kind].length]),
+  );
+  const items = importedItems(result);
   const unresolved: Array<{ kind: string; uuid: string }> = [];
-  const counts: Record<string, number> = {};
-  let checked = 0;
-  for (const kind of Object.keys(LIBRARY_KINDS) as LibraryKind[]) {
-    counts[kind] = result[kind].length;
-    for (const item of result[kind]) {
-      checked += 1;
-      const ok =
-        checked <= READBACK_ITEM_CAP && (await resolves(ctx, kind, item.uuid, result.libraryUuid));
-      if (!ok) unresolved.push({ kind, uuid: item.uuid });
-    }
+  let timedOut = false;
+  for (const [index, item] of items.entries()) {
+    const status =
+      timedOut || index >= READBACK_ITEM_CAP
+        ? 'unresolved'
+        : await resolves(ctx, item.kind, item.uuid, result.libraryUuid);
+    if (status === 'timeout') timedOut = true;
+    if (status !== 'resolved') unresolved.push(item);
   }
-  return { counts, unresolved, checked };
+  return {
+    counts,
+    unresolved,
+    checked: items.length,
+    timedOut,
+    duplicated: hasDuplicateItems(result),
+  };
+}
+
+/** Why the read-back does not confirm the import, if so. */
+function libraryFailure(
+  input: LibraryImportInput,
+  result: ImportResult,
+  readBack: ItemReadBack,
+): string | undefined {
+  if (input.libraryUuid !== undefined && input.libraryUuid !== result.libraryUuid) {
+    return 'Import landed in a different library.';
+  }
+  if (readBack.duplicated) return 'The native import result lists a duplicated item uuid.';
+  if (readBack.timedOut) {
+    return 'BRIDGE_TIMEOUT: a LIB_*.get read-back timed out; later items were not read and the import is unconfirmed.';
+  }
+  if (readBack.unresolved.length > 0) return 'Some imported items did not resolve via LIB_*.get.';
+  return unverifiableReason(result, readBack.checked);
 }
 
 /**
@@ -695,13 +750,9 @@ async function libraryReply(
     });
   }
   const result = parsed.data;
-  const { counts, unresolved, checked } = await readBackItems(ctx, result);
-  const targetOk = input.libraryUuid === undefined || input.libraryUuid === result.libraryUuid;
-  const failure = !targetOk
-    ? 'Import landed in a different library.'
-    : unresolved.length > 0
-      ? 'Some imported items did not resolve via LIB_*.get.'
-      : unverifiableReason(result, checked);
+  const readBack = await readBackItems(ctx, result);
+  const { counts, unresolved, checked } = readBack;
+  const failure = libraryFailure(input, result, readBack);
   const confirmed = failure === undefined;
   return {
     ...envelope('apply', prepared.source, {
@@ -1000,11 +1051,14 @@ function compareResult(kind: CompareInput['kind'], raw: unknown) {
   return { kind, truncated: reply.data.truncated, data: reply.data.data, evidence };
 }
 
-/** True only when the compared schematic/PCB document is read back by UUID (and project). */
+/**
+ * 'verified' only when the compared schematic/PCB document is read back by UUID (and project).
+ * A timeout stays typed and stops every later read; it is never "try the other kind".
+ */
 async function compareDocumentExists(
   ctx: ToolContext,
   source: CompareInput['first'],
-): Promise<boolean> {
+): Promise<'verified' | 'unverified' | 'timeout'> {
   const uuid = typeof source === 'string' ? source : source.documentUuid;
   const project = typeof source === 'string' ? undefined : source.projectUuid;
   for (const path of ['DMT_Pcb.getPcbInfo', 'DMT_Schematic.getSchematicInfo']) {
@@ -1013,13 +1067,22 @@ async function compareDocumentExists(
         uuid?: unknown;
         parentProjectUuid?: unknown;
       } | null;
-      if (info?.uuid === uuid) return project === undefined || info.parentProjectUuid === project;
-    } catch {
+      if (info?.uuid === uuid) {
+        return project === undefined || info.parentProjectUuid === project
+          ? 'verified'
+          : 'unverified';
+      }
+    } catch (error) {
+      if (isBridgeTimeout(error)) return 'timeout';
       /* Unreadable is not proof of existence: try the other document kind. */
     }
   }
-  return false;
+  return 'unverified';
 }
+
+const DOCUMENT_READ_TIMEOUT_NOTE =
+  'No differences reported, but a document read-back timed out (no further reads were made), ' +
+  'so the designs are not confirmed identical.';
 
 /**
  * An empty native netlist diff is reported as identical only when both source documents were
@@ -1032,16 +1095,17 @@ async function withNetlistIdentity(
   result: ReturnType<typeof compareResult>,
 ) {
   if (input.kind !== 'netlist' || !('total' in result) || result.total !== 0) return result;
-  const documentsVerified =
-    (await compareDocumentExists(ctx, input.first)) &&
-    (await compareDocumentExists(ctx, input.second));
-  return documentsVerified
-    ? { ...result, identical: true, documentsVerified }
-    : {
-        ...result,
-        documentsVerified,
-        note: 'No differences reported, but both documents could not be read back by UUID, so the designs are not confirmed identical.',
-      };
+  const first = await compareDocumentExists(ctx, input.first);
+  const second = first === 'verified' ? await compareDocumentExists(ctx, input.second) : first;
+  if (second === 'verified') return { ...result, identical: true, documentsVerified: true };
+  return {
+    ...result,
+    documentsVerified: false,
+    note:
+      second === 'timeout'
+        ? DOCUMENT_READ_TIMEOUT_NOTE
+        : 'No differences reported, but both documents could not be read back by UUID, so the designs are not confirmed identical.',
+  };
 }
 
 async function compareDesigns(ctx: ToolContext, raw: unknown) {
