@@ -41,10 +41,13 @@ import {
 } from './native-call-target.js';
 import { applyGate, describeError, refusedBeforeNative } from './native-op-runner.js';
 import {
+  DANGLING_GROUP_HINT,
+  UNGROUPED_DANGLING_HINT,
   getOpenGroup,
   isBeginInFlight,
   isPcbCommandGroupError,
   runInPcbCommandGroup,
+  type PcbCommandGroupHandle,
   type PcbCommandGroupRun,
 } from './pcb-command-group.js';
 import { type ToolRegistry } from './registry.js';
@@ -254,6 +257,10 @@ const placeCbbOutput = z.object({
     .object({
       mechanism: z.enum(['command-group', 'external-group', 'none']),
       groupId: z.string().optional(),
+      dangling: z
+        .boolean()
+        .optional()
+        .describe('true: the outcome is unknown, so the group or PCB was left marked dangling.'),
     })
     .optional()
     .describe('pcb: the PCB command group the placement ran in.'),
@@ -673,6 +680,18 @@ interface SymbolCheck {
   unverified: string[];
 }
 
+/**
+ * A getter value that was not observed: the extension serializes an undefined getter as null
+ * and a throwing one as an `ERROR: ...` string. Never compared as state.
+ */
+function unobservable(value: unknown): boolean {
+  return (
+    value === undefined ||
+    value === null ||
+    (typeof value === 'string' && value.startsWith('ERROR:'))
+  );
+}
+
 function checkSymbolState(input: PlaceCbbInput, state: Record<string, unknown>): SymbolCheck {
   const expected: Record<string, unknown> = { X: input.x, Y: input.y };
   if (input.rotation !== undefined) expected.Rotation = input.rotation;
@@ -680,16 +699,40 @@ function checkSymbolState(input: PlaceCbbInput, state: Record<string, unknown>):
   const check: SymbolCheck = { problems: [], unverified: [] };
   for (const [key, want] of Object.entries(expected)) {
     const got = state[key];
-    if (got === undefined || got === null) check.unverified.push(`${key} was not reported`);
+    if (unobservable(got)) check.unverified.push(`${key} was not reported`);
     else if (!sameValue(key, got, want))
       check.problems.push(`${key} is ${String(got)}, expected ${String(want)}`);
   }
-  if (state.ComponentType !== CBB_SYMBOL_TYPE) {
-    check.unverified.push(
-      `ComponentType is ${String(state.ComponentType)}, expected ${CBB_SYMBOL_TYPE}`,
+  return check;
+}
+
+/**
+ * Ownership of a symbol read-back: primitive id and CBB references (checkCbbSymbolIdentity)
+ * plus ComponentType, which must read back as a CBB symbol (d.ts ESCH_PrimitiveComponentType
+ * CBB_SYMBOL = 'block_symbol'). A contradictory type contradicts ownership; a missing or
+ * unobservable one leaves it unproven. Either way compensation is suppressed.
+ */
+function symbolOwnership(run: Run, id: string, state: Record<string, unknown>): IdentityCheck {
+  const { input } = run.frame;
+  const identity = checkCbbSymbolIdentity(state, {
+    primitiveId: id,
+    libraryUuid: input.libraryUuid,
+    cbbUuid: input.cbbUuid,
+    ...(run.frame.innerUuid !== undefined ? { symbolUuid: run.frame.innerUuid } : {}),
+  });
+  const type = state.ComponentType;
+  const contradictions = [...identity.contradictions];
+  const unavailable = [...identity.unavailable];
+  if (unobservable(type)) unavailable.push('ComponentType was not reported');
+  else if (type !== CBB_SYMBOL_TYPE) {
+    contradictions.push(
+      `ComponentType is ${JSON.stringify(type) ?? 'undefined'}, expected ${CBB_SYMBOL_TYPE}`,
     );
   }
-  return check;
+  let verdict: IdentityCheck['verdict'] = 'match';
+  if (contradictions.length > 0) verdict = 'contradict';
+  else if (unavailable.length > 0) verdict = 'unavailable';
+  return { verdict, contradictions, unavailable };
 }
 
 interface Compensation {
@@ -792,14 +835,8 @@ async function verifySymbol(
       extras,
     );
   }
-  const { input } = run.frame;
-  const identity = checkCbbSymbolIdentity(read.state, {
-    primitiveId: id,
-    libraryUuid: input.libraryUuid,
-    cbbUuid: input.cbbUuid,
-    ...(run.frame.innerUuid !== undefined ? { symbolUuid: run.frame.innerUuid } : {}),
-  });
-  const check = checkSymbolState(input, read.state);
+  const identity = symbolOwnership(run, id, read.state);
+  const check = checkSymbolState(run.frame.input, read.state);
   const readBack = { primitiveId: id, state: read.state };
   if (identity.verdict === 'contradict') {
     return output(
@@ -878,8 +915,17 @@ async function applySymbol(run: Run, base: InventorySnapshot): Promise<PlaceCbbO
 
 // ── schematic_circuit ───────────────────────────────────────────────────────
 
+/**
+ * What the extension resolved about the landing project (schematic-cbb-operations.ts): the
+ * project it addressed (sourceIdentity.projectUuid) and its own landingLibraryUuid check.
+ */
+interface LandingEvidence {
+  sourceProject?: string;
+  landingMatches?: boolean;
+}
+
 type CircuitReply =
-  | { kind: 'placed'; placement: CircuitPlacement }
+  | ({ kind: 'placed'; placement: CircuitPlacement } & LandingEvidence)
   | { kind: 'error'; code: string; message: string }
   | { kind: 'invalid' };
 
@@ -892,7 +938,20 @@ function parseCircuitReply(reply: unknown): CircuitReply {
     }
   }
   const placement = reply.placed === true ? parseCircuitPlacement(reply.value) : undefined;
-  return placement ? { kind: 'placed', placement } : { kind: 'invalid' };
+  return placement ? { kind: 'placed', placement, ...landingEvidence(reply) } : { kind: 'invalid' };
+}
+
+function landingEvidence(reply: Record<string, unknown>): LandingEvidence {
+  const identity = isRecord(reply.sourceIdentity) ? reply.sourceIdentity : {};
+  const project = identity.projectUuid;
+  return {
+    ...(typeof project === 'string' && project.trim() !== '' && project.trim() === project
+      ? { sourceProject: project }
+      : {}),
+    ...(typeof reply.landingMatchesProject === 'boolean'
+      ? { landingMatches: reply.landingMatchesProject }
+      : {}),
+  };
 }
 
 function circuitThrown(run: Run, base: InventorySnapshot, error: unknown): Promise<PlaceCbbOutput> {
@@ -1038,21 +1097,34 @@ async function compensateCircuit(
   );
 }
 
-/** The pinned project the source API must land the module in (d.ts: landing = project). */
+/**
+ * The project the source API must land the module in (d.ts: landing = project): the pinned
+ * project, else the one the extension addressed. `warning` = landing ownership unproven.
+ */
 function landingCheck(
   run: Run,
   placement: CircuitPlacement,
+  evidence: LandingEvidence,
 ): { problem?: string; warning?: string } {
-  if (run.project === undefined) {
+  const { sourceProject } = evidence;
+  if (run.project !== undefined && sourceProject !== undefined && sourceProject !== run.project) {
     return {
-      warning: `LANDING_LIBRARY_UNCHECKED: no pinned project is known, so landingLibraryUuid ${placement.landingLibraryUuid} was not compared.`,
+      problem: `SOURCE_PROJECT_MISMATCH: the extension addressed project ${sourceProject}, not the pinned project ${run.project}; nothing was deleted.`,
     };
   }
-  return placement.landingLibraryUuid === run.project
-    ? {}
-    : {
-        problem: `LANDING_LIBRARY_MISMATCH: the module landed in ${placement.landingLibraryUuid}, not the pinned project ${run.project}; nothing was deleted.`,
-      };
+  const project = run.project ?? sourceProject;
+  const landed = placement.landingLibraryUuid;
+  if (evidence.landingMatches === false || (project !== undefined && landed !== project)) {
+    return {
+      problem: `LANDING_LIBRARY_MISMATCH: the module landed in ${landed}, not the project ${project ?? 'the extension resolved'}; nothing was deleted.`,
+    };
+  }
+  if (project === undefined) {
+    return {
+      warning: `LANDING_LIBRARY_UNCHECKED: no project identity is known, so landingLibraryUuid ${landed} was not compared.`,
+    };
+  }
+  return {};
 }
 
 const GROUP_UNVERIFIED =
@@ -1061,8 +1133,9 @@ const GROUP_UNVERIFIED =
 async function verifyCircuit(
   run: Run,
   base: InventorySnapshot,
-  placement: CircuitPlacement,
+  reply: Extract<CircuitReply, { kind: 'placed' }>,
 ): Promise<PlaceCbbOutput> {
+  const { placement } = reply;
   const extras: Extras = { placement };
   const after = await annotate(
     [`${CIRCUIT_METHOD} returned ${placement.primitiveIds.length} primitive ids.`],
@@ -1070,7 +1143,7 @@ async function verifyCircuit(
     () => settleCircuit(run, base, placement.primitiveIds),
   );
   const check = checkReturnedIds(placement.primitiveIds, base.inventory, after.inventory);
-  const landing = landingCheck(run, placement);
+  const landing = landingCheck(run, placement, reply);
   const readBack = {
     mapped: check.mapped,
     unmapped: check.unmapped,
@@ -1089,7 +1162,12 @@ async function verifyCircuit(
     ]);
   }
   if (check.stale.length > 0) {
-    const reason = `RETURNED_ID_NOT_FRESH: ${check.stale.join(', ')} existed before the placement; only the fresh returned ids are deleted.`;
+    const stale = `RETURNED_ID_NOT_FRESH: ${check.stale.join(', ')} existed before the placement`;
+    // Compensation needs proven landing ownership: an unchecked landing deletes nothing.
+    if (landing.warning) {
+      return unknown([`${stale}; nothing was deleted.`, `OWNERSHIP_UNPROVEN: ${landing.warning}`]);
+    }
+    const reason = `${stale}; only the fresh returned ids are deleted.`;
     return compensateCircuit(run, base, check.mapped, reason, extras);
   }
   run.frame.warnings.push(GROUP_UNVERIFIED, ...(landing.warning ? [landing.warning] : []));
@@ -1135,7 +1213,7 @@ async function applyCircuit(run: Run, base: InventorySnapshot): Promise<PlaceCbb
     const message = `NATIVE_RESULT_INVALID: ${CIRCUIT_METHOD} returned no complete circuit result; the outcome is unknown.`;
     return probeAll(run, base, [message], false);
   }
-  return verifyCircuit(run, base, parsed.placement);
+  return verifyCircuit(run, base, parsed);
 }
 
 // ── schematic_page ──────────────────────────────────────────────────────────
@@ -1195,7 +1273,7 @@ function pcbThrownInGroup(
   return probeAll(run, base, [describeError(error, path)], false);
 }
 
-async function placePcbInGroup(run: Run, base: InventorySnapshot): Promise<PlaceCbbOutput> {
+async function placePcb(run: Run, base: InventorySnapshot): Promise<PlaceCbbOutput> {
   const step = planStep(run);
   let reply: unknown;
   try {
@@ -1214,6 +1292,42 @@ async function placePcbInGroup(run: Run, base: InventorySnapshot): Promise<Place
     return probeAll(run, base, [message], true);
   }
   return acknowledged(run, base, 'placeCbbPcb', PCB_UNOWNED);
+}
+
+/**
+ * An unknown returned outcome (e.g. native false but new geometry appeared) is settled as
+ * ambiguous: the group runner neither commits nor rolls back its own group, marks a joined
+ * group dangling, or leaves an ungrouped-write marker. Unattributed candidates are never
+ * deleted.
+ */
+async function placePcbInGroup(
+  run: Run,
+  base: InventorySnapshot,
+  handle: PcbCommandGroupHandle,
+): Promise<PlaceCbbOutput> {
+  const out = await placePcb(run, base);
+  if (out.writeOutcome === 'unknown') {
+    handle.markAmbiguous(`placeCbbPcb outcome unknown: ${out.errors[0] ?? 'no detail'}`);
+  }
+  return out;
+}
+
+/** Report an ambiguous settlement: the dangling record the next PCB write will be refused on. */
+function settledAmbiguous(grouped: PcbCommandGroupRun<PlaceCbbOutput>): PlaceCbbOutput {
+  const info = { ...groupInfo(grouped), dangling: grouped.ambiguous?.dangling === true };
+  const hint = grouped.mechanism === 'none' ? UNGROUPED_DANGLING_HINT : DANGLING_GROUP_HINT;
+  const state =
+    grouped.mechanism === 'command-group'
+      ? `command group ${grouped.groupId ?? 'unknown'} was neither committed nor rolled back`
+      : 'the PCB was marked';
+  return {
+    ...grouped.result,
+    commandGroup: info,
+    errors: [
+      ...grouped.result.errors,
+      `COMMAND_GROUP_DANGLING: the placement outcome is unknown, so ${state} and left dangling. ${hint}`,
+    ],
+  };
 }
 
 function groupInfo(run: Pick<PcbCommandGroupRun<unknown>, 'mechanism' | 'groupId'>) {
@@ -1272,11 +1386,12 @@ async function applyPcb(run: Run, base: InventorySnapshot): Promise<PlaceCbbOutp
         ...(run.project !== undefined ? { expectedProjectUuid: run.project } : {}),
         timeoutMs: READ_TIMEOUT_MS,
       },
-      () => placePcbInGroup(run, base),
+      (handle) => placePcbInGroup(run, base, handle),
     );
   } catch (error) {
     return pcbGroupFailure(run, error);
   }
+  if (grouped.ambiguous) return settledAmbiguous(grouped);
   return { ...grouped.result, commandGroup: groupInfo(grouped) };
 }
 
@@ -1371,12 +1486,19 @@ async function pin(
 ): Promise<Run | PlaceCbbOutput> {
   let pinned: PinnedTargetDocument;
   try {
-    pinned = await pinTargetDocument(ctx, frame.input, kind);
+    // An explicit pin keeps its project identity too (review R6 #19).
+    pinned = await pinTargetDocument(ctx, frame.input, kind, { resolveProject: true });
   } catch (error) {
     return refuse(frame, [describeError(error, 'target document pin')]);
   }
   frame.pin = pinned;
-  const project = frame.input.expectedProjectUuid ?? pinned.projectUuid;
+  const wanted = frame.input.expectedProjectUuid;
+  if (wanted !== undefined && pinned.projectUuid !== undefined && wanted !== pinned.projectUuid) {
+    return refuse(frame, [
+      `TARGET_PROJECT_MISMATCH: the pinned document belongs to project ${pinned.projectUuid}, not ${wanted}. No write attempted.`,
+    ]);
+  }
+  const project = wanted ?? pinned.projectUuid;
   const opts = pinnedNativeOptions(
     pinned,
     project !== undefined ? { expectedProjectUuid: project } : {},

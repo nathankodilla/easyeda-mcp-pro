@@ -219,10 +219,24 @@ export interface CloseReservation {
  * Atomically (no await) reserve a commit/rollback of groupId. While held, the record carries
  * `closing`; joins, forgets, begins and other closes on this PCB are refused. Every completion
  * transition is conditional on this reservation (record identity) and so on the original group
- * id. Returns undefined when a begin or another close is in flight, when a different open
- * group is tracked, or while a writer that joined this group is still running.
+ * id. Returns undefined when a begin, another close or a history operation is in flight, when a
+ * different open group is tracked, while a writer that joined this group is still running,
+ * while any ungrouped PCB writer is outstanding (its unknown outcome must be able to leave a
+ * marker that no close completion can erase; review R6 #5), or when the record is an
+ * ungrouped-write marker (no native group to close).
  * With no record, a placeholder is tracked for the duration of the close.
  */
+/** Whether a close must be refused now (see reserveClose). */
+function closeRefused(
+  key: string,
+  existing: TrackedCommandGroup | undefined,
+  groupId: string,
+): boolean {
+  if ((ungroupedWriters.get(key) ?? 0) > 0 || existing?.owner === 'ungrouped-write') return true;
+  if (existing?.closing || isBeginInFlight(existing)) return true;
+  return existing?.state === 'open' && existing.groupId !== groupId;
+}
+
 export function reserveClose(
   pcbUuid: string,
   action: 'commit' | 'rollback',
@@ -231,8 +245,7 @@ export function reserveClose(
 ): CloseReservation | undefined {
   const key = scopedKey(pcbUuid);
   const existing = groups.get(key);
-  if (existing?.closing || isBeginInFlight(existing)) return undefined;
-  if (existing?.state === 'open' && existing.groupId !== groupId) return undefined;
+  if (closeRefused(key, existing, groupId)) return undefined;
   if (activeWriterCount(pcbUuid, existing?.groupId ?? groupId) > 0) return undefined;
   const record: TrackedCommandGroup = existing
     ? { ...existing, groupId: existing.groupId ?? groupId, closing: action }
@@ -272,13 +285,21 @@ export const UNGROUPED_DANGLING_HINT =
   'easyeda_pcb_command_group action forget.';
 
 /**
- * Record (unless a record already exists) a dangling marker for an ungrouped write whose
- * outcome is unknown. Returns whether a marker is now tracked for this PCB.
+ * Record a dangling marker for an ungrouped write whose outcome is unknown. An existing
+ * dangling record already blocks every begin and write and is kept. Any other record (which
+ * admission should have made impossible) is replaced by a dangling copy: the replacement has a
+ * new identity, so no reservation holder (close, begin, history) can release or clear it
+ * afterwards. Always returns true: a marker is now tracked for this PCB.
  */
 function markUngroupedDangling(pcbUuid: string, reason: string): boolean {
   const key = scopedKey(pcbUuid);
   const existing = groups.get(key);
-  if (existing) return existing.state === 'dangling';
+  if (existing?.state === 'dangling') return true;
+  if (existing) {
+    const { closing: _closing, ...rest } = existing;
+    groups.set(key, { ...rest, state: 'dangling', danglingReason: reason });
+    return true;
+  }
   groups.set(key, {
     pcbUuid,
     name: 'ungrouped PCB write',
@@ -288,6 +309,48 @@ function markUngroupedDangling(pcbUuid: string, reason: string): boolean {
     danglingReason: reason,
   });
   return true;
+}
+
+export interface HistoryReservation {
+  /** The history call was not sent or returned true: drop the reservation, if still held. */
+  release(): void;
+  /** The outcome is unknown: leave an ungrouped-write dangling marker, if still held. */
+  dangling(reason: string): boolean;
+}
+
+/**
+ * Atomically (no await) reserve an undo/redo of the last command group (history operation).
+ * Refused (undefined) while any record is tracked or any ungrouped PCB writer is outstanding.
+ * While held, an open ungrouped-write record without a native id is tracked, so every begin,
+ * close, forget, join and PCB write on this PCB is refused until the history call settles.
+ */
+export function reserveHistory(pcbUuid: string, action: string): HistoryReservation | undefined {
+  const key = scopedKey(pcbUuid);
+  if (groups.has(key) || (ungroupedWriters.get(key) ?? 0) > 0) return undefined;
+  const record: TrackedCommandGroup = {
+    pcbUuid,
+    name: `${action} in flight`,
+    owner: 'ungrouped-write',
+    state: 'open',
+    openedAt: Date.now(),
+  };
+  groups.set(key, record);
+  const held = () => groups.get(key) === record;
+  return {
+    release() {
+      if (held()) groups.delete(key);
+    },
+    dangling(reason) {
+      if (!held()) return false;
+      groups.set(key, {
+        ...record,
+        name: `${action} (outcome unknown)`,
+        state: 'dangling',
+        danglingReason: reason,
+      });
+      return true;
+    },
+  };
 }
 
 export const DANGLING_GROUP_HINT =
@@ -343,6 +406,14 @@ export interface PcbCommandGroupHandle {
   /** Ask for rollback instead of commit after fn returns. False when this run cannot roll
    * back (mechanism 'none' / 'external-group'): use exact-id delete compensation instead. */
   requestRollback(reason: string): boolean;
+  /**
+   * fn's returned outcome is ambiguous (e.g. writeOutcome 'unknown': a write may have landed).
+   * Settled before the reservation is released, whatever the mechanism: an internal group is
+   * neither committed nor rolled back but left open and dangling (takes precedence over
+   * requestRollback), a joined external group is marked dangling, and an ungrouped run leaves
+   * an ungrouped-write dangling marker. The run reports it in `ambiguous`.
+   */
+  markAmbiguous(reason: string): void;
 }
 
 export interface PcbCommandGroupRun<T> {
@@ -352,6 +423,8 @@ export interface PcbCommandGroupRun<T> {
   rollback: RollbackStatus;
   groupId?: string;
   rollbackReason?: string;
+  /** Present when fn called handle.markAmbiguous; dangling = a dangling record is now tracked. */
+  ambiguous?: { reason: string; dangling: boolean };
 }
 
 const PRE_NATIVE_REFUSALS = new Set([
@@ -574,6 +647,7 @@ async function rollbackInternal(
 
 function makeHandle(begin: { mechanism: CommandGroupMechanism; groupId?: string }) {
   let rollbackReason: string | undefined;
+  let ambiguousReason: string | undefined;
   const handle: PcbCommandGroupHandle = {
     mechanism: begin.mechanism,
     ...(begin.groupId !== undefined ? { groupId: begin.groupId } : {}),
@@ -582,8 +656,24 @@ function makeHandle(begin: { mechanism: CommandGroupMechanism; groupId?: string 
       rollbackReason = reason;
       return true;
     },
+    markAmbiguous(reason) {
+      ambiguousReason ??= reason;
+    },
   };
-  return { handle, rollbackReason: () => rollbackReason };
+  return {
+    handle,
+    rollbackReason: () => rollbackReason,
+    ambiguousReason: () => ambiguousReason,
+  };
+}
+
+/** Settle an ambiguous returned outcome (see markAmbiguous); undefined when fn did not mark it. */
+function settleReturned(
+  reason: string | undefined,
+  settle: (reason: string) => boolean,
+): { ambiguous?: { reason: string; dangling: boolean } } {
+  if (reason === undefined) return {};
+  return { ambiguous: { reason, dangling: settle(reason) } };
 }
 
 /**
@@ -687,10 +777,13 @@ async function runInExternalGroup<T>(
   fn: (handle: PcbCommandGroupHandle) => Promise<T>,
 ): Promise<PcbCommandGroupRun<T>> {
   const writer = reserveExternalWriter(pcbUuid, groupId);
-  const { handle } = makeHandle({ mechanism: 'external-group', groupId });
+  const { handle, ambiguousReason } = makeHandle({ mechanism: 'external-group', groupId });
   try {
     const result = await fn(handle);
-    return { result, mechanism: 'external-group', rollback: 'not_needed', groupId };
+    const settled = settleReturned(ambiguousReason(), (reason) =>
+      markDanglingIfCurrent(pcbUuid, groupId, `ambiguous write inside external group: ${reason}`),
+    );
+    return { result, mechanism: 'external-group', rollback: 'not_needed', groupId, ...settled };
   } catch (err) {
     if (isBridgeTimeout(err))
       markDanglingIfCurrent(pcbUuid, groupId, `timeout inside external group: ${errorText(err)}`);
@@ -706,9 +799,13 @@ async function runUngrouped<T>(
   writer: WriterReservation,
   fn: (handle: PcbCommandGroupHandle) => Promise<T>,
 ): Promise<PcbCommandGroupRun<T>> {
-  const { handle } = makeHandle({ mechanism: 'none' });
+  const { handle, ambiguousReason } = makeHandle({ mechanism: 'none' });
   try {
-    return { result: await fn(handle), mechanism: 'none', rollback: 'not_needed' };
+    const result = await fn(handle);
+    const settled = settleReturned(ambiguousReason(), (reason) =>
+      markUngroupedDangling(pcbUuid, `ungrouped PCB write outcome unknown: ${reason}`),
+    );
+    return { result, mechanism: 'none', rollback: 'not_needed', ...settled };
   } catch (err) {
     // Same rule as a timeout inside a group: settled before the reservation is released.
     if (isBridgeTimeout(err))
@@ -792,8 +889,26 @@ async function finishGroup<T>(
   groupId: string,
   opts: PcbCommandGroupOptions,
   result: T,
-  rollbackReason: string | undefined,
+  settle: { rollbackReason?: string; ambiguousReason?: string },
 ): Promise<PcbCommandGroupRun<T>> {
+  const { rollbackReason, ambiguousReason } = settle;
+  if (ambiguousReason !== undefined) {
+    // Never commit (that would seal an unresolved partial write) and never roll back: the
+    // group's content is unknown, and a native rollback reverts whatever EasyEDA recorded since
+    // begin, which this run cannot attribute. Leave it open and dangling for the user.
+    const dangling = markDanglingIfCurrent(
+      opts.pcbUuid,
+      groupId,
+      `ambiguous write inside command group: ${ambiguousReason}`,
+    );
+    return {
+      result,
+      mechanism: 'command-group',
+      rollback: 'not_needed',
+      groupId,
+      ambiguous: { reason: ambiguousReason, dangling },
+    };
+  }
   if (rollbackReason !== undefined) {
     const rolled = await rollbackInternal(ctx, groupId, opts);
     return { result, mechanism: 'command-group', rollback: rolled.status, groupId, rollbackReason };
@@ -825,6 +940,8 @@ async function finishGroup<T>(
  * - fn throws → rollbackCommandGroup (native false → COMMAND_GROUP_ROLLBACK_FAILED);
  *   fn timeout → group left open and dangling, never rolled back.
  * - handle.requestRollback(reason) → rollback instead of commit; returns rollback status.
+ * - handle.markAmbiguous(reason) → no commit, no rollback: the group (internal or external) is
+ *   left dangling, or an ungrouped run leaves an ungrouped-write marker; see `ambiguous`.
  */
 export async function runInPcbCommandGroup<T>(
   ctx: ToolContext,
@@ -838,12 +955,17 @@ export async function runInPcbCommandGroup<T>(
   if (tracked?.groupId !== undefined) return runInExternalGroup(opts.pcbUuid, tracked.groupId, fn);
   const begin = await beginReserved(ctx, name, opts);
   if (begin.mechanism === 'none') return runUngrouped(opts.pcbUuid, begin.writer, fn);
-  const { handle, rollbackReason } = makeHandle(begin);
+  const { handle, rollbackReason, ambiguousReason } = makeHandle(begin);
   let result: T;
   try {
     result = await fn(handle);
   } catch (err) {
     return failInsideGroup(ctx, begin.groupId, opts, err);
   }
-  return finishGroup(ctx, begin.groupId, opts, result, rollbackReason());
+  const rollback = rollbackReason();
+  const ambiguous = ambiguousReason();
+  return finishGroup(ctx, begin.groupId, opts, result, {
+    ...(rollback !== undefined ? { rollbackReason: rollback } : {}),
+    ...(ambiguous !== undefined ? { ambiguousReason: ambiguous } : {}),
+  });
 }

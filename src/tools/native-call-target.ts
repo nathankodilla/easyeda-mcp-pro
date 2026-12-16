@@ -88,21 +88,69 @@ async function readFocusedDocument(ctx: ToolContext): Promise<Record<string, unk
   return focused;
 }
 
+export interface PinTargetOptions {
+  /**
+   * Also resolve the owning project for an explicit (input) pin: the focused document is read
+   * once and must be the pinned document, and its parentProjectUuid is kept. Without it an
+   * explicit pin carries no project identity (review R6 #19).
+   */
+  resolveProject?: boolean;
+}
+
+function projectOf(focused: Record<string, unknown>): string | undefined {
+  const project = focused.parentProjectUuid;
+  return typeof project === 'string' && project.trim() !== '' ? project : undefined;
+}
+
+/** Explicit pin with resolveProject: the focused document must be exactly the pinned one. */
+async function resolveExplicitPin(
+  ctx: ToolContext,
+  expected: string,
+  kind: PinnedDocumentKind,
+): Promise<PinnedTargetDocument> {
+  const documentType = DOCUMENT_TYPE_BY_KIND[kind];
+  const focused = await readFocusedDocument(ctx);
+  if (focused.uuid !== expected || focused.documentType !== documentType) {
+    throw new TargetDocumentError(
+      'TARGET_DOCUMENT_MISMATCH',
+      `The focused document is not the pinned ${kind === 'pcb' ? 'PCB' : 'schematic page'} ${expected}. Focus the target document. No write attempted.`,
+      {
+        expectedUuid: expected,
+        focusedUuid: focused.uuid,
+        focusedDocumentType: focused.documentType,
+      },
+    );
+  }
+  const projectUuid = projectOf(focused);
+  return {
+    uuid: expected,
+    documentType,
+    source: 'input',
+    ...(projectUuid !== undefined ? { projectUuid } : {}),
+  };
+}
+
 /**
  * Resolve the document a write must target. With input.expectedPcbUuid /
  * input.expectedSchematicPageUuid (kind-specific) it is returned as-is (the extension
- * verifies it on every call). Otherwise DMT_SelectControl.getCurrentDocumentInfo is read
- * once and must report documentType 3 (pcb) or 1 (schematic page).
+ * verifies it on every call), or, with options.resolveProject, checked against the focused
+ * document once so its project identity is kept. Otherwise
+ * DMT_SelectControl.getCurrentDocumentInfo is read once and must report documentType 3 (pcb)
+ * or 1 (schematic page).
  * Throws TargetDocumentError (TARGET_DOCUMENT_MISMATCH | NO_FOCUSED_DOCUMENT).
  */
 export async function pinTargetDocument(
   ctx: ToolContext,
   input: unknown,
   kind: PinnedDocumentKind,
+  options: PinTargetOptions = {},
 ): Promise<PinnedTargetDocument> {
   const documentType = DOCUMENT_TYPE_BY_KIND[kind];
   const expected = expectedFromInput(input, kind);
-  if (expected !== undefined) return { uuid: expected, documentType, source: 'input' };
+  if (expected !== undefined) {
+    if (options.resolveProject === true) return resolveExplicitPin(ctx, expected, kind);
+    return { uuid: expected, documentType, source: 'input' };
+  }
   const focused = await readFocusedDocument(ctx);
   if (focused.documentType !== documentType) {
     throw new TargetDocumentError(
@@ -111,10 +159,7 @@ export async function pinTargetDocument(
       { expectedDocumentType: documentType, focusedDocumentType: focused.documentType },
     );
   }
-  const projectUuid =
-    typeof focused.parentProjectUuid === 'string' && focused.parentProjectUuid.trim() !== ''
-      ? focused.parentProjectUuid
-      : undefined;
+  const projectUuid = projectOf(focused);
   return {
     uuid: focused.uuid as string,
     documentType,
