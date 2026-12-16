@@ -20,6 +20,7 @@ import {
   polygonSourceOf,
   preflightPadPair,
   PRIMITIVE_PROPERTY_SCHEMAS,
+  isNullableField,
   requestedStateEqual,
   restoreProperties,
   stateKey,
@@ -163,17 +164,23 @@ describe('pad tuples', () => {
   });
 
   it('restores a one-contour nested before-state flat and refuses a multi-contour one', () => {
-    const one = restoreProperties(['complexPolygon'], {
-      ComplexPolygon: { complexPolygon: [['R', 0, 0, 1, 1, 0, 0]] },
-    });
-    const many = restoreProperties(['complexPolygon'], {
-      ComplexPolygon: {
-        complexPolygon: [
-          ['R', 0, 0, 1, 1, 0, 0],
-          ['R', 5, 5, 1, 1, 0, 0],
-        ],
+    const one = restoreProperties(
+      ['complexPolygon'],
+      { ComplexPolygon: { complexPolygon: [['R', 0, 0, 1, 1, 0, 0]] } },
+      'region',
+    );
+    const many = restoreProperties(
+      ['complexPolygon'],
+      {
+        ComplexPolygon: {
+          complexPolygon: [
+            ['R', 0, 0, 1, 1, 0, 0],
+            ['R', 5, 5, 1, 1, 0, 0],
+          ],
+        },
       },
-    });
+      'region',
+    );
     expect(one).toEqual({
       properties: { complexPolygon: { $polygon: ['R', 0, 0, 1, 1, 0, 0] } },
       missing: [],
@@ -201,24 +208,32 @@ describe('read-back comparison', () => {
       LineWidth: 10,
       ComplexPolygon: { polygon: ['R', 0, 0, 5, 5, 0, 0] },
     };
-    expect(fieldVerdict('startX', 5, before, { StartX: 5 })).toBe('match');
-    expect(fieldVerdict('startX', 5, before, { StartX: 0 })).toBe('unchanged');
-    expect(fieldVerdict('startX', 5, before, { StartX: 7 })).toBe('mismatch');
+    expect(fieldVerdict('startX', 5, before, { StartX: 5 }, 'line')).toBe('match');
+    expect(fieldVerdict('startX', 5, before, { StartX: 0 }, 'line')).toBe('unchanged');
+    expect(fieldVerdict('startX', 5, before, { StartX: 7 }, 'line')).toBe('mismatch');
     const polygon = { $polygon: ['R', 0, 0, 10, 10, 0, 0] };
     expect(
-      fieldVerdict('complexPolygon', polygon, before, {
-        ComplexPolygon: { complexPolygon: [['R', 0, 0, 10, 10, 0, 0]] },
-      }),
+      fieldVerdict(
+        'complexPolygon',
+        polygon,
+        before,
+        { ComplexPolygon: { complexPolygon: [['R', 0, 0, 10, 10, 0, 0]] } },
+        'region',
+      ),
     ).toBe('match');
     expect(
-      fieldVerdict('complexPolygon', polygon, before, {
-        ComplexPolygon: { polygon: [0, 0, 'L', 10, 0, 10, 10, 0, 10] },
-      }),
+      fieldVerdict(
+        'complexPolygon',
+        polygon,
+        before,
+        { ComplexPolygon: { polygon: [0, 0, 'L', 10, 0, 10, 10, 0, 10] } },
+        'region',
+      ),
     ).toBe('unverifiable');
-    expect(fieldVerdict('complexPolygon', polygon, before, before)).toBe('unchanged');
-    expect(fieldVerdict('complexPolygon', polygon, before, { ComplexPolygon: '[MaxDepth]' })).toBe(
-      'unverifiable',
-    );
+    expect(fieldVerdict('complexPolygon', polygon, before, before, 'region')).toBe('unchanged');
+    expect(
+      fieldVerdict('complexPolygon', polygon, before, { ComplexPolygon: '[MaxDepth]' }, 'region'),
+    ).toBe('unverifiable');
   });
 
   it('summarises a comparison and checks post equals pre', () => {
@@ -229,28 +244,31 @@ describe('read-back comparison', () => {
         StartX: 5,
         LineWidth: 10,
       },
+      'line',
     );
     expect(result.mismatches).toEqual(['lineWidth']);
-    expect(requestedStateEqual(['startX'], { StartX: 1 }, { StartX: 1.001 })).toBe(true);
-    expect(requestedStateEqual(['net'], { Net: null }, { Net: '' })).toBe(true);
+    expect(requestedStateEqual(['startX'], { StartX: 1 }, { StartX: 1.001 }, 'line')).toBe(true);
+    expect(requestedStateEqual(['net'], { Net: null }, { Net: '' }, 'pad')).toBe(true);
     expect(stateKey('designRuleBlindViaName')).toBe('DesignRuleBlindViaName');
     expect(polygonSourceOf({ __class: 'x' })).toBeUndefined();
   });
 
   it('builds restore properties from the snapshot and reports what it cannot restore', () => {
-    const restored = restoreProperties(['net', 'designator', 'complexPolygon', 'pad', 'x'], {
-      Net: null,
-      Designator: null,
-      ComplexPolygon: { polygon: ['R', 0, 0, 1, 1, 0, 0] },
-      Pad: null,
-      X: 'ERROR: boom',
-    });
-    expect(restored.properties).toEqual({
-      net: '',
-      designator: null,
-      complexPolygon: { $polygon: ['R', 0, 0, 1, 1, 0, 0] },
-    });
-    expect(restored.missing).toEqual(['pad', 'x']);
+    const pad = restoreProperties(
+      ['net', 'hole', 'pad', 'x'],
+      { Net: null, Hole: null, Pad: null, X: 'ERROR: boom' },
+      'pad',
+    );
+    expect(pad.properties).toEqual({ net: '', hole: null });
+    expect(pad.missing).toEqual(['pad', 'x']);
+    const comp = restoreProperties(['designator'], { Designator: null }, 'component');
+    expect(comp).toEqual({ properties: { designator: null }, missing: [] });
+    const fill = restoreProperties(
+      ['complexPolygon'],
+      { ComplexPolygon: { polygon: ['R', 0, 0, 1, 1, 0, 0] } },
+      'fill',
+    );
+    expect(fill.properties).toEqual({ complexPolygon: { $polygon: ['R', 0, 0, 1, 1, 0, 0] } });
   });
 });
 
@@ -354,31 +372,87 @@ describe('pad-pair groups', () => {
 
 describe('unobservable values never prove equality (review R6 #17)', () => {
   it('requires every requested field to be observable in both snapshots', () => {
-    expect(requestedStateEqual(['lineWidth'], {}, {})).toBe(false);
-    expect(requestedStateEqual(['lineWidth'], { LineWidth: null }, { LineWidth: null })).toBe(
-      false,
-    );
+    expect(requestedStateEqual(['lineWidth'], {}, {}, 'line')).toBe(false);
     expect(
-      requestedStateEqual(['lineWidth'], { LineWidth: 'ERROR: x' }, { LineWidth: 'ERROR: x' }),
+      requestedStateEqual(['lineWidth'], { LineWidth: null }, { LineWidth: null }, 'line'),
     ).toBe(false);
-    expect(requestedStateEqual(['lineWidth'], { LineWidth: 10 }, { LineWidth: 10 })).toBe(true);
+    expect(
+      requestedStateEqual(
+        ['lineWidth'],
+        { LineWidth: 'ERROR: x' },
+        { LineWidth: 'ERROR: x' },
+        'line',
+      ),
+    ).toBe(false);
+    expect(requestedStateEqual(['lineWidth'], { LineWidth: 10 }, { LineWidth: 10 }, 'line')).toBe(
+      true,
+    );
     // A legitimately nullable field may read back null.
     expect(
-      requestedStateEqual(['manufacturer'], { Manufacturer: null }, { Manufacturer: null }),
+      requestedStateEqual(
+        ['manufacturer'],
+        { Manufacturer: null },
+        { Manufacturer: null },
+        'component',
+      ),
     ).toBe(true);
   });
 
   it('grades a hidden or failed read-back field unverifiable, not unchanged or matched', () => {
-    expect(fieldVerdict('lineWidth', 12, {}, {})).toBe('unverifiable');
-    expect(fieldVerdict('lineWidth', 12, { LineWidth: 10 }, { LineWidth: 'ERROR: x' })).toBe(
+    expect(fieldVerdict('lineWidth', 12, {}, {}, 'line')).toBe('unverifiable');
+    expect(
+      fieldVerdict('lineWidth', 12, { LineWidth: 10 }, { LineWidth: 'ERROR: x' }, 'line'),
+    ).toBe('unverifiable');
+    expect(fieldVerdict('manufacturer', null, { Manufacturer: 'A' }, {}, 'component')).toBe(
       'unverifiable',
     );
-    expect(fieldVerdict('manufacturer', null, { Manufacturer: 'A' }, {})).toBe('unverifiable');
   });
 
   it('never restores from a truncated before value', () => {
-    expect(restoreProperties(['lineWidth'], { LineWidth: '[Circular]' }).missing).toEqual([
+    expect(restoreProperties(['lineWidth'], { LineWidth: '[Circular]' }, 'line').missing).toEqual([
       'lineWidth',
     ]);
+  });
+});
+
+describe('nullability is per primitive class, never universal (review R7 #11)', () => {
+  it('treats a null net as unobservable on classes whose getter returns string', () => {
+    for (const kind of ['line', 'arc', 'via', 'pour', 'polyline'] as const) {
+      expect(isNullableField(kind, 'net')).toBe(false);
+      expect(requestedStateEqual(['net'], { Net: null }, { Net: null }, kind)).toBe(false);
+      expect(fieldVerdict('net', 'GND', { Net: null }, { Net: null }, kind)).toBe('unverifiable');
+    }
+    expect(isNullableField('pour', 'pourName')).toBe(false);
+    expect(requestedStateEqual(['pourName'], { PourName: null }, { PourName: null }, 'pour')).toBe(
+      false,
+    );
+  });
+
+  it('accepts a null net or name where the d.ts getter is declared nullable', () => {
+    expect(isNullableField('pad', 'net')).toBe(true);
+    expect(isNullableField('fill', 'net')).toBe(true);
+    expect(isNullableField('region', 'regionName')).toBe(true);
+    expect(requestedStateEqual(['net'], { Net: null }, { Net: null }, 'fill')).toBe(true);
+    // Component text fields are nullable on components only.
+    expect(isNullableField('via', 'designator')).toBe(false);
+  });
+
+  it('never manufactures a restore value from a missing or unobservable before value', () => {
+    // An unreadable line net (null from a string getter) must not become net ''.
+    const line = restoreProperties(['net', 'lineWidth'], { Net: null, LineWidth: 10 }, 'line');
+    expect(line.properties).toEqual({ lineWidth: 10 });
+    expect(line.missing).toEqual(['net']);
+    // A field absent from the snapshot (no getter) is never restored, even when nullable.
+    const comp = restoreProperties(['designator', 'name'], { Name: 'R' }, 'component');
+    expect(comp).toEqual({ properties: { name: 'R' }, missing: ['designator'] });
+    const pad = restoreProperties(['net'], {}, 'pad');
+    expect(pad).toEqual({ properties: {}, missing: ['net'] });
+    expect(restoreProperties(['pourName'], { PourName: null }, 'pour').missing).toEqual([
+      'pourName',
+    ]);
+    // An observed nullable "no value" is put back with the documented clear.
+    expect(restoreProperties(['regionName'], { RegionName: null }, 'region').properties).toEqual({
+      regionName: '',
+    });
   });
 });

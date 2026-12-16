@@ -684,3 +684,54 @@ describe('ungrouped writers block closes and history (R6 #5)', () => {
     });
   });
 });
+
+describe('ordinary exceptions after a possible dispatch (R7 #12)', () => {
+  const apiError = () => coded('native write failed', 'EASYEDA_API_ERROR');
+
+  it('marks a joined external group dangling for a non-timeout error before release', async () => {
+    recordBegin(PCB, 'ext', 'user batch', 'external');
+    const { ctx } = fakeContext({});
+    const err = apiError();
+    await expect(
+      runInPcbCommandGroup(ctx, 'x', OPTS, async () => {
+        throw err;
+      }),
+    ).rejects.toBe(err);
+    expect(getOpenGroup(PCB)).toMatchObject({
+      groupId: 'ext',
+      state: 'dangling',
+      danglingReason: expect.stringContaining('possibly dispatched'),
+    });
+  });
+
+  it('leaves an ungrouped-write marker for a non-timeout error without a group API', async () => {
+    const { ctx } = fakeContext({});
+    await expect(
+      runInPcbCommandGroup(ctx, 'x', OPTS, async () => {
+        throw apiError();
+      }),
+    ).rejects.toThrow('native write failed');
+    expect(ungroupedWriterCount(PCB)).toBe(0);
+    expect(getOpenGroup(PCB)).toMatchObject({ owner: 'ungrouped-write', state: 'dangling' });
+  });
+
+  it('settles nothing when the thrown error proves the write was never sent', async () => {
+    recordBegin(PCB, 'ext', 'user batch', 'external');
+    const { ctx } = fakeContext({});
+    const notSent = coded('Bridge not connected', 'BRIDGE_NOT_CONNECTED');
+    await expect(
+      runInPcbCommandGroup(ctx, 'x', OPTS, async () => {
+        throw notSent;
+      }),
+    ).rejects.toBe(notSent);
+    expect(getOpenGroup(PCB)).toMatchObject({ groupId: 'ext', state: 'open' });
+
+    resetPcbCommandGroupsForTests();
+    await expect(
+      runInPcbCommandGroup(ctx, 'x', OPTS, async () => {
+        throw notSent;
+      }),
+    ).rejects.toBe(notSent);
+    expect(getOpenGroup(PCB)).toBeUndefined();
+  });
+});

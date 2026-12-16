@@ -376,7 +376,14 @@ function groupOptions(pin: PinnedPcb) {
 
 /** Post-state probe used after errors and rollbacks: one read, never a retry. */
 interface Probe {
-  read(): Promise<{ unchanged?: boolean; readBack: unknown; error?: string; timeout?: unknown }>;
+  read(): Promise<ProbeResult>;
+}
+
+interface ProbeResult {
+  unchanged?: boolean;
+  readBack: unknown;
+  error?: string;
+  timeout?: unknown;
 }
 
 interface WriteStage {
@@ -482,7 +489,16 @@ async function probedFailure(
   rollback: RollbackStatus | undefined,
   extras: OutputExtras,
 ): Promise<PcbEditOutput> {
-  const probed = await probe.read();
+  return probedOutput(await probe.read(), message, mayClaimNotApplied, rollback, extras);
+}
+
+function probedOutput(
+  probed: ProbeResult,
+  message: string,
+  mayClaimNotApplied: boolean,
+  rollback: RollbackStatus | undefined,
+  extras: OutputExtras,
+): PcbEditOutput {
   const unchanged = probed.unchanged === true;
   const errors = [message, ...(probed.error ? [probed.error] : [])];
   const effectiveRollback = rollback === 'compensated' && !unchanged ? 'partial' : rollback;
@@ -539,6 +555,49 @@ function settleEditAdmission(
   if (!admission.settleAmbiguous(`${what} outcome unknown`)) return withGroup;
   const hint = ungrouped ? UNGROUPED_DANGLING_HINT : DANGLING_GROUP_HINT;
   return { ...withGroup, errors: [...out.errors, `COMMAND_GROUP_DANGLING: ${hint}`] };
+}
+
+/**
+ * A write that may have been dispatched threw a non-timeout error (e.g. EASYEDA_API_ERROR after
+ * the native call ran). In a joined external group or an ungrouped run nothing can roll it
+ * back, so the one diagnostic read happens INSIDE the reserved callback and the verdict is
+ * settled (markAmbiguous unless the read proves the pre-state) before the runner releases the
+ * reservation (review R7 #12). Inside this run's own command group, and for a timeout (no
+ * further read), the error is rethrown: the runner rolls the group back or leaves it dangling.
+ */
+interface ThrownWrite {
+  status: 'threw';
+  message: string;
+  probed: ProbeResult;
+}
+
+async function settleThrownWrite(
+  err: unknown,
+  handle: PcbCommandGroupHandle,
+  probe: Probe,
+  where: string,
+): Promise<ThrownWrite> {
+  if (handle.mechanism === 'command-group' || isBridgeTimeout(err)) throw err;
+  const probed = await probe.read();
+  if (probed.timeout !== undefined) {
+    throw new StageTimeoutError(
+      `${where} diagnostic read-back`,
+      probed.timeout,
+      handleGroup(handle),
+    );
+  }
+  return { status: 'threw', message: describeEditError(err, where), probed };
+}
+
+/** Why a thrown write leaves the run ambiguous: anything short of a proven pre-state. */
+function thrownAmbiguity(result: ThrownWrite): string | undefined {
+  return result.probed.unchanged === true
+    ? undefined
+    : `write threw after dispatch and the read-back does not prove the pre-state: ${result.message}`;
+}
+
+function thrownWriteOutput(result: ThrownWrite, extras: OutputExtras): PcbEditOutput {
+  return probedOutput(result.probed, result.message, true, undefined, extras);
 }
 
 /**
@@ -610,6 +669,7 @@ type ModifyInput = z.infer<typeof pcbModifyPrimitiveInputSchema>;
 interface ModifyContext {
   ctx: ToolContext;
   pin: PinnedPcb;
+  kind: PrimitiveEditKind;
   cls: string;
   id: string;
   nativeProps: Record<string, unknown>;
@@ -627,6 +687,7 @@ interface RestoreOutcome {
 
 type ModifyResult =
   | { status: 'not_sent'; error: unknown }
+  | ThrownWrite
   | { status: 'not_applied'; after: Record<string, unknown> }
   | { status: 'applied'; after: Record<string, unknown>; comparison: EditComparison }
   | { status: 'unacknowledged'; after: Record<string, unknown>; comparison: EditComparison }
@@ -668,9 +729,13 @@ function modifyProbe(mc: ModifyContext): Probe {
     async read() {
       const read = await readState(mc.ctx, mc.cls, mc.id, mc.pin.opts);
       if (!read.state)
-        return { readBack: { before: pickRequestedState(mc.keys, mc.before) }, error: read.error };
+        return {
+          readBack: { before: pickRequestedState(mc.keys, mc.before) },
+          error: read.error,
+          ...(read.timeout !== undefined ? { timeout: read.timeout } : {}),
+        };
       return {
-        unchanged: requestedStateEqual(mc.keys, mc.before, read.state),
+        unchanged: requestedStateEqual(mc.keys, mc.before, read.state, mc.kind),
         readBack: {
           before: pickRequestedState(mc.keys, mc.before),
           after: pickRequestedState(mc.keys, read.state),
@@ -685,10 +750,18 @@ async function restoreSnapshot(
   mechanism: CommandGroupMechanism,
   groupId: string | undefined,
 ): Promise<RestoreOutcome> {
-  const { properties, missing } = restoreProperties(mc.keys, mc.before);
-  const errors = missing.length
-    ? [`RESTORE_INCOMPLETE: no restorable before value for ${missing.join(', ')}.`]
-    : [];
+  const { properties, missing } = restoreProperties(mc.keys, mc.before, mc.kind);
+  if (missing.length > 0) {
+    // Never compensate from a manufactured value: a partial restore could still clear a net
+    // or name the snapshot never observed (R7 #11). Nothing is sent; the outcome is unknown.
+    return {
+      rollback: 'failed',
+      errors: [
+        `RESTORE_SKIPPED: no observable before value for ${missing.join(', ')}; the snapshot was not restored.`,
+      ],
+    };
+  }
+  const errors: string[] = [];
   const group = { mechanism, ...(groupId !== undefined ? { groupId } : {}) };
   try {
     await callNative(mc.ctx, `${mc.cls}.modify`, [mc.id, properties], mc.pin.opts);
@@ -704,11 +777,11 @@ async function restoreSnapshot(
       rollback: 'failed',
       errors: [...errors, `RESTORE_READ_BACK_FAILED: ${read.error ?? ''}`],
     };
-  const restored = requestedStateEqual(mc.keys, mc.before, read.state);
+  const restored = requestedStateEqual(mc.keys, mc.before, read.state, mc.kind);
   if (!restored)
     errors.push('RESTORE_MISMATCH: read-back after restore differs from the snapshot.');
   return {
-    rollback: restored && missing.length === 0 ? 'compensated' : 'partial',
+    rollback: restored ? 'compensated' : 'partial',
     errors,
     after: read.state,
   };
@@ -726,14 +799,17 @@ async function undoModify(
   return { status: 'mismatch', reason, after, comparison, restore };
 }
 
-async function sendModify(mc: ModifyContext): Promise<{ reply: unknown } | { error: unknown }> {
+/** reply; error = provably not sent; thrown = may have been dispatched (see settleThrownWrite). */
+async function sendModify(
+  mc: ModifyContext,
+): Promise<{ reply: unknown } | { error: unknown } | { thrown: unknown }> {
   try {
     mc.stage.writeSent = true;
     return {
       reply: await callNative(mc.ctx, `${mc.cls}.modify`, [mc.id, mc.nativeProps], mc.pin.opts),
     };
   } catch (err) {
-    if (!writeNotSent(err)) throw err;
+    if (!writeNotSent(err)) return { thrown: err };
     mc.stage.writeSent = false;
     return { error: err };
   }
@@ -745,6 +821,7 @@ async function modifyInGroup(
 ): Promise<ModifyResult> {
   const sent = await sendModify(mc);
   if ('error' in sent) return { status: 'not_sent', error: sent.error };
+  if ('thrown' in sent) return settleThrownWrite(sent.thrown, handle, modifyProbe(mc), 'modify');
   const reply = modifyAck(sent.reply, mc.id);
   const ack = reply.kind === 'requested';
   const read = await readState(mc.ctx, mc.cls, mc.id, mc.pin.opts);
@@ -752,13 +829,13 @@ async function modifyInGroup(
   if (!read.state)
     return { status: 'unverified', acknowledged: ack, error: read.error ?? 'read-back failed' };
   if (reply.kind === 'other') {
-    const comparison = compareEdit(mc.nativeProps, mc.before, read.state);
+    const comparison = compareEdit(mc.nativeProps, mc.before, read.state, mc.kind);
     return { status: 'misidentified', returned: reply.returned, after: read.state, comparison };
   }
-  if (!ack && requestedStateEqual(mc.keys, mc.before, read.state)) {
+  if (!ack && requestedStateEqual(mc.keys, mc.before, read.state, mc.kind)) {
     return { status: 'not_applied', after: read.state };
   }
-  const comparison = compareEdit(mc.nativeProps, mc.before, read.state);
+  const comparison = compareEdit(mc.nativeProps, mc.before, read.state, mc.kind);
   if (comparison.mismatches.length === 0) {
     return { status: ack ? 'applied' : 'unacknowledged', after: read.state, comparison };
   }
@@ -796,6 +873,7 @@ const MODIFY_FINALIZERS: Record<ModifyResult['status'], ModifyFinalizer> = {
       [describeEditError((run.result as { error: unknown }).error, 'modify')],
       extras,
     ),
+  threw: (_mc, run, extras) => thrownWriteOutput(run.result as ThrownWrite, extras),
   not_applied: (mc, run, extras) =>
     editOutput(
       {
@@ -930,6 +1008,8 @@ async function applyModify(mc: ModifyContext): Promise<PcbEditOutput> {
  */
 function modifyAmbiguity(result: ModifyResult): string | undefined {
   switch (result.status) {
+    case 'threw':
+      return thrownAmbiguity(result);
     case 'unacknowledged':
     case 'unattributed':
     case 'misidentified':
@@ -1022,6 +1102,7 @@ async function handleModifyPrimitive(ctx: ToolContext, raw: unknown): Promise<Pc
   return applyModify({
     ctx,
     pin,
+    kind: input.primitive.kind,
     cls,
     id,
     nativeProps,
@@ -1037,6 +1118,7 @@ async function handleModifyPrimitive(ctx: ToolContext, raw: unknown): Promise<Pc
 interface CreateContext {
   ctx: ToolContext;
   pin: PinnedPcb;
+  kind: PrimitiveEditKind;
   cls: string;
   args: unknown[];
   /** Modify-option-style keys with native values to compare on read-back. */
@@ -1048,6 +1130,7 @@ interface CreateContext {
 
 type CreateResult =
   | { status: 'not_sent'; error: unknown }
+  | ThrownWrite
   | { status: 'created'; id: string; after: Record<string, unknown>; comparison: EditComparison }
   | { status: 'unverified'; id: string; error: string }
   | { status: 'not_created' }
@@ -1178,7 +1261,7 @@ async function createInGroup(
     cc.stage.writeSent = true;
     reply = await callNative(cc.ctx, `${cc.cls}.create`, cc.args, cc.pin.opts);
   } catch (err) {
-    if (!writeNotSent(err)) throw err;
+    if (!writeNotSent(err)) return settleThrownWrite(err, handle, createProbe(cc), 'create');
     cc.stage.writeSent = false;
     return { status: 'not_sent', error: err };
   }
@@ -1188,7 +1271,7 @@ async function createInGroup(
   const read = await readState(cc.ctx, cc.cls, id, cc.pin.opts);
   stopOnTimeout(read, `${cc.cls}.get read-back`, handle);
   if (!read.state) return { status: 'unverified', id, error: read.error ?? 'read-back failed' };
-  const comparison = compareEdit(cc.expected, undefined, read.state);
+  const comparison = compareEdit(cc.expected, undefined, read.state, cc.kind);
   if (comparison.mismatches.length === 0)
     return { status: 'created', id, after: read.state, comparison };
   const reason = `READ_BACK_MISMATCH: ${comparison.mismatches.join(', ')} differ from the request.`;
@@ -1215,6 +1298,7 @@ const CREATE_FINALIZERS: Record<CreateResult['status'], CreateFinalizer> = {
       [describeEditError((run.result as { error: unknown }).error, 'create')],
       extras,
     ),
+  threw: (_cc, run, extras) => thrownWriteOutput(run.result as ThrownWrite, extras),
   created: (cc, run, extras) => {
     const result = run.result as Extract<CreateResult, { status: 'created' }>;
     return editOutput(
@@ -1297,6 +1381,7 @@ async function finalizeCreateMismatch(
 }
 
 interface CreateSpec {
+  kind: 'pad' | 'fill';
   cls: string;
   label: string;
   args: unknown[];
@@ -1325,6 +1410,7 @@ async function runCreate(
   const cc: CreateContext = {
     ctx,
     pin,
+    kind: spec.kind,
     cls: spec.cls,
     args: spec.args,
     expected: spec.expected,
@@ -1352,6 +1438,7 @@ async function runCreate(
 
 /** Why a create result is graded 'unknown' without a group rollback, or undefined. */
 function createAmbiguity(result: CreateResult): string | undefined {
+  if (result.status === 'threw') return thrownAmbiguity(result);
   if (result.status === 'unidentified' && !result.rolledBack) {
     return 'create returned no attributable primitive id';
   }
@@ -1398,6 +1485,7 @@ export function padCreateSpec(input: AddPadInput): CreateSpec {
   const hole = input.hole ? padHoleTuple(input.hole) : null;
   const metallization = hole !== null && input.plated;
   return {
+    kind: 'pad',
     cls: 'PCB_PrimitivePad',
     label: 'add pad',
     // create(layer, padNumber, x, y, rotation, pad, net, hole, holeOffsetX, holeOffsetY,
@@ -1468,6 +1556,7 @@ type AddFillInput = z.infer<typeof pcbAddFillInputSchema>;
 export function fillCreateSpec(input: AddFillInput): CreateSpec {
   const polygon = taggedPolygon(input.polygon);
   return {
+    kind: 'fill',
     cls: 'PCB_PrimitiveFill',
     label: 'add fill',
     // create(layer, complexPolygon, net, fillMode, lineWidth, primitiveLock) — d.ts 26861.
