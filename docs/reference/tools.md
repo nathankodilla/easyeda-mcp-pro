@@ -242,11 +242,16 @@ Returns a JSON object matching the schema:
   result: any(optional);
   error: string(optional);
   requires_confirmation: boolean(optional);
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown'(optional);
   saved_file: object(optional);
   save_error: string(optional);
   targetDocument: object(optional);
 }
 ```
+
+**Output field semantics:**
+
+- `writeOutcome`: Mutating methods only: unknown when the call failed after it may have reached EasyEDA (or a create returned nothing); not_attempted when it was refused before dispatch.
 
 ---
 
@@ -3486,7 +3491,7 @@ Returns a JSON object matching the schema:
 
 **Output field semantics:**
 
-- `writeOutcome`: unknown when the via could not be attributed or read back (timeout, unreadable or contradictory evidence); applied when the created via was read back by its own id.
+- `writeOutcome`: not_attempted when the pre-create via inventory was unreadable; unknown when the via could not be attributed to a fresh id or read back (timeout, unreadable, unobservable or contradictory evidence); applied when the fresh via was read back by its own id.
 
 ---
 
@@ -4616,11 +4621,16 @@ Returns a JSON object matching the schema:
   transaction_id: string (optional);
   transaction_state: 'active' | 'validated' | 'committed' | 'rolled-back' | 'failed' (optional);
   rolled_back: boolean (optional);
+  write_outcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown' (optional);
   error: string (optional);
   targetDocument: object (optional);
   documentSwitch: object (optional);
 }
 ```
+
+**Output field semantics:**
+
+- `write_outcome`: Apply only: applied after a matching read-back; not_applied when a failed write was restored and read back; unknown when a write may have landed unverified (timeout or unverified rollback); not_attempted when nothing was sent.
 
 ---
 
@@ -4766,12 +4776,17 @@ Returns a JSON object matching the schema:
   remaining: number;
   partial_apply: boolean;
   atomic: 'false';
+  write_outcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown' (optional);
   results: object[];
   error: string (optional);
   targetDocument: object (optional);
   documentSwitch: object (optional);
 }
 ```
+
+**Output field semantics:**
+
+- `write_outcome`: Apply only: unknown when a placement write may have landed unverified; applied when at least one placement moved (see partial_apply); not_applied after a verified restore or an all no-op read-back; not_attempted when nothing was sent.
 
 ---
 
@@ -5287,6 +5302,7 @@ Returns a JSON object matching the schema:
   path_length_mm: number;
   operations: object[];
   apply_results: object[] (optional);
+  write_outcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown' (optional);
   issues: object[];
   summary: string;
   error: string (optional);
@@ -5294,6 +5310,10 @@ Returns a JSON object matching the schema:
   documentSwitch: object (optional);
 }
 ```
+
+**Output field semantics:**
+
+- `write_outcome`: Apply only: unknown when a failed operation may have reached EasyEDA; applied when every operation (or at least one before a refused one) landed; not_attempted when nothing was sent.
 
 ---
 

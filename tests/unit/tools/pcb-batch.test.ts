@@ -2,6 +2,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { EnvSchema } from '../../../src/config/env.js';
 import { resetGlobalTransactionManagerForTests } from '../../../src/transactions/manager.js';
 import { registerPcbWriteTools } from '../../../src/tools/L1_pcb_write.js';
+import {
+  getOpenGroup,
+  resetPcbCommandGroupsForTests,
+} from '../../../src/tools/pcb-command-group.js';
 import { ToolRegistry } from '../../../src/tools/registry.js';
 import type { ToolContext } from '../../../src/tools/types.js';
 
@@ -19,6 +23,7 @@ describe('verified PCB component batch placement', () => {
 
   beforeEach(() => {
     resetGlobalTransactionManagerForTests();
+    resetPcbCommandGroupsForTests();
     registry = new ToolRegistry();
     registerPcbWriteTools(registry, EnvSchema.parse({ NODE_ENV: 'test' }));
     state = initial.map((item) => ({ ...item }));
@@ -187,6 +192,35 @@ describe('verified PCB component batch placement', () => {
     expect(result.error).toContain('native modification failed');
     expect(state[0].x).toBe(15);
     expect(state[2].x).toBe(50);
+    expect(tool.outputSchema.safeParse(result).success).toBe(true);
+    // The failed item read back unchanged (verified): known partial apply, no marker.
+    expect(result).toMatchObject({ write_outcome: 'applied' });
+    expect(getOpenGroup('pcb-1')).toBeUndefined();
+  });
+
+  it('settles a failed item whose restore cannot be verified as unknown (review R8 #9)', async () => {
+    const tool = registry.get('easyeda_pcb_place_batch')!;
+    const original = bridgeCall.getMockImplementation()!;
+    bridgeCall.mockImplementation(async (method: string, params: any) => {
+      if (method === 'pcb.modifyComponent' && params.primitiveId === 'comp-2') {
+        // The write lands, then every call (the restores included) fails.
+        Object.assign(state[1], params.property);
+        throw new Error('native modification failed');
+      }
+      return original(method, params);
+    });
+    const result = await tool.handler(context, { mode: 'apply', confirmWrite: true, placements });
+    expect(result).toMatchObject({
+      success: false,
+      moved: 1,
+      write_outcome: 'unknown',
+      results: [
+        { primitive_id: 'comp-1', status: 'applied' },
+        { primitive_id: 'comp-2', status: 'failed', rolled_back: false },
+      ],
+    });
+    expect(result.error).toContain('COMMAND_GROUP_DANGLING');
+    expect(getOpenGroup('pcb-1')).toMatchObject({ owner: 'ungrouped-write' });
     expect(tool.outputSchema.safeParse(result).success).toBe(true);
   });
 

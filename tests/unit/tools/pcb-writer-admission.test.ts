@@ -25,6 +25,14 @@ const ONE_CALL_WRITES: Array<[string, Record<string, unknown>]> = [
 
 const viaInput = { x: 15, y: 15, outerDiameter: 24, holeSize: 12, confirmWrite: true };
 
+/** Vias created so far: the pre-create baseline must not already hold the returned id. */
+let createdVias: string[] = [];
+
+function createVia(primitiveId: string) {
+  createdVias.push(primitiveId);
+  return { primitiveId };
+}
+
 /**
  * A verifiable read-back of the created via `via-<n>`: an unreadable read-back after a create
  * is an unknown outcome (settled with a dangling marker), which these admission tests avoid.
@@ -33,7 +41,7 @@ function viaReadBack(method: string, params: { path?: string; args?: unknown[] }
   if (method === 'api.call' && params?.path === 'DMT_Project.getCurrentProjectInfo')
     return { result: { uuid: 'project-1' } };
   if (method === 'pcb.listVias') {
-    const ids = [1, 2].map((n) => `via-${n}`);
+    const ids = [...createdVias];
     return {
       total: ids.length,
       items: ids.map((primitiveId) => ({
@@ -60,12 +68,13 @@ describe('shared PCB writer admission for one-call PCB writers', () => {
   let focus: () => Promise<unknown>;
 
   beforeEach(() => {
+    createdVias = [];
     registry = new ToolRegistry();
     registerPcbWriteTools(registry, EnvSchema.parse({ NODE_ENV: 'test' }));
     focus = async () => ({ result: { uuid: FOCUSED, documentType: 3 } });
     call = vi.fn(async (method: string, params?: { path?: string; args?: unknown[] }) => {
       if (method === 'api.call' && params?.path === FOCUS_PATH) return focus();
-      if (method === 'pcb.addVia') return { primitiveId: 'via-1' };
+      if (method === 'pcb.addVia') return createVia('via-1');
       return viaReadBack(method, params) ?? {};
     });
     ctx = {
@@ -125,11 +134,13 @@ describe('shared PCB writer admission for one-call PCB writers', () => {
   });
 
   it('leaves a dangling marker before release when the write times out', async () => {
-    call.mockImplementation(async (method: string, params?: { path?: string }) => {
-      if (method === 'api.call' && params?.path === FOCUS_PATH) return focus();
-      if (method === 'pcb.addVia') throw new Error('Bridge request timed out');
-      return {};
-    });
+    call.mockImplementation(
+      async (method: string, params?: { path?: string; args?: unknown[] }) => {
+        if (method === 'api.call' && params?.path === FOCUS_PATH) return focus();
+        if (method === 'pcb.addVia') throw new Error('Bridge request timed out');
+        return viaReadBack(method, params) ?? {};
+      },
+    );
     // add_via reports the timeout itself; the tracked request makes the outcome ambiguous.
     const out = await registry.get('easyeda_pcb_add_via')!.handler(ctx, viaInput);
     expect(out).toMatchObject({
@@ -166,9 +177,11 @@ describe('shared PCB writer admission for one-call PCB writers', () => {
     call.mockImplementation(
       async (method: string, params?: { path?: string; args?: unknown[] }) => {
         if (method === 'api.call' && params?.path === FOCUS_PATH) return focus();
-        if (method === 'pcb.addVia' && ++addVias === 1) await firstHeld;
-        if (method === 'pcb.addVia') return { primitiveId: `via-${addVias}` };
-        return viaReadBack(method, params) ?? {};
+        if (method !== 'pcb.addVia') return viaReadBack(method, params) ?? {};
+        // Each create returns its own fresh id (a shared counter would hand both via-2).
+        const n = ++addVias;
+        if (n === 1) await firstHeld;
+        return createVia(`via-${n}`);
       },
     );
     const tool = registry.get('easyeda_pcb_add_via')!;

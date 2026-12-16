@@ -1,4 +1,4 @@
-import { isBridgeTimeout, writeOutcomeForError } from './native-call.js';
+import { bridgeErrorCode, isBridgeTimeout, writeOutcomeForError } from './native-call.js';
 import { isTargetDocumentError, pinTargetDocument } from './native-call-target.js';
 import {
   admissionDanglingError,
@@ -17,8 +17,13 @@ import type { ToolContext } from './types.js';
  *
  * An ambiguous outcome is settled before release: the handler's own verdict (isUnknown), a
  * write request that timed out (or whose relayed outcome is unknown), or any such failure
- * after a write was dispatched. A refusal (focus unreadable, not a PCB, or another writer's
- * group in flight) means nothing was sent: writeOutcome 'not_attempted'.
+ * after a write was dispatched. A write request that failed in any other way after it may
+ * have reached EasyEDA (anything but a pre-dispatch refusal: bridge not sent, native method
+ * unavailable, target guard or INVALID_PARAMS) is uncertain too: unless the handler's returned
+ * envelope establishes a verified outcome (isSettled: applied / not_applied after read-back
+ * or verified compensation), it is settled as ambiguous, even when the handler caught the
+ * error and returned a plain failure. A refusal (focus unreadable, not a PCB, or another
+ * writer's group in flight) means nothing was sent: writeOutcome 'not_attempted'.
  *
  * The admission never waits: it is taken or refused synchronously, so it cannot deadlock with
  * the registry's document-focus lock, which is always acquired before any handler runs.
@@ -70,7 +75,25 @@ function outcomeUnknownFailure(err: unknown): boolean {
 
 interface RequestTracker {
   writeDispatched: boolean;
+  /** A timeout / relayed unknown: settled ambiguous, and no further write is sent. */
   ambiguous?: string;
+  /** A write failed after it may have been dispatched: ambiguous unless the envelope settles it. */
+  uncertain?: string;
+}
+
+/** Codes the extension raises before any native call (pcb-command-group.ts PRE_NATIVE_REFUSALS). */
+const PRE_DISPATCH_CODES = new Set([
+  'TARGET_DOCUMENT_MISMATCH',
+  'TARGET_PROJECT_MISMATCH',
+  'CONTEXT_UNAVAILABLE',
+  'INVALID_PARAMS',
+]);
+
+/** A failed request that provably never reached a native method. */
+export function isPreDispatchRefusal(err: unknown): boolean {
+  if (writeOutcomeForError(err) === 'not_attempted') return true;
+  const code = bridgeErrorCode(err);
+  return code !== undefined && PRE_DISPATCH_CODES.has(code);
 }
 
 function writeHalted(reason: string): Error {
@@ -92,7 +115,10 @@ function pinnedParams(method: string, params: unknown, pcbUuid: string): unknown
 
 /** Record what a failed request means for the admitted write's outcome. */
 function noteFailure(tracker: RequestTracker, method: string, write: boolean, err: unknown): void {
-  if (write && writeOutcomeForError(err) === 'unknown') tracker.writeDispatched = true;
+  if (write && !isPreDispatchRefusal(err)) {
+    tracker.writeDispatched = true;
+    tracker.uncertain ??= `${method} failed after it may have been dispatched: ${errorText(err)}`;
+  }
   if ((write || tracker.writeDispatched) && outcomeUnknownFailure(err)) {
     tracker.ambiguous ??= `${method} outcome unknown: ${errorText(err)}`;
   }
@@ -164,11 +190,40 @@ export function resultOutcomeUnknown(out: unknown): boolean {
   return isRecord(out) && OUTCOME_KEYS.some((key) => out[key] === 'unknown');
 }
 
+const VERIFIED_OUTCOMES: ReadonlySet<unknown> = new Set(['applied', 'not_applied']);
+
+/**
+ * The envelope states a verified outcome (writeOutcome / write_outcome / outcome 'applied' or
+ * 'not_applied', and none 'unknown'): the handler read the result back or verified its
+ * compensation. A plain failure ({ok:false} / {success:false}) settles nothing.
+ */
+export function resultOutcomeVerified(out: unknown): boolean {
+  if (!isRecord(out) || resultOutcomeUnknown(out)) return false;
+  return OUTCOME_KEYS.some((key) => VERIFIED_OUTCOMES.has(out[key]));
+}
+
 export interface PcbAdmissionOptions<T> {
   /** Name used in the dangling reason. */
   what: string;
   /** The handler's own verdict is ambiguous (default: writeOutcome/write_outcome 'unknown'). */
   isUnknown?: (out: T) => boolean;
+  /**
+   * After a write failed past dispatch, the envelope establishes the outcome (default:
+   * resultOutcomeVerified). Otherwise that uncertainty is settled as ambiguous.
+   */
+  isSettled?: (out: T) => boolean;
+}
+
+/** Why a returned handler result leaves the admitted write ambiguous, or undefined. */
+function returnedAmbiguity<T>(
+  out: T,
+  tracker: RequestTracker,
+  options: PcbAdmissionOptions<T>,
+): string | undefined {
+  if ((options.isUnknown ?? resultOutcomeUnknown)(out)) return `${options.what} outcome unknown`;
+  if (tracker.ambiguous !== undefined) return tracker.ambiguous;
+  if (tracker.uncertain === undefined) return undefined;
+  return (options.isSettled ?? resultOutcomeVerified)(out) ? undefined : tracker.uncertain;
 }
 
 /**
@@ -183,15 +238,15 @@ export async function runWithPcbWriterAdmission<T>(
 ): Promise<T> {
   const { pcbUuid, admission } = await pinAndAdmit(ctx, input);
   const tracker: RequestTracker = { writeDispatched: false };
-  const isUnknown = options.isUnknown ?? resultOutcomeUnknown;
   try {
     const out = await fn(trackedContext(ctx, pcbUuid, tracker), pcbUuid);
-    const reason = isUnknown(out) ? `${options.what} outcome unknown` : tracker.ambiguous;
+    const reason = returnedAmbiguity(out, tracker, options);
     if (reason === undefined || !admission.settleAmbiguous(reason)) return out;
     return withDanglingHint(out, admissionDanglingError(admission)) as T;
   } catch (err) {
     if (tracker.ambiguous !== undefined || tracker.writeDispatched) {
-      admission.settleAmbiguous(tracker.ambiguous ?? `${options.what} failed: ${errorText(err)}`);
+      const reason = tracker.ambiguous ?? tracker.uncertain;
+      admission.settleAmbiguous(reason ?? `${options.what} failed: ${errorText(err)}`);
     }
     throw err;
   } finally {

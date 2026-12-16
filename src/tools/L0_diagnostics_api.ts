@@ -13,8 +13,10 @@ import {
   admittedPcbHandler,
   isPcbWriteRequest,
   isPcbWriterRefusedError,
+  isPreDispatchRefusal,
   runWithPcbWriterAdmission,
 } from './pcb-writer-admission.js';
+import { writeOutcomeSchema } from './native-call.js';
 import {
   decodeBinaryPayload,
   isFileRefusal,
@@ -551,37 +553,55 @@ async function handleApiCall(ctx: ToolContext, params: unknown) {
     };
   }
 
+  const bridgeParams: Record<string, unknown> = { path, args };
+  if (maxDepth !== undefined) bridgeParams.maxDepth = maxDepth;
+  if (includeMethods) bridgeParams.includeMethods = true;
+  let result: unknown;
   try {
-    const bridgeParams: Record<string, unknown> = { path, args };
-    if (maxDepth !== undefined) bridgeParams.maxDepth = maxDepth;
-    if (includeMethods) bridgeParams.includeMethods = true;
-    const result = await ctx.bridge.call('api.call', bridgeParams);
-    const data = result as { path?: string; resolvedPath?: string; result?: unknown };
-    if (isEmptyCreateResult(path, data.result)) {
-      return {
-        ok: false,
-        path: data.path ?? path,
-        resolvedPath: data.resolvedPath,
-        error: `EasyEDA returned ${String(data.result)} for "${path}": nothing was created.`,
-      };
-    }
-    const saved = saveFileResultAs
-      ? saveApiFileResult(ctx, data.result, saveFileResultAs)
-      : undefined;
-    return {
-      ok: true,
-      path: data.path ?? path,
-      resolvedPath: data.resolvedPath,
-      result: data.result,
-      ...saved,
-    };
+    result = await ctx.bridge.call('api.call', bridgeParams);
   } catch (err) {
+    return apiCallFailure(path, err);
+  }
+  const data = result as { path?: string; resolvedPath?: string; result?: unknown };
+  if (isEmptyCreateResult(path, data.result)) {
+    // A create that returned nothing may still have created something: never not_applied.
     return {
       ok: false,
-      path,
-      error: err instanceof Error ? err.message : String(err),
+      path: data.path ?? path,
+      resolvedPath: data.resolvedPath,
+      writeOutcome: 'unknown' as const,
+      error: `EasyEDA returned ${String(data.result)} for "${path}": it reported that nothing was created, which is not proof; the outcome is unknown. Inspect the document before any retry.`,
     };
   }
+  const saved = saveFileResultAs
+    ? saveApiFileResult(ctx, data.result, saveFileResultAs)
+    : undefined;
+  return {
+    ok: true,
+    path: data.path ?? path,
+    resolvedPath: data.resolvedPath,
+    result: data.result,
+    ...saved,
+  };
+}
+
+/**
+ * A failed api.call. A mutating method that failed after it may have reached EasyEDA keeps
+ * that uncertainty in the envelope (writeOutcome 'unknown'); only a pre-dispatch refusal
+ * (bridge not sent, method unavailable, target guard, INVALID_PARAMS) is not_attempted.
+ */
+function apiCallFailure(path: string, err: unknown) {
+  const error = err instanceof Error ? err.message : String(err);
+  if (!requiresWriteConfirmation(path)) return { ok: false, path, error };
+  const refused = isPreDispatchRefusal(err);
+  return {
+    ok: false,
+    path,
+    writeOutcome: refused ? ('not_attempted' as const) : ('unknown' as const),
+    error: refused
+      ? error
+      : `${error} The write may have reached EasyEDA; the outcome is unknown. Read back the document before any retry.`,
+  };
 }
 
 function registerDiagnosticsApi(
@@ -618,6 +638,12 @@ function registerDiagnosticsApi(
       result: z.unknown().optional(),
       error: z.string().optional(),
       requires_confirmation: z.boolean().optional(),
+      writeOutcome: writeOutcomeSchema
+        .optional()
+        .describe(
+          'Mutating methods only: unknown when the call failed after it may have reached EasyEDA ' +
+            '(or a create returned nothing); not_attempted when it was refused before dispatch.',
+        ),
       saved_file: savedFileSchema.optional(),
       save_error: z.string().optional(),
     }),

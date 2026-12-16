@@ -422,11 +422,13 @@ describe('DXF board outline tools', () => {
         'pcb.deleteComponent': [{ ok: true }],
       });
       const result = await importer.handler(context, input);
+      // The failed cutout create may still have landed: the admission settles it as ambiguous
+      // even though the earlier contour was removed (review R8 #9).
       expect(result).toMatchObject({
         success: false,
         status: 'create_failed_rolled_back',
         rolledBack: true,
-        error: 'native create failed',
+        error: expect.stringMatching(/^native create failed COMMAND_GROUP_DANGLING: /),
       });
       expect(result).not.toHaveProperty('primitiveIds');
       expect(call).toHaveBeenCalledWith('pcb.deleteComponent', {
