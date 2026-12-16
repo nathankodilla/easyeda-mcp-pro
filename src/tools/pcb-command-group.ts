@@ -38,8 +38,12 @@ export interface TrackedCommandGroup {
   /** Native group id; undefined only for a dangling group whose begin outcome is unknown. */
   groupId?: string;
   name: string;
-  /** 'external' = opened by the easyeda_pcb_command_group tool; 'internal' = by a writer. */
-  owner: 'external' | 'internal';
+  /**
+   * 'external' = opened by the easyeda_pcb_command_group tool; 'internal' = by a writer;
+   * 'ungrouped-write' = a dangling marker (no native group) left by an ungrouped write whose
+   * outcome is unknown: it may still land, so no begin may open a group to absorb it.
+   */
+  owner: 'external' | 'internal' | 'ungrouped-write';
   state: 'open' | 'dangling';
   openedAt: number;
   danglingReason?: string;
@@ -55,6 +59,12 @@ export interface TrackedCommandGroup {
 const groups = new Map<string, TrackedCommandGroup>();
 /** Active external-group writers per scoped key + native group id (one generation). */
 const activeWriters = new Map<string, number>();
+/**
+ * PCB writers admitted while no group was tracked, per scoped key. While any is in flight a
+ * begin (either entry point) is refused, so a new native group can never absorb a write that
+ * is still outstanding and ungrouped (review R5 #5).
+ */
+const ungroupedWriters = new Map<string, number>();
 
 const LOCAL_SCOPE = 'local';
 const scopeStorage = new AsyncLocalStorage<string>();
@@ -86,9 +96,28 @@ export function activeWriterCount(pcbUuid: string, groupId: string | undefined):
   return groupId === undefined ? 0 : (activeWriters.get(writerKey(pcbUuid, groupId)) ?? 0);
 }
 
+/** Ungrouped PCB writers (admitted with no tracked group) still in flight on this PCB. */
+export function ungroupedWriterCount(pcbUuid: string): number {
+  return ungroupedWriters.get(scopedKey(pcbUuid)) ?? 0;
+}
+
 export interface WriterReservation {
   /** Idempotent; call in `finally`. */
   release(): void;
+}
+
+function countedReservation(counts: Map<string, number>, key: string): WriterReservation {
+  counts.set(key, (counts.get(key) ?? 0) + 1);
+  let released = false;
+  return {
+    release() {
+      if (released) return;
+      released = true;
+      const left = (counts.get(key) ?? 1) - 1;
+      if (left > 0) counts.set(key, left);
+      else counts.delete(key);
+    },
+  };
 }
 
 /**
@@ -97,18 +126,12 @@ export interface WriterReservation {
  * generation can never open underneath the writer (review R4 #6). Release in `finally`.
  */
 export function reserveExternalWriter(pcbUuid: string, groupId: string): WriterReservation {
-  const key = writerKey(pcbUuid, groupId);
-  activeWriters.set(key, (activeWriters.get(key) ?? 0) + 1);
-  let released = false;
-  return {
-    release() {
-      if (released) return;
-      released = true;
-      const left = (activeWriters.get(key) ?? 1) - 1;
-      if (left > 0) activeWriters.set(key, left);
-      else activeWriters.delete(key);
-    },
-  };
+  return countedReservation(activeWriters, writerKey(pcbUuid, groupId));
+}
+
+/** Atomically register a writer dispatching with no group tracked (see ungroupedWriters). */
+function reserveUngroupedWriter(pcbUuid: string): WriterReservation {
+  return countedReservation(ungroupedWriters, scopedKey(pcbUuid));
 }
 
 export function getOpenGroup(pcbUuid: string): TrackedCommandGroup | undefined {
@@ -240,6 +263,31 @@ export function reserveClose(
 export function resetPcbCommandGroupsForTests(): void {
   groups.clear();
   activeWriters.clear();
+  ungroupedWriters.clear();
+}
+
+export const UNGROUPED_DANGLING_HINT =
+  'An ungrouped PCB write has an unknown outcome and may still land, so command-group begins and ' +
+  'other PCB writes on this PCB are refused. Inspect the PCB, then clear the marker with ' +
+  'easyeda_pcb_command_group action forget.';
+
+/**
+ * Record (unless a record already exists) a dangling marker for an ungrouped write whose
+ * outcome is unknown. Returns whether a marker is now tracked for this PCB.
+ */
+function markUngroupedDangling(pcbUuid: string, reason: string): boolean {
+  const key = scopedKey(pcbUuid);
+  const existing = groups.get(key);
+  if (existing) return existing.state === 'dangling';
+  groups.set(key, {
+    pcbUuid,
+    name: 'ungrouped PCB write',
+    owner: 'ungrouped-write',
+    state: 'dangling',
+    openedAt: Date.now(),
+    danglingReason: reason,
+  });
+  return true;
 }
 
 export const DANGLING_GROUP_HINT =
@@ -336,6 +384,9 @@ function readGroupId(value: unknown): string | undefined {
 }
 
 type BeginResult = { mechanism: 'none' } | { mechanism: 'command-group'; groupId: string };
+type ReservedBegin =
+  | { mechanism: 'none'; writer: WriterReservation }
+  | { mechanism: 'command-group'; groupId: string };
 
 async function beginGroup(
   ctx: ToolContext,
@@ -370,7 +421,8 @@ export interface GroupReservation {
  * Atomically (no await) reserve the PCB as an open group whose begin is in flight, so a
  * concurrent begin from either entry point (the easyeda_pcb_command_group tool or an internal
  * grouped writer) sees it and refuses instead of racing to a second native begin. Returns
- * undefined when any group (open, dangling or reserved) is already tracked. The caller
+ * undefined when any group (open, dangling or reserved) is already tracked, or while an
+ * ungrouped PCB writer is in flight (a new group would absorb its write). The caller
  * replaces the reservation with recordBegin/markDangling, or releases it when nothing was
  * sent.
  */
@@ -380,7 +432,7 @@ export function reserveGroup(
   owner: TrackedCommandGroup['owner'],
 ): GroupReservation | undefined {
   const key = scopedKey(pcbUuid);
-  if (groups.has(key)) return undefined;
+  if (groups.has(key) || (ungroupedWriters.get(key) ?? 0) > 0) return undefined;
   const reservation: TrackedCommandGroup = {
     pcbUuid,
     name,
@@ -427,20 +479,22 @@ function busyError(groupId?: string): PcbCommandGroupError {
 
 /**
  * Reserve the PCB synchronously (before the first await) as an internal open group, then
- * begin. beginGroup replaces the reservation (recordBegin/markDangling); a refusal or a
- * missing begin API releases it.
+ * begin. beginGroup replaces the reservation (recordBegin/markDangling); a refusal releases
+ * it. A missing begin API swaps it, in the same tick, for an ungrouped-writer reservation.
  */
 async function beginReserved(
   ctx: ToolContext,
   name: string,
   opts: PcbCommandGroupOptions,
-): Promise<BeginResult> {
+): Promise<ReservedBegin> {
   const reservation = reserveGroup(opts.pcbUuid, name, 'internal');
   if (!reservation) throw busyError();
   try {
     const begin = await beginGroup(ctx, name, opts);
-    if (begin.mechanism === 'none') reservation.release();
-    return begin;
+    if (begin.mechanism === 'command-group') return begin;
+    const writer = reserveUngroupedWriter(opts.pcbUuid);
+    reservation.release();
+    return { mechanism: 'none', writer };
   } catch (err) {
     reservation.release();
     throw err;
@@ -537,6 +591,96 @@ function makeHandle(begin: { mechanism: CommandGroupMechanism; groupId?: string 
  * caller has checked the record synchronously; the writer reservation is taken before the
  * first await and held until fn settles, so the group cannot be closed underneath it.
  */
+/**
+ * Why a PCB writer may not dispatch against this tracked group state: a dangling group
+ * (unknown content), an internal group (another writer's, which may roll back), a close or
+ * begin in flight, or a record without a native id. undefined = admissible (no group, or an
+ * established open user group the writer joins).
+ */
+function writerRefusal(tracked: TrackedCommandGroup | undefined): PcbCommandGroupError | undefined {
+  if (!tracked) return undefined;
+  if (tracked.state === 'dangling') {
+    return new PcbCommandGroupError(
+      'COMMAND_GROUP_DANGLING',
+      `A command group on this PCB is in an unknown state (${tracked.danglingReason ?? 'dangling'}). ${DANGLING_GROUP_HINT}`,
+      {
+        mechanism: 'command-group',
+        groupId: tracked.groupId,
+        writeOutcome: 'not_attempted',
+        rollback: 'not_needed',
+        dangling: true,
+      },
+    );
+  }
+  if (tracked.owner === 'internal' || tracked.closing || tracked.groupId === undefined)
+    return busyError(tracked.groupId);
+  return undefined;
+}
+
+export interface PcbWriterAdmission {
+  /** 'external-group': the write lands in the user's open group `groupId`. */
+  readonly mechanism: 'external-group' | 'none';
+  readonly groupId?: string;
+  /**
+   * The dispatched write's outcome is ambiguous (timeout, unknown verdict): mark exactly the
+   * joined group generation dangling, or (ungrouped) record an 'ungrouped-write' dangling
+   * marker so no begin can absorb the late write. Call before release.
+   */
+  settleAmbiguous(reason: string): boolean;
+  /** Idempotent; call in `finally`. */
+  release(): void;
+}
+
+/**
+ * Shared writer admission for PCB writes that do not open their own group (runInPcbCommandGroup
+ * cannot wrap them). Synchronous: call immediately before the native dispatch. Refuses
+ * (throws PcbCommandGroupError, writeOutcome not_attempted) on a dangling, internal, closing or
+ * in-flight group. Joins an established user group under a writer reservation of that exact
+ * generation (so it cannot be closed underneath the write), or reserves an ungrouped writer
+ * (so no begin can absorb the outstanding write). Release in `finally`, after settling.
+ */
+export function admitPcbWriter(pcbUuid: string): PcbWriterAdmission {
+  const tracked = getOpenGroup(pcbUuid);
+  const refusal = writerRefusal(tracked);
+  if (refusal) throw refusal;
+  const groupId = tracked?.groupId;
+  if (groupId === undefined) {
+    const writer = reserveUngroupedWriter(pcbUuid);
+    return {
+      mechanism: 'none',
+      settleAmbiguous: (reason) => markUngroupedDangling(pcbUuid, reason),
+      release: () => writer.release(),
+    };
+  }
+  const writer = reserveExternalWriter(pcbUuid, groupId);
+  return {
+    mechanism: 'external-group',
+    groupId,
+    settleAmbiguous: (reason) => markDanglingIfCurrent(pcbUuid, groupId, reason),
+    release: () => writer.release(),
+  };
+}
+
+/**
+ * admitPcbWriter around fn: a thrown error after admission is settled as ambiguous (unless it
+ * provably never reached EasyEDA) before the reservation is released. fn settles ambiguous
+ * returned verdicts itself through the admission.
+ */
+export async function withPcbWriterAdmission<T>(
+  pcbUuid: string,
+  fn: (admission: PcbWriterAdmission) => Promise<T>,
+): Promise<T> {
+  const admission = admitPcbWriter(pcbUuid);
+  try {
+    return await fn(admission);
+  } catch (err) {
+    if (!isPreNativeRefusal(err)) admission.settleAmbiguous(`PCB write failed: ${errorText(err)}`);
+    throw err;
+  } finally {
+    admission.release();
+  }
+}
+
 async function runInExternalGroup<T>(
   pcbUuid: string,
   groupId: string,
@@ -556,11 +700,23 @@ async function runInExternalGroup<T>(
   }
 }
 
+/** No group API: fn runs under the ungrouped-writer reservation taken in beginReserved. */
 async function runUngrouped<T>(
+  pcbUuid: string,
+  writer: WriterReservation,
   fn: (handle: PcbCommandGroupHandle) => Promise<T>,
 ): Promise<PcbCommandGroupRun<T>> {
   const { handle } = makeHandle({ mechanism: 'none' });
-  return { result: await fn(handle), mechanism: 'none', rollback: 'not_needed' };
+  try {
+    return { result: await fn(handle), mechanism: 'none', rollback: 'not_needed' };
+  } catch (err) {
+    // Same rule as a timeout inside a group: settled before the reservation is released.
+    if (isBridgeTimeout(err))
+      markUngroupedDangling(pcbUuid, `ungrouped PCB write timed out: ${errorText(err)}`);
+    throw err;
+  } finally {
+    writer.release();
+  }
 }
 
 function isPreNativeRefusal(err: unknown): boolean {
@@ -677,25 +833,11 @@ export async function runInPcbCommandGroup<T>(
   fn: (handle: PcbCommandGroupHandle) => Promise<T>,
 ): Promise<PcbCommandGroupRun<T>> {
   const tracked = getOpenGroup(opts.pcbUuid);
-  if (tracked?.state === 'dangling') {
-    throw new PcbCommandGroupError(
-      'COMMAND_GROUP_DANGLING',
-      `A command group on this PCB is in an unknown state (${tracked.danglingReason ?? 'dangling'}). ${DANGLING_GROUP_HINT}`,
-      {
-        mechanism: 'command-group',
-        groupId: tracked.groupId,
-        writeOutcome: 'not_attempted',
-        rollback: 'not_needed',
-        dangling: true,
-      },
-    );
-  }
-  if (tracked?.owner === 'internal' || tracked?.closing || isBeginInFlight(tracked))
-    throw busyError(tracked?.groupId);
+  const refusal = writerRefusal(tracked);
+  if (refusal) throw refusal;
   if (tracked?.groupId !== undefined) return runInExternalGroup(opts.pcbUuid, tracked.groupId, fn);
-  if (tracked) throw busyError();
   const begin = await beginReserved(ctx, name, opts);
-  if (begin.mechanism === 'none') return runUngrouped(fn);
+  if (begin.mechanism === 'none') return runUngrouped(opts.pcbUuid, begin.writer, fn);
   const { handle, rollbackReason } = makeHandle(begin);
   let result: T;
   try {

@@ -399,9 +399,21 @@ async function waitReady(ctx: ToolContext, projectUuid: string | undefined): Pro
 
 // ── Preflight ────────────────────────────────────────────────────────────────
 
+/** The complete set of documents a delete may remove, resolved before the focus check. */
+interface DeletionPlan {
+  /** Every UUID the delete may remove (target, its children, possible counterparts). */
+  ids: string[];
+  /** Counterpart listing kind (reuse-module schematic/PCB pair), if any. */
+  counterpartKind?: Kind;
+  /** Pre-delete counterpart rows that may be linked to the target. */
+  linked: Rec[];
+}
+
 interface Context extends Base {
   target: Rec;
   before: Rec[];
+  /** Delete only: resolved in preflight; focus is checked against it right before dispatch. */
+  deletion?: DeletionPlan;
   /** Ordered page records of the target schematic (reorder_pages only). */
   pages?: Rec[];
   warnings: string[];
@@ -461,21 +473,50 @@ function mayBeLinked(target: Rec, other: Rec): boolean {
   );
 }
 
-/** Every UUID a delete may remove; undefined when any involved record is malformed. */
-async function deletionSet(
+/** A non-blank, untruncated string. */
+function cleanText(value: unknown): boolean {
+  return typeof value === 'string' && value.trim() !== '' && !TRUNCATED.has(value);
+}
+
+/**
+ * Relationship fields the counterpart match depends on: a non-blank name and, when present,
+ * a non-blank board identity (d.ts IDMT_SchematicItem / IDMT_PcbItem). A row without them
+ * (for example UUID-only) cannot be ruled out as linked, so it is malformed (review R5 #6).
+ */
+function relationFieldsValid(row: Rec): boolean {
+  const board = row.parentBoardName;
+  return cleanText(row.name) && (board === undefined || board === null || cleanText(board));
+}
+
+const LINKS_UNKNOWN = 'LINKED_DOCUMENTS_UNKNOWN';
+
+/**
+ * Resolve every UUID a delete may remove, before any focus check. Throws (refused as
+ * LINKED_DOCUMENTS_UNKNOWN) when the counterpart listing is unreadable or any involved
+ * record lacks its relationship fields; undefined when a record lists malformed children.
+ */
+async function resolveDeletion(
   ctx: ToolContext,
   kind: Kind,
   target: Rec,
-): Promise<string[] | undefined> {
+): Promise<DeletionPlan | undefined> {
   const own = KIND_SPECS[kind].protectedIds(target);
   const other = REUSE_COUNTERPART[kind];
-  if (other === undefined || own === undefined) return own;
+  if (other === undefined) return own && { ids: own, linked: [] };
+  if (!relationFieldsValid(target))
+    throw new Error('the target lacks a readable name or board identity.');
   const rows = await listItems(ctx, KIND_SPECS[other].listPath);
+  if (!rows.every(relationFieldsValid))
+    throw new Error(
+      `${KIND_SPECS[other].listPath} returned a row without a name or board identity.`,
+    );
   const linked = rows.filter((row) => mayBeLinked(target, row));
-  return allIds(own, ...linked.map((row) => KIND_SPECS[other].protectedIds(row)));
+  const ids = allIds(own, ...linked.map((row) => KIND_SPECS[other].protectedIds(row)));
+  return ids && { ids, counterpartKind: other, linked };
 }
 
-async function focusedCheck(ctx: ToolContext, kind: Kind, target: Rec): Promise<Check> {
+/** Focus against an already resolved deletion set; read immediately before use. */
+async function focusAgainst(ctx: ToolContext, kind: Kind, deletion: DeletionPlan): Promise<Check> {
   const focus = await readFocus(ctx);
   if ('check' in focus) return focus.check;
   if (REUSE_COUNTERPART[kind] && focus.documentType === SYMBOL_CBB_DOCUMENT)
@@ -483,25 +524,30 @@ async function focusedCheck(ctx: ToolContext, kind: Kind, target: Rec): Promise<
       code: 'TARGET_IS_FOCUSED',
       text: 'A reuse-module symbol is focused and deleting this document may delete it; focus another document first.',
     };
-  let protectedIds: string[] | undefined;
-  try {
-    protectedIds = await deletionSet(ctx, kind, target);
-  } catch (error) {
-    return {
-      code: 'LINKED_DOCUMENTS_UNKNOWN',
-      text: `Documents this delete may also remove could not be listed: ${message(error)}`,
-    };
-  }
-  if (protectedIds === undefined)
-    return focusUnknown(
-      'The target or a possibly linked document lists malformed children, so focus protection cannot be checked.',
-    );
-  return protectedIds.includes(focus.uuid)
+  return deletion.ids.includes(focus.uuid)
     ? {
         code: 'TARGET_IS_FOCUSED',
         text: 'The target, one of its pages, or a document its delete may also remove (reuse-module counterpart) is focused; focus another document first.',
       }
     : undefined;
+}
+
+async function resolveDeletionCheck(ctx: ToolContext, c: Context): Promise<Check> {
+  let deletion: DeletionPlan | undefined;
+  try {
+    deletion = await resolveDeletion(ctx, c.input.kind, c.target);
+  } catch (error) {
+    return {
+      code: LINKS_UNKNOWN,
+      text: `Documents this delete may also remove could not be resolved: ${message(error)}`,
+    };
+  }
+  if (deletion === undefined)
+    return focusUnknown(
+      'The target or a possibly linked document lists malformed children, so focus protection cannot be checked.',
+    );
+  c.deletion = deletion;
+  return undefined;
 }
 
 function hasTruncation(value: unknown): boolean {
@@ -572,9 +618,17 @@ async function copyPreflight(ctx: ToolContext, c: Context): Promise<Check> {
   return undefined;
 }
 
+/**
+ * The complete deletion set is resolved first. Preview checks focus against it here; apply
+ * checks focus once, immediately before the native delete (see apply).
+ */
 async function deletePreflight(ctx: ToolContext, c: Context): Promise<Check> {
-  const focus = await focusedCheck(ctx, c.input.kind, c.target);
-  if (focus) return focus;
+  const unresolved = await resolveDeletionCheck(ctx, c);
+  if (unresolved) return unresolved;
+  if (c.input.mode === 'preview' && c.deletion) {
+    const focus = await focusAgainst(ctx, c.input.kind, c.deletion);
+    if (focus) return focus;
+  }
   const current = nameOf(c.input.kind, c.target);
   if (c.input.confirmName === current) return undefined;
   const text = `confirmName must equal the current name ${JSON.stringify(current ?? '')}.`;
@@ -704,6 +758,8 @@ interface Observation {
   ready: boolean;
   items?: Rec[];
   pages?: Rec[];
+  /** Delete only: the counterpart listing after the delete (unreadable = undefined). */
+  linked?: Rec[];
 }
 
 async function observe(ctx: ToolContext, c: Context): Promise<Observation> {
@@ -713,10 +769,16 @@ async function observe(ctx: ToolContext, c: Context): Promise<Observation> {
     return { ready, ...(pages ? { pages } : {}) };
   }
   const items = await listItems(ctx, KIND_SPECS[c.input.kind].listPath).catch(() => undefined);
+  // A delete may also remove counterparts: their inventory is part of the read-back.
+  const other = c.input.action === 'delete' ? c.deletion?.counterpartKind : undefined;
+  const linked = other
+    ? await listItems(ctx, KIND_SPECS[other].listPath).catch(() => undefined)
+    : undefined;
   // Scope the listing to the preflight project: a listing of another project proves nothing.
   const sameProject =
     c.projectUuid === undefined || (await currentProjectUuid(ctx)) === c.projectUuid;
-  return { ready, ...(items && sameProject ? { items } : {}) };
+  if (!sameProject) return { ready };
+  return { ready, ...(items ? { items } : {}), ...(linked ? { linked } : {}) };
 }
 
 const TIMEOUT_SKIPPED =
@@ -853,14 +915,51 @@ function copyVerdict(c: Context, attempt: Attempt, obs: Observation): Verdict {
   };
 }
 
+function sameMembers(left: readonly string[] | undefined, right: readonly string[] | undefined) {
+  return (
+    left !== undefined &&
+    right !== undefined &&
+    left.length === right.length &&
+    left.every((id) => right.includes(id))
+  );
+}
+
+/** The row is still listed with exactly the same protected children (pages, symbol, ...). */
+function rowPreserved(kind: Kind, before: Rec, after: readonly Rec[] | undefined): boolean {
+  const spec = KIND_SPECS[kind];
+  const id = spec.idOf(before);
+  const now = id === undefined ? undefined : findById(kind, after, id);
+  return now !== undefined && sameMembers(spec.protectedIds(before), spec.protectedIds(now));
+}
+
+/**
+ * Every affected inventory equals its pre-delete state: the target with its children and
+ * every possibly linked counterpart. Unreadable or unresolved evidence is never preservation.
+ */
+function deletionPreserved(c: Context, obs: Observation): boolean | null {
+  if (obs.items === undefined || !c.deletion) return null;
+  if (!rowPreserved(c.input.kind, c.target, obs.items)) return false;
+  const other = c.deletion.counterpartKind;
+  if (other === undefined) return true;
+  if (obs.linked === undefined) return null;
+  return c.deletion.linked.every((row) => rowPreserved(other, row, obs.linked));
+}
+
 function deleteVerdict(c: Context, attempt: Attempt, obs: Observation): Verdict {
   const present = findById(c.input.kind, obs.items, targetId(c.input)) !== undefined;
   const readable = obs.items !== undefined;
-  const readBack = { ready: obs.ready, readable, present: readable ? present : null };
+  const preserved = deletionPreserved(c, obs);
+  const readBack = {
+    ready: obs.ready,
+    readable,
+    present: readable ? present : null,
+    affectedPreserved: preserved,
+  };
   if (attempt.value === true && obs.ready && readable && !present) {
     return { writeOutcome: 'applied', verified: true, readBack };
   }
-  if (attempt.value !== true && obs.ready && readable && present) {
+  // A rejected delete is not_applied only when every affected inventory is unchanged.
+  if (attempt.value !== true && obs.ready && preserved === true) {
     return {
       writeOutcome: 'not_applied',
       errorCode: 'NATIVE_DELETE_FAILED',
@@ -915,10 +1014,21 @@ function notSentCode(error: unknown): string | undefined {
   return isTargetGuardRefusal(error) ? bridgeErrorCode(error) : undefined;
 }
 
+/** Delete: focus against the resolved deletion set, read immediately before dispatch. */
+async function focusBeforeDelete(ctx: ToolContext, c: Context): Promise<Output | undefined> {
+  if (c.input.action !== 'delete') return undefined;
+  if (!c.deletion)
+    return rejected(c, LINKS_UNKNOWN, 'The deletion set was not resolved.', c.warnings);
+  const check = await focusAgainst(ctx, c.input.kind, c.deletion);
+  return check ? rejected(c, check.code, check.text, c.warnings) : undefined;
+}
+
 async function apply(ctx: ToolContext, c: Context): Promise<Output> {
   const plan = c.plan ?? planFor(c);
   const moved = await projectChanged(ctx, c);
   if (moved) return moved;
+  const focused = await focusBeforeDelete(ctx, c);
+  if (focused) return focused;
   const attempt = await attemptWrite(ctx, plan, c);
   const error = attempt.error;
   const notSent = error !== undefined ? notSentCode(error) : undefined;

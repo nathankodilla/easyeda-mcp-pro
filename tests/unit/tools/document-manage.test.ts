@@ -793,3 +793,110 @@ describe('R4 review #1: reuse-module linked deletion set', () => {
     expect(out.errorCode).not.toBe('TARGET_IS_FOCUSED');
   });
 });
+
+describe('R5 review #6: linked deletion resolves first and grades every inventory', () => {
+  const schematic = {
+    uuid: 's1',
+    name: 'Module',
+    parentBoardName: 'B1',
+    page: [{ uuid: 'pg1' }],
+  };
+  const linkedPcb = { uuid: 'p1', name: 'Module', parentBoardName: 'B1' };
+  const deleteS1 = {
+    kind: 'schematic',
+    action: 'delete',
+    uuid: 's1',
+    confirmName: 'Module',
+    ...APPLY,
+  };
+
+  it('refuses when the linked PCB gains focus during counterpart discovery', async () => {
+    let listed = false;
+    const { run, writes } = setup({
+      ...common,
+      'DMT_Schematic.getAllSchematicsInfo': () => [schematic],
+      'DMT_Pcb.getAllPcbsInfo': () => {
+        listed = true;
+        return [linkedPcb];
+      },
+      'DMT_SelectControl.getCurrentDocumentInfo': () =>
+        listed ? { documentType: 3, uuid: 'p1' } : { documentType: 1, uuid: 'other-page' },
+      'DMT_Schematic.deleteSchematic': () => true,
+    });
+    const out = await run(deleteS1);
+    expect(out).toMatchObject({ writeOutcome: 'not_attempted', errorCode: 'TARGET_IS_FOCUSED' });
+    expect(writes()).toEqual([]);
+  });
+
+  it('refuses a UUID-only counterpart row, even when it is the focused document', async () => {
+    const { run, writes } = setup({
+      ...common,
+      'DMT_Schematic.getAllSchematicsInfo': () => [schematic],
+      'DMT_Pcb.getAllPcbsInfo': () => [{ uuid: 'pcb' }],
+      'DMT_SelectControl.getCurrentDocumentInfo': () => ({ documentType: 3, uuid: 'pcb' }),
+      'DMT_Schematic.deleteSchematic': () => true,
+    });
+    const out = await run(deleteS1);
+    expect(out).toMatchObject({
+      writeOutcome: 'not_attempted',
+      errorCode: 'LINKED_DOCUMENTS_UNKNOWN',
+    });
+    expect(writes()).toEqual([]);
+  });
+
+  it('refuses a counterpart row with a blank board identity', async () => {
+    const { run, writes } = setup({
+      ...common,
+      'DMT_Schematic.getAllSchematicsInfo': () => [schematic],
+      'DMT_Pcb.getAllPcbsInfo': () => [{ uuid: 'p9', name: 'X', parentBoardName: ' ' }],
+    });
+    const out = await run(deleteS1);
+    expect(out.errorCode).toBe('LINKED_DOCUMENTS_UNKNOWN');
+    expect(writes()).toEqual([]);
+  });
+
+  it('is unknown when a rejected delete removed the linked counterpart', async () => {
+    const state = { pcbs: [linkedPcb] as Array<Record<string, unknown>> };
+    const { run } = setup({
+      ...common,
+      'DMT_Schematic.getAllSchematicsInfo': () => [schematic],
+      'DMT_Pcb.getAllPcbsInfo': () => state.pcbs,
+      'DMT_Schematic.deleteSchematic': () => {
+        state.pcbs = [];
+        return false;
+      },
+    });
+    const out = await run(deleteS1);
+    expect(out).toMatchObject({ writeOutcome: 'unknown' });
+    expect(out.readBack).toMatchObject({ present: true, affectedPreserved: false });
+  });
+
+  it('is unknown when linked-document preservation cannot be read', async () => {
+    let deleted = false;
+    const { run } = setup({
+      ...common,
+      'DMT_Schematic.getAllSchematicsInfo': () => [schematic],
+      'DMT_Pcb.getAllPcbsInfo': () => {
+        if (deleted) throw new Error('listing failed');
+        return [linkedPcb];
+      },
+      'DMT_Schematic.deleteSchematic': () => {
+        deleted = true;
+        return false;
+      },
+    });
+    const out = await run(deleteS1);
+    expect(out).toMatchObject({ writeOutcome: 'unknown' });
+  });
+
+  it('is not_applied when a rejected delete left every affected inventory unchanged', async () => {
+    const { run } = setup({
+      ...common,
+      'DMT_Schematic.getAllSchematicsInfo': () => [schematic],
+      'DMT_Pcb.getAllPcbsInfo': () => [linkedPcb],
+      'DMT_Schematic.deleteSchematic': () => false,
+    });
+    const out = await run(deleteS1);
+    expect(out).toMatchObject({ writeOutcome: 'not_applied', errorCode: 'NATIVE_DELETE_FAILED' });
+  });
+});

@@ -27,11 +27,15 @@ import {
 } from './native-call-target.js';
 import {
   DANGLING_GROUP_HINT,
+  UNGROUPED_DANGLING_HINT,
+  admitPcbWriter,
+  getOpenGroup,
   isPcbCommandGroupError,
   runInPcbCommandGroup,
   type CommandGroupMechanism,
   type PcbCommandGroupHandle,
   type PcbCommandGroupRun,
+  type PcbWriterAdmission,
 } from './pcb-command-group.js';
 import { INLINE_SOURCE_LIMIT_BYTES } from '../library-authoring/source-edit.js';
 import { isFileRefusal, writeArtifactFile } from './bridge-file-transfer.js';
@@ -303,6 +307,10 @@ function stopOnTimeout(
     throw new StageTimeoutError(stage, read.timeout, handleGroup(handle));
 }
 
+/**
+ * One primitive by id. The read-back is trusted only when it identifies itself as exactly the
+ * requested primitive (review R5 pattern b); a missing or different identity is unreadable.
+ */
 async function readState(
   ctx: ToolContext,
   cls: string,
@@ -310,10 +318,15 @@ async function readState(
   opts: NativeCallOptions,
 ): Promise<{ state?: Record<string, unknown>; error?: string; timeout?: unknown }> {
   try {
-    const state = nativeState(await callNative(ctx, `${cls}.get`, [id], opts));
-    return state
+    const reply = await callNative(ctx, `${cls}.get`, [id], opts);
+    const state = nativeState(reply);
+    if (!state) return { error: `PRIMITIVE_UNREADABLE: ${cls}.get(${id}) returned nothing.` };
+    const returnedId = nativePrimitiveId(reply);
+    return returnedId === id
       ? { state }
-      : { error: `PRIMITIVE_UNREADABLE: ${cls}.get(${id}) returned nothing.` };
+      : {
+          error: `PRIMITIVE_IDENTITY_MISMATCH: ${cls}.get(${id}) returned ${returnedId ?? 'no primitive id'}; the read-back is not that primitive.`,
+        };
   } catch (err) {
     return {
       error: describeEditError(err, `${cls}.get`),
@@ -329,8 +342,17 @@ async function readIdSet(
 ): Promise<Set<string>> {
   const where = `${cls}.getAllPrimitiveId`;
   const ids = await callNative(ctx, where, [], { ...opts, maxDepth: ID_DEPTH });
-  if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) throw invalidResult(where);
-  return new Set(ids as string[]);
+  if (!uniqueIdList(ids)) throw invalidResult(where);
+  return new Set(ids);
+}
+
+/** Inventory evidence: an array of unique, non-blank string identities (R5 pattern c). */
+function uniqueIdList(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.every((id) => typeof id === 'string' && id.trim() !== '') &&
+    new Set(value).size === value.length
+  );
 }
 
 async function tryReadIdSet(
@@ -395,6 +417,7 @@ function stageTimeoutResult(
   if (groupError) errors.push(`${groupError.code}: ${groupError.message}`);
   else if (commandGroup.mechanism !== 'none')
     errors.push(`COMMAND_GROUP_DANGLING: ${DANGLING_GROUP_HINT}`);
+  else errors.push(...ungroupedMarkerErrors(extras));
   return editOutput(
     {
       mode: 'apply',
@@ -404,6 +427,13 @@ function stageTimeoutResult(
     },
     { ...extras, commandGroup },
   );
+}
+
+/** The ungrouped-write dangling marker a timed-out group-less write left (see pcb-command-group). */
+function ungroupedMarkerErrors(extras: OutputExtras): string[] {
+  const uuid = extras.pinned?.uuid;
+  const marked = uuid !== undefined && getOpenGroup(uuid)?.owner === 'ungrouped-write';
+  return marked ? [`COMMAND_GROUP_DANGLING: ${UNGROUPED_DANGLING_HINT}`] : [];
 }
 
 /** Map an error thrown out of runInPcbCommandGroup to an honest result. */
@@ -434,7 +464,14 @@ async function handleRunError(
     return refuse('apply', [describeEditError(err, 'native write')], extras);
   }
   const timedOut = isBridgeTimeout(err);
-  return probedFailure(probe, describeEditError(err, 'native write'), !timedOut, undefined, extras);
+  const out = await probedFailure(
+    probe,
+    describeEditError(err, 'native write'),
+    !timedOut,
+    undefined,
+    extras,
+  );
+  return timedOut ? { ...out, errors: [...out.errors, ...ungroupedMarkerErrors(extras)] } : out;
 }
 
 /** One read-back after a failed write: not_applied only when post-state equals pre-state. */
@@ -485,6 +522,56 @@ async function gradeGroupRollback(
     },
     { ...extras, commandGroup: groupInfo(run) },
   );
+}
+
+/** An unknown verdict inside a joined user group leaves that generation dangling. */
+function settleEditAdmission(
+  admission: PcbWriterAdmission,
+  out: PcbEditOutput,
+  what: string,
+): PcbEditOutput {
+  const ungrouped = admission.mechanism === 'none';
+  const withGroup: PcbEditOutput = ungrouped
+    ? out
+    : { ...out, commandGroup: { mechanism: admission.mechanism, groupId: admission.groupId } };
+  if (out.writeOutcome !== 'unknown') return withGroup;
+  // Ungrouped: an 'ungrouped-write' dangling marker blocks begins until forget.
+  if (!admission.settleAmbiguous(`${what} outcome unknown`)) return withGroup;
+  const hint = ungrouped ? UNGROUPED_DANGLING_HINT : DANGLING_GROUP_HINT;
+  return { ...withGroup, errors: [...out.errors, `COMMAND_GROUP_DANGLING: ${hint}`] };
+}
+
+/**
+ * Shared writer admission (pcb-command-group.ts) for a PCB write that opens no group:
+ * synchronous, immediately before dispatch. Refused (nothing sent) on a dangling, internal,
+ * closing or in-flight group; otherwise the reservation is held until the verdict is settled
+ * (review R5 #5).
+ */
+async function runAdmitted(
+  pin: PinnedPcb,
+  extras: OutputExtras,
+  what: string,
+  dispatch: () => Promise<PcbEditOutput>,
+): Promise<PcbEditOutput> {
+  let admission: PcbWriterAdmission;
+  try {
+    admission = admitPcbWriter(pin.pinned.uuid);
+  } catch (err) {
+    if (!isPcbCommandGroupError(err)) throw err;
+    const commandGroup = {
+      mechanism: err.mechanism,
+      ...(err.groupId ? { groupId: err.groupId } : {}),
+    };
+    return refuse('apply', [`${err.code}: ${err.message}`], { ...extras, commandGroup });
+  }
+  try {
+    return settleEditAdmission(admission, await dispatch(), what);
+  } catch (err) {
+    admission.settleAmbiguous(`${what} failed: ${errorText(err)}`);
+    throw err;
+  } finally {
+    admission.release();
+  }
 }
 
 // ── easyeda_pcb_modify_primitive ────────────────────────────────────────────
@@ -1323,28 +1410,62 @@ interface DeleteContext {
   extras: OutputExtras;
 }
 
-/** Map of id → shallow state for ids a direct get still returns (undefined when unreadable). */
+/** Ids a direct get still returns, or why that read is not evidence (timeout kept typed). */
+interface ReturnedRead {
+  found?: Map<string, Record<string, unknown>>;
+  error?: string;
+  timeout?: unknown;
+}
+
+/**
+ * Add one chunk's items: every non-null item must identify itself as one of the requested
+ * ids, once. Returns an error for a malformed chunk (the whole read is then unreadable).
+ */
+function addReturnedChunk(
+  found: Map<string, Record<string, unknown>>,
+  chunk: readonly string[],
+  items: unknown,
+  where: string,
+): string | undefined {
+  if (!Array.isArray(items)) return `READ_BACK_UNREADABLE: ${where} returned no list.`;
+  for (const item of items) {
+    if (item === null || item === undefined) continue;
+    const id = nativePrimitiveId(item);
+    if (id === undefined || !chunk.includes(id) || found.has(id))
+      return `READ_BACK_UNREADABLE: ${where} returned ${id ?? 'an unidentified item'}, which is not one requested id; the read is not evidence.`;
+    found.set(id, nativeState(item) ?? {});
+  }
+  return undefined;
+}
+
+/**
+ * Map of id → shallow state for ids a direct get still returns, paged in GET_CHUNK calls.
+ * A timeout stops every later chunk and stays typed; a failed or malformed chunk makes the
+ * whole read unreadable (never an empty map; review R5 #7).
+ */
 async function readReturned(
   ctx: ToolContext,
   cls: string,
   ids: readonly string[],
   opts: NativeCallOptions,
-): Promise<Map<string, Record<string, unknown>> | undefined> {
+): Promise<ReturnedRead> {
+  const where = `${cls}.get`;
   const found = new Map<string, Record<string, unknown>>();
-  try {
-    for (let offset = 0; offset < ids.length; offset += GET_CHUNK) {
-      const chunk = ids.slice(offset, offset + GET_CHUNK);
-      const items = await callNative(ctx, `${cls}.get`, [chunk], { ...opts, maxDepth: ID_DEPTH });
-      if (!Array.isArray(items)) return undefined;
-      for (const item of items) {
-        const id = nativePrimitiveId(item);
-        if (id) found.set(id, nativeState(item) ?? {});
-      }
+  for (let offset = 0; offset < ids.length; offset += GET_CHUNK) {
+    const chunk = ids.slice(offset, offset + GET_CHUNK);
+    let items: unknown;
+    try {
+      items = await callNative(ctx, where, [chunk], { ...opts, maxDepth: ID_DEPTH });
+    } catch (err) {
+      return {
+        error: describeEditError(err, where),
+        ...(isBridgeTimeout(err) ? { timeout: err } : {}),
+      };
     }
-  } catch {
-    return undefined;
+    const problem = addReturnedChunk(found, chunk, items, where);
+    if (problem) return { error: problem };
   }
-  return found;
+  return { found };
 }
 
 function summarize(returned: Map<string, Record<string, unknown>> | undefined) {
@@ -1365,7 +1486,9 @@ function deleteOutcome(
   failure: unknown,
   statuses: DeletionStatus[],
   inventoryUnchanged: boolean,
+  verificationTimedOut: boolean,
 ): WriteOutcome {
+  if (verificationTimedOut) return 'unknown';
   const all = (status: DeletionStatus) => statuses.every((s) => s === status);
   if (all('deleted')) return reply === true ? 'applied' : 'unknown';
   const nativeSaidNo = failure === undefined ? reply !== true : !isBridgeTimeout(failure);
@@ -1392,7 +1515,50 @@ function deleteErrors(
   return errors;
 }
 
-async function applyDelete(dc: DeleteContext): Promise<PcbEditOutput> {
+const GETS_SKIPPED =
+  'READ_BACK_LIMITED: the delete failed or timed out, so only the id inventory was read; absence from it alone is not proof of deletion.';
+
+interface DeleteEvidence {
+  after: { ids?: Set<string>; error?: string; timeout?: unknown };
+  returned: ReturnedRead;
+  timedOut: boolean;
+}
+
+/**
+ * One read-back, never a retry. After a timeout or native throw the delete may still be
+ * running: read only the id inventory (one getAllPrimitiveId call) and skip the chunked
+ * direct gets. After a returned reply, the inventory plus the direct gets (paged in GET_CHUNK
+ * calls) form one logical read-back of the same targets. A verification timeout stops every
+ * later call (review R5 #7).
+ */
+async function readDeleteEvidence(dc: DeleteContext, failure: unknown): Promise<DeleteEvidence> {
+  const after = await tryReadIdSet(dc.ctx, dc.cls, dc.pin.opts);
+  if (after.timeout !== undefined) return { after, returned: {}, timedOut: true };
+  if (failure !== undefined) return { after, returned: { error: GETS_SKIPPED }, timedOut: false };
+  const returned = await readReturned(dc.ctx, dc.cls, dc.ids, dc.pin.opts);
+  return { after, returned, timedOut: returned.timeout !== undefined };
+}
+
+/** Absence is deletion only when the direct gets were read; otherwise it is unproven. */
+function deletionStatuses(dc: DeleteContext, evidence: DeleteEvidence) {
+  const found = evidence.returned.found;
+  const classified = classifyDeletion(
+    dc.ids,
+    dc.beforeIds,
+    evidence.after.ids,
+    new Set(found?.keys() ?? []),
+  );
+  if (found !== undefined) return classified;
+  const statuses = Object.fromEntries(
+    Object.entries(classified.statuses).map(([id, status]) => [
+      id,
+      status === 'deleted' ? 'unreadable' : status,
+    ]),
+  ) as Record<string, DeletionStatus>;
+  return { statuses, inventoryConsistent: classified.inventoryConsistent };
+}
+
+async function dispatchDelete(dc: DeleteContext): Promise<PcbEditOutput> {
   let reply: unknown;
   let failure: unknown;
   try {
@@ -1404,24 +1570,21 @@ async function applyDelete(dc: DeleteContext): Promise<PcbEditOutput> {
     if (writeNotSent(err)) return refuse('apply', [describeEditError(err, 'delete')], dc.extras);
     failure = err;
   }
-  // One read-back, never a retry. After a timeout or native throw the delete may still be
-  // running: read only the id inventory (one getAllPrimitiveId call) and skip the chunked
-  // direct gets. After a returned reply, the inventory plus the direct gets (paged in
-  // GET_CHUNK calls) form one logical read-back of the same targets.
-  const after = await tryReadIdSet(dc.ctx, dc.cls, dc.pin.opts);
-  const returned =
-    failure === undefined
-      ? ((await readReturned(dc.ctx, dc.cls, dc.ids, dc.pin.opts)) ?? new Map())
-      : new Map<string, Record<string, unknown>>();
-  const { statuses, inventoryConsistent } = classifyDeletion(
-    dc.ids,
-    dc.beforeIds,
-    after.ids,
-    new Set(returned.keys()),
-  );
+  const evidence = await readDeleteEvidence(dc, failure);
+  const { statuses, inventoryConsistent } = deletionStatuses(dc, evidence);
   const values = Object.values(statuses);
-  const delta = after.ids ? inventoryDelta(dc.beforeIds, after.ids) : undefined;
-  const outcome = deleteOutcome(reply, failure, values, delta?.unchanged === true);
+  const afterIds = evidence.after.ids;
+  const delta = afterIds ? inventoryDelta(dc.beforeIds, afterIds) : undefined;
+  const outcome = deleteOutcome(
+    reply,
+    failure,
+    values,
+    delta?.unchanged === true,
+    evidence.timedOut,
+  );
+  const readErrors = [evidence.after.error, evidence.returned.error].filter(
+    (e): e is string => e !== undefined,
+  );
   return editOutput(
     {
       mode: 'apply',
@@ -1432,13 +1595,14 @@ async function applyDelete(dc: DeleteContext): Promise<PcbEditOutput> {
         inventoryConsistent,
         ...(delta ? { addedIds: delta.candidates, removedIds: delta.missing } : {}),
       },
-      errors: [
-        ...deleteErrors(reply, failure, values, inventoryConsistent),
-        ...(after.error ? [after.error] : []),
-      ],
+      errors: [...deleteErrors(reply, failure, values, inventoryConsistent), ...readErrors],
     },
     { ...dc.extras, deletion: statuses },
   );
+}
+
+function applyDelete(dc: DeleteContext): Promise<PcbEditOutput> {
+  return runAdmitted(dc.pin, dc.extras, `${dc.cls}.delete`, () => dispatchDelete(dc));
 }
 
 async function handleDeletePrimitives(ctx: ToolContext, raw: unknown): Promise<PcbEditOutput> {
@@ -1464,7 +1628,15 @@ async function handleDeletePrimitives(ctx: ToolContext, raw: unknown): Promise<P
     );
   const beforeIds = before.ids;
   const missing = input.primitiveIds.filter((id) => !beforeIds.has(id));
-  const summary = summarize(await readReturned(ctx, cls, input.primitiveIds, pin.opts));
+  const resolved = await readReturned(ctx, cls, input.primitiveIds, pin.opts);
+  // A timed-out preflight read may still be running: abort before any delete (review R5 #7).
+  if (resolved.timeout !== undefined)
+    return refuse(
+      input.mode,
+      [`PRE_STATE_UNREADABLE: ${resolved.error ?? ''} No write attempted.`],
+      extras,
+    );
+  const summary = summarize(resolved.found);
   if (missing.length > 0) {
     return refuse(
       input.mode,
@@ -1519,11 +1691,24 @@ async function readPadPairGroups(
   return groups;
 }
 
-async function tryReadPadPairGroups(ctx: ToolContext, opts: NativeCallOptions) {
+interface PadPairRead {
+  groups?: PadPairGroup[] | 'no-getter';
+  error?: string;
+  /** Kept typed: a timed-out read is never "no groups" (review R5 pattern a). */
+  timeout?: unknown;
+}
+
+async function tryReadPadPairGroups(
+  ctx: ToolContext,
+  opts: NativeCallOptions,
+): Promise<PadPairRead> {
   try {
     return { groups: await readPadPairGroups(ctx, opts) };
   } catch (err) {
-    return { error: describeEditError(err, PAD_PAIR_GETTER) };
+    return {
+      error: describeEditError(err, PAD_PAIR_GETTER),
+      ...(isBridgeTimeout(err) ? { timeout: err } : {}),
+    };
   }
 }
 
@@ -1536,10 +1721,14 @@ interface PadPairContext {
   extras: OutputExtras;
 }
 
-function padPairSuccess(
-  pc: PadPairContext,
-  after: { groups?: PadPairGroup[] | 'no-getter'; error?: string },
-): PcbEditOutput {
+function padPairSuccess(pc: PadPairContext, after: PadPairRead): PcbEditOutput {
+  // An acknowledged write whose verification timed out is unknown, never applied.
+  if (after.timeout !== undefined) {
+    return editOutput(
+      { mode: 'apply', writeOutcome: 'unknown', errors: [after.error ?? 'READ_BACK_TIMEOUT'] },
+      pc.extras,
+    );
+  }
   if (pc.before === 'no-getter' || after.groups === undefined || after.groups === 'no-getter') {
     const reason =
       after.error ??
@@ -1566,7 +1755,7 @@ function padPairFailure(
   pc: PadPairContext,
   message: string,
   mayClaimNotApplied: boolean,
-  after: { groups?: PadPairGroup[] | 'no-getter'; error?: string },
+  after: PadPairRead,
 ): PcbEditOutput {
   const readable = Array.isArray(after.groups) && Array.isArray(pc.before);
   const unchanged =
@@ -1582,7 +1771,11 @@ function padPairFailure(
   );
 }
 
-async function applyPadPair(pc: PadPairContext): Promise<PcbEditOutput> {
+function applyPadPair(pc: PadPairContext): Promise<PcbEditOutput> {
+  return runAdmitted(pc.pin, pc.extras, pc.step.path, () => dispatchPadPair(pc));
+}
+
+async function dispatchPadPair(pc: PadPairContext): Promise<PcbEditOutput> {
   let reply: unknown;
   try {
     reply = await callNative(pc.ctx, pc.step.path, pc.step.args, pc.pin.opts);
@@ -1686,16 +1879,22 @@ async function readNetState(
   });
   if (typeof netlist !== 'string') throw invalidResult('PCB_Net.getNetlist');
   const nets = await callNative(ctx, 'PCB_Net.getAllNetsName', [], opts);
-  if (!Array.isArray(nets) || !nets.every((n) => typeof n === 'string'))
-    throw invalidResult('PCB_Net.getAllNetsName');
-  return { netlist, nets: nets as string[] };
+  if (!uniqueIdList(nets)) throw invalidResult('PCB_Net.getAllNetsName');
+  return { netlist, nets };
 }
 
-async function tryReadNetState(ctx: ToolContext, type: NetlistType, opts: NativeCallOptions) {
+async function tryReadNetState(
+  ctx: ToolContext,
+  type: NetlistType,
+  opts: NativeCallOptions,
+): Promise<{ state?: NetState; error?: string; timeout?: unknown }> {
   try {
     return { state: await readNetState(ctx, type, opts) };
   } catch (err) {
-    return { error: describeEditError(err, 'netlist read-back') };
+    return {
+      error: describeEditError(err, 'netlist read-back'),
+      ...(isBridgeTimeout(err) ? { timeout: err } : {}),
+    };
   }
 }
 
@@ -1765,7 +1964,7 @@ async function netlistTimedOut(nc: NetlistContext, failure: unknown): Promise<Pc
   let readError: string | undefined;
   try {
     const raw = await callNative(nc.ctx, 'PCB_Net.getAllNetsName', [], nc.pin.opts);
-    if (Array.isArray(raw) && raw.every((n) => typeof n === 'string')) nets = raw as string[];
+    if (uniqueIdList(raw)) nets = raw;
     else readError = 'READ_BACK_FAILED: PCB_Net.getAllNetsName returned no name list.';
   } catch (err) {
     readError = describeEditError(err, 'netlist read-back');
@@ -1813,7 +2012,24 @@ function netlistUnchanged(before: NetState, after: NetState | undefined): boolea
   );
 }
 
-async function applyNetlist(nc: NetlistContext): Promise<PcbEditOutput> {
+function applyNetlist(nc: NetlistContext): Promise<PcbEditOutput> {
+  return runAdmitted(nc.pin, nc.extras, 'PCB_Net.setNetlist', () => dispatchNetlist(nc));
+}
+
+/** setNetlist acknowledged but its verification read timed out: unknown, no further call. */
+function netlistVerifyTimedOut(nc: NetlistContext, error: string | undefined): PcbEditOutput {
+  return editOutput(
+    {
+      mode: 'apply',
+      writeOutcome: 'unknown',
+      readBack: netReadBack(nc.before, undefined),
+      errors: [error ?? 'READ_BACK_TIMEOUT: netlist read-back timed out.'],
+    },
+    nc.extras,
+  );
+}
+
+async function dispatchNetlist(nc: NetlistContext): Promise<PcbEditOutput> {
   let reply: unknown;
   let failure: unknown;
   try {
@@ -1829,6 +2045,7 @@ async function applyNetlist(nc: NetlistContext): Promise<PcbEditOutput> {
   if (failure !== undefined && isBridgeTimeout(failure)) return netlistTimedOut(nc, failure);
   // getNetlist + getAllNetsName together are one logical read-back of the netlist state.
   const after = await tryReadNetState(nc.ctx, nc.input.type, nc.pin.opts);
+  if (after.timeout !== undefined) return netlistVerifyTimedOut(nc, after.error);
   const readBack = netReadBack(nc.before, after.state);
   const readErrors = after.error ? [after.error] : [];
   if (failure === undefined && reply === true) {
