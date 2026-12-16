@@ -442,6 +442,22 @@ describe('Export Tools', () => {
     }
   });
 
+  it('legacy exports refuse on hosted Cloud instead of stranding a file on the server', async () => {
+    bridgeCall.mockResolvedValue({ base64: Buffer.from('gerber bytes').toString('base64') });
+    const hosted = {
+      ...context,
+      config: { ...context.config, MCP_BRIDGE_BACKEND: 'remote_relay' },
+    } as unknown as ToolContext;
+
+    const result = await registry.get('easyeda_export_gerbers')!.handler(hosted, {
+      projectId: 'proj-123',
+    });
+
+    expect(result).toMatchObject({ exported: false, not_available: true });
+    expect(result?.error).toMatch(/^HOSTED_FILE_UNSUPPORTED: .*local MCP server/);
+    expect(fs.readdirSync(tmpArtifactDir)).toEqual([]);
+  });
+
   it('legacy exports number a repeated default name instead of overwriting', async () => {
     bridgeCall.mockResolvedValue({ base64: Buffer.from('gerber bytes').toString('base64') });
     const gerbers = registry.get('easyeda_export_gerbers')!;

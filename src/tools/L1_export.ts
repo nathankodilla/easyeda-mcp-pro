@@ -184,7 +184,13 @@ function writeExportPayload(
     uniqueName: !requestedPath,
   });
   if (isFileRefusal(written)) {
-    return { ok: false, error: `${written.code}: ${written.message}` };
+    // Hosted Cloud never had a way to hand a server-side ARTIFACT_DIR file to the client (no
+    // resource or download route), so a hosted file export is refused rather than stranded.
+    const hint =
+      written.code === 'HOSTED_FILE_UNSUPPORTED'
+        ? ' The client could not retrieve a file written on the hosted server; run this export from a local MCP server.'
+        : '';
+    return { ok: false, error: `${written.code}: ${written.message}${hint}` };
   }
   return {
     ok: true,

@@ -374,7 +374,10 @@ const projectImportInput = z
       .strict()
       .optional()
       .describe(
-        'Library extraction settings; extracted library items are not read back or verified.',
+        'Library extraction settings; extracted library items are not read back or verified. ' +
+          'Known gap: tool scopes are checked per tool, not per call, so extracting new items ' +
+          'into a team library needs only project write scope. Prefer easyeda_library_import ' +
+          '(library scope) for .elibz/.elibz2, Altium or T/DISA library files.',
       ),
     ...applyModeShape,
   })
@@ -1065,10 +1068,10 @@ const TOOLS: ToolDefinition[] = [
     name: 'easyeda_project_import',
     title: 'Import a project file into EasyEDA',
     description:
-      'Preview or import a project file (EasyEDA, Altium, KiCad, EAGLE, OrCAD, PADS and more) from ' +
+      'Preview or import a project file (EasyEDA, Altium, KiCad, EAGLE, PADS, ...) from ' +
       'ARTIFACT_DIR or base64 into a new or existing project. Apply needs confirmWrite, reads the ' +
-      'project back and never retries; a timeout is an unknown outcome. Never overwrites ' +
-      'libraries (use easyeda_library_import).',
+      'project back, never retries; a timeout is unknown. Never overwrites libraries. Gap: ' +
+      'extracted library items need only project scope, unverified.',
     profile: 'full',
     evidence: ['pro-api-types', 'inferred'],
     risk: 'high',

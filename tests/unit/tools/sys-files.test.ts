@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { registerSysFileTools } from '../../../src/tools/L1_sys_files.js';
 import {
   ToolRegistry,
@@ -212,6 +213,16 @@ describe('easyeda_project_import', () => {
         librariesImport: { ownerTeamUuid: 'T', updateExistingLibrariesWithTheSameName: false },
       }).success,
     ).toBe(true);
+  });
+
+  it('documents that library extraction needs only project scope (per-tool scopes)', () => {
+    const { registry } = setup();
+    const tool = registry.get(NAME)!;
+    expect(getRequiredToolScopes(tool)).toEqual(['project:write']);
+    expect(tool.description).toMatch(/extracted library items need only project scope/);
+    expect(JSON.stringify(z.toJSONSchema(tool.inputSchema, { io: 'input' }))).toMatch(
+      /Known gap: tool scopes are checked per tool/,
+    );
   });
 
   it.each([
