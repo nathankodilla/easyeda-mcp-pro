@@ -1,5 +1,4 @@
 import crypto from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import {
@@ -13,6 +12,7 @@ import {
   type NativeWriteMode,
   type WriteOutcome,
 } from './native-call.js';
+import { readArtifactFile } from './bridge-file-transfer.js';
 import { type ToolRegistry } from './registry.js';
 import { writeModeSchema } from './transaction.js';
 import type { ToolContext } from './types.js';
@@ -124,23 +124,15 @@ function payloadLimit(ctx: ToolContext): number {
   return Math.max(0, max - FRAME_RESERVE_BYTES);
 }
 
-function tooLarge(size: number, limit: number): Refusal {
+function tooLarge(size: number | undefined, limit: number): Refusal {
+  const about = size === undefined ? 'exceed' : `be about ${size} bytes, but`;
   return {
     code: 'MODEL_TOO_LARGE',
     message:
-      `The upload request would be about ${size} bytes but the bridge limit is ${limit} bytes ` +
+      `The upload request would ${about} the bridge limit of ${limit} bytes ` +
       `(BRIDGE_MAX_PAYLOAD_SIZE minus an ${FRAME_RESERVE_BYTES}-byte reserve). Raise ` +
       'BRIDGE_MAX_PAYLOAD_SIZE (maximum 10485760) and restart the server, or use a smaller model.',
   };
-}
-
-function base64Length(bytes: number): number {
-  return Math.ceil(bytes / 3) * 4;
-}
-
-function isInside(parent: string, child: string): boolean {
-  const relative = path.relative(parent, child);
-  return relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative);
 }
 
 function extensionRefusal(name: string, format: Input['format']): Refusal | undefined {
@@ -154,64 +146,21 @@ function extensionRefusal(name: string, format: Input['format']): Refusal | unde
       };
 }
 
-/** Open the canonical path once and read it only if it is a regular file within `maxBytes`. */
-function readBounded(target: string, maxBytes: number): Buffer | Refusal {
-  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Caller verifies the canonical path is inside ARTIFACT_DIR.
-  const fd = fs.openSync(
-    target,
-    fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0) | (fs.constants.O_NOFOLLOW ?? 0),
-  );
-  try {
-    const before = fs.fstatSync(fd);
-    if (!before.isFile())
-      return { code: 'FILE_UNAVAILABLE', message: 'Model must be a regular file.' };
-    if (base64Length(before.size) > maxBytes) {
-      return tooLarge(base64Length(before.size), maxBytes);
-    }
-    const buffer = Buffer.alloc(before.size);
-    let offset = 0;
-    while (offset < buffer.length) {
-      const count = fs.readSync(fd, buffer, offset, buffer.length - offset, null);
-      if (count === 0) break;
-      offset += count;
-    }
-    const after = fs.fstatSync(fd);
-    if (offset !== before.size || after.size !== before.size || after.mtimeMs !== before.mtimeMs) {
-      return { code: 'FILE_UNAVAILABLE', message: 'Model file changed while being read.' };
-    }
-    return buffer;
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
+/**
+ * Read the model through the hardened artifact reader (lexical + realpath confinement, one
+ * O_NOFOLLOW open whose descriptor identity is re-verified before any byte is read; review
+ * R3 #14). The request limit counts base64 characters, so the raw byte bound is 3/4 of it.
+ */
 function loadFile(ctx: ToolContext, input: Input, limit: number): Buffer | Refusal {
-  if (ctx.config.MCP_BRIDGE_BACKEND === 'remote_relay') {
-    return {
-      code: 'HOSTED_FILE_UNSUPPORTED',
-      message: 'filePath reads a local file; with a remote relay supply contentBase64 instead.',
-    };
+  const filePath = input.filePath ?? '';
+  if (ctx.config.MCP_BRIDGE_BACKEND !== 'remote_relay') {
+    const refusal = extensionRefusal(filePath, input.format);
+    if (refusal) return refusal;
   }
-  const artifactDir = path.resolve(ctx.config.artifactDir);
-  const target = path.resolve(artifactDir, input.filePath ?? '');
-  const refusal = extensionRefusal(target, input.format);
-  if (!isInside(artifactDir, target) || refusal) {
-    return (
-      refusal ?? { code: 'PATH_NOT_ALLOWED', message: 'filePath must stay inside ARTIFACT_DIR.' }
-    );
-  }
-  try {
-    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Configured local artifact directory.
-    const root = fs.realpathSync(artifactDir);
-    // eslint-disable-next-line security/detect-non-literal-fs-filename -- Lexically confined above; canonical result checked below.
-    const resolved = fs.realpathSync(target);
-    if (!isInside(root, resolved)) {
-      return { code: 'PATH_NOT_ALLOWED', message: 'filePath resolves outside ARTIFACT_DIR.' };
-    }
-    return readBounded(resolved, limit);
-  } catch {
-    return { code: 'FILE_UNAVAILABLE', message: 'The model file could not be read.' };
-  }
+  // base64Length(n) = ceil(n / 3) * 4 <= limit  <=>  n <= floor(limit / 4) * 3.
+  const read = readArtifactFile(ctx, filePath, Math.floor(limit / 4) * 3);
+  if (Buffer.isBuffer(read)) return read;
+  return read.code === 'FILE_TOO_LARGE' ? tooLarge(undefined, limit) : read;
 }
 
 function decodeContent(content: string, limit: number): Buffer | Refusal {

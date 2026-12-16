@@ -30,7 +30,8 @@ class FakeRules {
   regionRules: unknown = [];
   named = new Map<string, Json>([['Existing', { Track: { Default: { min: 5 } } }]]);
   writeMode: WriteMode = 'ok';
-  restoreMode: 'ok' | 'false' = 'ok';
+  /** timeout: the restore lands, then the bridge reports a timeout. */
+  restoreMode: 'ok' | 'false' | 'timeout' = 'ok';
   /** ok: list mirrors `named`; unreadable: list call returns null; hidden: list has extra names. */
   listMode: 'ok' | 'unreadable' = 'ok';
   hiddenNames: string[] = [];
@@ -76,6 +77,9 @@ class FakeRules {
     if (isRestore) {
       if (this.restoreMode === 'false') return false;
       this.apply(path, args);
+      if (this.restoreMode === 'timeout') {
+        throw Object.assign(new Error('Bridge request timed out'), { code: 'BRIDGE_TIMEOUT' });
+      }
       return true;
     }
     if (this.writeMode === 'timeout') {
@@ -312,6 +316,65 @@ describe('easyeda_pcb_edit_design_rules', () => {
     expect(fake.writes).toHaveLength(2);
   });
 
+  it('keeps a timed-out restore unknown even when the read-back matches (R3 #6)', async () => {
+    fake.writeMode = 'mangle';
+    fake.restoreMode = 'timeout';
+    const before = clone(fake.current);
+    const out = await run({ ...apply, target: 'current', patch: trackPatch });
+    expect(fake.current).toEqual(before);
+    expect(out).toMatchObject({ writeOutcome: 'unknown', rollback: 'partial', verified: false });
+    expect((out.errors as string[]).join(' ')).toContain('RESTORE_TIMED_OUT');
+    expect(fake.writes).toHaveLength(2);
+  });
+
+  it('never restores over an unattributed change after a rejected write (R3 #13)', async () => {
+    fake.writeMode = 'false';
+    const foreign = { Track: { Default: { min: 42, max: 100 } } };
+    const original = fake.bridge.bind(fake);
+    fake.bridge = (method: string, params: Json) => {
+      const result = original(method, params);
+      if ((params.path as string) === 'PCB_Drc.overwriteCurrentRuleConfiguration') {
+        fake.current = { config: clone(foreign), name: 'Board Rules' };
+      }
+      return result;
+    };
+    const out = await run({ ...apply, target: 'current', patch: trackPatch });
+    expect(out.writeOutcome).toBe('unknown');
+    expect(out.rollback).toBeUndefined();
+    expect((out.errors as string[]).join(' ')).toContain('RESTORE_SKIPPED');
+    expect(fake.writes).toHaveLength(1);
+    expect(fake.current.config).toEqual(foreign);
+    expect(out.backup).toBeDefined();
+    const mismatch = (out.readBack as Json).mismatch as Json;
+    expect((mismatch.observedDiff as Json).total).toBeGreaterThan(0);
+  });
+
+  it('never writes the backup through a folder swapped for a junction mid-write (R3 #14)', async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'rules-race-'));
+    const realpath = fs.realpathSync;
+    let swapped = false;
+    const spy = vi.spyOn(fs, 'realpathSync').mockImplementation(((p: fs.PathLike, o?: never) => {
+      const resolved = realpath(p, o);
+      if (!swapped && String(p).endsWith('design-rule-backups')) {
+        swapped = true;
+        fs.renameSync(String(p), `${String(p)}-moved`);
+        fs.symlinkSync(outside, String(p), 'junction');
+      }
+      return resolved;
+    }) as typeof fs.realpathSync);
+    try {
+      const out = await run({ ...apply, target: 'current', patch: trackPatch });
+      expect(swapped).toBe(true);
+      expect(out.writeOutcome).toBe('not_attempted');
+      expect((out.errors as string[])[0]).toMatch(/^BACKUP_FAILED/);
+      expect(fs.readdirSync(outside)).toEqual([]);
+      expect(fake.writes).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
   it('treats native false as not_applied when the rules are unchanged', async () => {
     fake.writeMode = 'false';
     const out = await run({ ...apply, target: 'current', patch: trackPatch });
@@ -363,6 +426,29 @@ describe('easyeda_pcb_edit_design_rules', () => {
     } finally {
       fs.rmSync(outside, { recursive: true, force: true });
     }
+  });
+
+  it('falls back to an inline backup on a remote relay backend', async () => {
+    ctx = contextFor(fake, artifactDir);
+    (ctx.config as Json).MCP_BRIDGE_BACKEND = 'remote_relay';
+    const out = await run({ ...apply, target: 'current', patch: trackPatch });
+    expect(out).toMatchObject({ writeOutcome: 'applied', verified: true });
+    const backup = out.backup as Json;
+    expect(backup.path).toBeUndefined();
+    const saved = JSON.parse(backup.content as string) as Json;
+    expect(saved).toMatchObject({ pcbUuid: PCB, target: 'current' });
+    expect((saved.before as Json).Track).toEqual({ Default: { min: 6, max: 100 } });
+    expect(fs.readdirSync(artifactDir)).toEqual([]);
+  });
+
+  it('refuses on a remote relay when the backup exceeds the inline bound', async () => {
+    ctx = contextFor(fake, artifactDir);
+    (ctx.config as Json).MCP_BRIDGE_BACKEND = 'remote_relay';
+    (fake.current.config as Json).Big = { Default: { blob: 'x'.repeat(200 * 1024) } };
+    const out = await run({ ...apply, target: 'current', patch: trackPatch });
+    expect(out.writeOutcome).toBe('not_attempted');
+    expect((out.errors as string[])[0]).toMatch(/^BACKUP_FAILED: BACKUP_UNAVAILABLE/);
+    expect(fake.writes).toHaveLength(0);
   });
 
   it('refuses a focused non-PCB document before reading rules', async () => {

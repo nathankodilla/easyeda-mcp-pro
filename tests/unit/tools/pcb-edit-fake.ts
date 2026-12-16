@@ -49,6 +49,10 @@ export class FakePcb {
   /** When set, getAllPrimitiveId returns [] after a delete (silent failure). */
   emptyInventoryAfterDelete = false;
   padPairGroups: Array<{ name: string; padPairs: Array<[string, string]> }> | 'unavailable' = [];
+  /** When set, create returns this existing primitive instead of creating one. */
+  createReturnsExisting: string | undefined;
+  /** Side effect run inside create (e.g. another editor removing a primitive). */
+  onCreate: (() => void) | undefined;
   netlist = 'NETLIST v1\nGND: R1.1\n';
   nets = ['GND', 'VCC'];
   /** Optional distortion applied by modify/create when the fault is 'distort'. */
@@ -67,6 +71,7 @@ export class FakePcb {
       'PCB_PrimitiveRegion',
       'PCB_PrimitiveVia',
       'PCB_PrimitiveComponent',
+      'PCB_PrimitiveDimension',
     ]) {
       this.store.set(cls, new Map());
     }
@@ -195,6 +200,10 @@ export class FakePcb {
   }
 
   private create(cls: string, args: unknown[], fault: Fault | undefined): unknown {
+    this.onCreate?.();
+    if (this.createReturnsExisting !== undefined) {
+      return { state: { ...this.state(cls, this.createReturnsExisting) } };
+    }
     if (fault === 'noop') return null;
     const id = `${cls === 'PCB_PrimitivePad' ? 'pad' : 'fill'}-${this.nextId++}`;
     const state: Json =

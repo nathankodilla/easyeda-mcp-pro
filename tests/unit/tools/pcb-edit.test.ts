@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ToolRegistry,
   handleRegisteredToolCall,
@@ -511,6 +511,95 @@ describe('PCB edit tools', () => {
     });
   });
 
+  describe('create ownership and baseline equality (R3 #3, #15)', () => {
+    const name = 'easyeda_pcb_add_pad';
+    const pad = {
+      ...APPLY,
+      layer: 'top',
+      padNumber: '1',
+      x: 0,
+      y: 0,
+      shape: { type: 'ellipse', width: 60, height: 60 },
+    };
+    const oldPad = { PrimitiveId: 'old', Layer: 2, PadNumber: '9', X: 900, Y: 900 };
+
+    it('never deletes a pre-existing id returned by create', async () => {
+      pcb.groupSupported = false;
+      pcb.put('PCB_PrimitivePad', oldPad);
+      pcb.createReturnsExisting = 'old';
+      const out = await run(name, pad);
+      expect(out.writeOutcome).toBe('unknown');
+      expect(out.rollback).toBeUndefined();
+      expect((out.errors as string[]).join(' ')).toContain('RETURNED_ID_NOT_FRESH');
+      expect(pcb.paths()).not.toContain('PCB_PrimitivePad.delete');
+      expect(pcb.state('PCB_PrimitivePad', 'old')).toBeDefined();
+    });
+
+    it('does not report not_applied when no id appeared but a baseline id vanished', async () => {
+      pcb.faults.set('PCB_PrimitivePad.create', 'noop');
+      pcb.put('PCB_PrimitivePad', oldPad);
+      pcb.onCreate = () => pcb.store.get('PCB_PrimitivePad')!.delete('old');
+      const out = await run(name, pad);
+      expect(out.writeOutcome).toBe('unknown');
+      expect((out.errors as string[]).join(' ')).toContain('BASELINE_CHANGED');
+    });
+
+    it('does not claim compensation when a baseline id vanished during the create', async () => {
+      pcb.groupSupported = false;
+      pcb.faults.set('PCB_PrimitivePad.create', 'distort');
+      pcb.put('PCB_PrimitivePad', oldPad);
+      pcb.onCreate = () => pcb.store.get('PCB_PrimitivePad')!.delete('old');
+      const out = await run(name, pad);
+      expect(out).toMatchObject({ writeOutcome: 'unknown', rollback: 'failed' });
+      expect(pcb.calls.find((c) => c.path === 'PCB_PrimitivePad.delete')?.args).toEqual([
+        ['pad-100'],
+      ]);
+    });
+  });
+
+  describe('dimension coordinate validation (R3 #19)', () => {
+    const name = 'easyeda_pcb_modify_primitive';
+    const dimEdit = (properties: Json) => ({
+      ...APPLY,
+      primitive: { kind: 'dimension', primitiveId: 'dim-1', properties },
+    });
+
+    beforeEach(() => {
+      pcb.put('PCB_PrimitiveDimension', {
+        PrimitiveId: 'dim-1',
+        DimensionType: 'Radius Dimension',
+        CoordinateSet: [0, 0, 10, 10, 20, 20],
+        Layer: 13,
+      });
+    });
+
+    it('rejects a coordinate count that does not fit the requested type at the schema', () => {
+      const schema = registry.get(name)!.inputSchema;
+      const eight = [0, 0, 1, 1, 2, 2, 3, 3];
+      const six = [0, 0, 1, 1, 2, 2];
+      const parse = (properties: Json) => schema.safeParse(dimEdit(properties)).success;
+      expect(parse({ dimensionType: 'Length Dimension', coordinateSet: six })).toBe(false);
+      expect(parse({ dimensionType: 'Radius Dimension', coordinateSet: eight })).toBe(false);
+      expect(parse({ dimensionType: 'Length Dimension', coordinateSet: eight })).toBe(true);
+      expect(parse({ dimensionType: 'Protractor Dimension', coordinateSet: six })).toBe(true);
+    });
+
+    it('checks an omitted type against the existing primitive before any write', async () => {
+      const out = await run(name, dimEdit({ coordinateSet: [0, 0, 1, 1, 2, 2, 3, 3] }));
+      expect(out.writeOutcome).toBe('not_attempted');
+      expect((out.errors as string[])[0]).toMatch(/^DIMENSION_COORDINATES_INVALID/);
+      expect(pcb.writes()).toEqual([]);
+    });
+
+    it('checks a type change against the existing coordinate set', async () => {
+      const out = await run(name, dimEdit({ dimensionType: 'Length Dimension' }));
+      expect((out.errors as string[])[0]).toMatch(/^DIMENSION_COORDINATES_INVALID/);
+      expect(pcb.writes()).toEqual([]);
+      const ok = await run(name, dimEdit({ coordinateSet: [1, 1, 2, 2, 3, 3] }));
+      expect(ok).toMatchObject({ writeOutcome: 'applied', verified: true });
+    });
+  });
+
   describe('easyeda_pcb_add_fill', () => {
     it('creates a solid fill with a tagged polygon and fillMode 0', async () => {
       const out = await run('easyeda_pcb_add_fill', {
@@ -646,6 +735,55 @@ describe('PCB edit tools', () => {
       } finally {
         fs.rmSync(outside, { recursive: true, force: true });
       }
+    });
+
+    it('never writes the backup through a folder swapped for a junction mid-write (R3 #14)', async () => {
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'pcb-edit-race-'));
+      const realpath = fs.realpathSync;
+      let swapped = false;
+      const spy = vi.spyOn(fs, 'realpathSync').mockImplementation(((p: fs.PathLike, o?: never) => {
+        const resolved = realpath(p, o);
+        if (!swapped && String(p).endsWith('netlist-backups')) {
+          swapped = true;
+          fs.renameSync(String(p), `${String(p)}-moved`);
+          fs.symlinkSync(outside, String(p), 'junction');
+        }
+        return resolved;
+      }) as typeof fs.realpathSync);
+      try {
+        const out = await run(name, { ...APPLY, netlist: 'GND: R1.1\n' });
+        expect(swapped).toBe(true);
+        expect(out.writeOutcome).toBe('not_attempted');
+        expect((out.errors as string[])[0]).toMatch(/^BACKUP_FAILED/);
+        expect(fs.readdirSync(outside)).toEqual([]);
+        expect(pcb.writes()).toEqual([]);
+      } finally {
+        spy.mockRestore();
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    it('falls back to an inline backup on a remote relay backend', async () => {
+      ctx = contextFor(pcb, { artifactDir: dir, MCP_BRIDGE_BACKEND: 'remote_relay' });
+      const out = await run(name, { ...APPLY, netlist: 'GND: R1.1\nSIG: R1.2\n' });
+      expect(out.writeOutcome).toBe('applied');
+      const backup = out.backup as Json;
+      expect(backup.content).toBe('NETLIST v1\nGND: R1.1\n');
+      expect(backup.filePath).toBeUndefined();
+      expect(backup.sha256).toBe(
+        createHash('sha256').update('NETLIST v1\nGND: R1.1\n').digest('hex'),
+      );
+      expect(fs.readdirSync(dir)).toEqual([]);
+    });
+
+    it('refuses on a remote relay when the netlist exceeds the inline backup bound', async () => {
+      ctx = contextFor(pcb, { artifactDir: dir, MCP_BRIDGE_BACKEND: 'remote_relay' });
+      pcb.netlist = `GND: ${'x'.repeat(256 * 1024)}\n`;
+      const out = await run(name, { ...APPLY, netlist: 'GND: R1.1\n' });
+      expect(out.writeOutcome).toBe('not_attempted');
+      expect((out.errors as string[])[0]).toMatch(/^BACKUP_FAILED: BACKUP_UNAVAILABLE/);
+      expect(out.backup).toBeUndefined();
+      expect(pcb.writes()).toEqual([]);
     });
 
     it('reports a net-name mismatch against expectedNetNames as unverified', async () => {
