@@ -19,6 +19,7 @@ import {
   pinnedNativeOptions,
   type PinnedTargetDocument,
 } from './native-call-target.js';
+import { outcomeUnknown, runAdmittedWrite, tryAdmitPcbWriter } from './pcb-command-group.js';
 import { INLINE_SOURCE_LIMIT_BYTES } from '../library-authoring/source-edit.js';
 import { isFileRefusal, writeArtifactFile } from './bridge-file-transfer.js';
 import { type ToolRegistry } from './registry.js';
@@ -931,7 +932,11 @@ export async function handleEditDesignRules(
   if (input.mode === 'preview') {
     return withEnvelope(edit, { mode: 'preview', writeOutcome: 'not_attempted', errors: [] });
   }
-  return applyEdit(ctx, edit);
+  // Shared PCB writer admission immediately before the backup and write; held through the
+  // read-back and any restore, and an unknown verdict is settled before it is released.
+  const admission = tryAdmitPcbWriter(pinned.uuid);
+  if ('refusal' in admission) return refusal(input, [admission.refusal], edit);
+  return runAdmittedWrite(admission, edit.spec.setter, outcomeUnknown, () => applyEdit(ctx, edit));
 }
 
 /** Diff/hashes only when both documents are well-formed enough to describe. */

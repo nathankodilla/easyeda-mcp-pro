@@ -5,7 +5,8 @@ import { registerPcbPanelizeTools } from '../../../src/tools/L1_pcb_panelize.js'
 import { registerDocumentManageTools } from '../../../src/tools/L1_document_manage.js';
 import { resetPcbCommandGroupsForTests } from '../../../src/tools/pcb-command-group.js';
 import { ToolRegistry, handleRegisteredToolCall } from '../../../src/tools/registry.js';
-import type { ToolContext } from '../../../src/tools/types.js';
+import type { ToolContext, ToolDefinition } from '../../../src/tools/types.js';
+import { z } from 'zod';
 import { FakePanelPcb, type Json } from './pcb-panelize-fake.js';
 
 // Review R6 #7: typed timeouts must survive the Remote Relay. These run the registered
@@ -182,5 +183,118 @@ describe('Remote Relay typed timeouts through the registered handler', () => {
     expect(out.isError).toBe(true);
     expect(paths.slice(paths.indexOf('DMT_Project.waitForReady') + 1)).toEqual([]);
     expect(paths).toContain('DMT_Pcb.deletePcb');
+  });
+
+  describe('a relayed extension timeout through a registered handler', () => {
+    /** Gateway double: the first route times out in the extension, later routes answer. */
+    function timingOutGateway() {
+      return {
+        authorizeToolInvocation: vi.fn(async () => ({
+          ok: true as const,
+          sessionId: 'sess_1',
+          grantId: 'grant_1',
+        })),
+        revokeInvocationGrant: vi.fn(() => true),
+        routeToolRequest: vi.fn(async (request: { riskLevel: string }) =>
+          // Like RemoteGateway.relayedTimeout: only a non-read timeout is outcome-unknown.
+          vi.mocked(gateway.routeToolRequest).mock.calls.length === 1
+            ? {
+                ok: false as const,
+                status: 504,
+                code: 'REMOTE_EXTENSION_ERROR',
+                extensionErrorCode: 'TIMEOUT',
+                message: 'deadline exceeded',
+                ...(request.riskLevel === 'read' ? {} : { outcomeUnknown: true as const }),
+              }
+            : {
+                ok: true as const,
+                sessionId: 'sess_1',
+                toolName: 'api.call',
+                result: { result: 'after-timeout read' },
+                durationMs: 1,
+              },
+        ),
+      };
+    }
+    let gateway: ReturnType<typeof timingOutGateway>;
+
+    /** A tool that writes once, then (after a failure) makes one diagnostic read. */
+    function register(risk: 'read' | 'high'): ToolRegistry {
+      const registry = new ToolRegistry();
+      registry.register({
+        name: `easyeda_fixture_${risk}_then_read`,
+        title: 'fixture',
+        description: 'Relay timeout fixture.',
+        profile: 'full',
+        evidence: ['inferred'],
+        risk,
+        confirmWrite: risk !== 'read',
+        sideEffect: risk === 'read' ? 'none' : 'design-mutation',
+        group: 'diagnostics',
+        version: '1.0.0',
+        annotations: { readOnlyHint: risk === 'read', destructiveHint: false },
+        inputSchema: z.object({ confirmWrite: z.boolean().optional() }).passthrough(),
+        outputSchema: z.object({}).passthrough(),
+        handler: async (ctx: ToolContext) => {
+          try {
+            await ctx.bridge.call('api.call', { path: 'PCB_Fixture.first', args: [] });
+            return { writeOutcome: 'applied' };
+          } catch (first) {
+            try {
+              const read = await ctx.bridge.call('api.call', { path: 'PCB_Fixture.get', args: [] });
+              return { writeOutcome: 'unknown', diagnostic: read };
+            } catch (second) {
+              return {
+                writeOutcome: 'unknown',
+                firstError: (first as Error).message,
+                secondError: (second as Error).message,
+              };
+            }
+          }
+        },
+      } as unknown as ToolDefinition);
+      return registry;
+    }
+
+    it('makes no second gateway route after a write-risk timeout and keeps the unknown result', async () => {
+      gateway = timingOutGateway();
+      const registry = register('high');
+      const tool = registry.get('easyeda_fixture_high_then_read')!;
+      const out = await handleRegisteredToolCall(
+        tool,
+        relayContext(gateway),
+        { confirmWrite: true, remoteSessionId: 'sess_1' },
+        authInfo('relay-user'),
+      );
+      expect(gateway.routeToolRequest).toHaveBeenCalledTimes(1);
+      expect(gateway.routeToolRequest.mock.calls[0]![0]).toMatchObject({
+        riskLevel: 'destructive',
+      });
+      // The handler's own unknown verdict is reported, not replaced by a relay error; its
+      // follow-up read failed locally with the recorded relay failure.
+      expect(out.isError).not.toBe(true);
+      expect(out.structuredContent).toMatchObject({
+        writeOutcome: 'unknown',
+        secondError: expect.stringContaining('deadline exceeded'),
+      });
+    });
+
+    it('keeps a read-risk timeout non-terminal: the next read still routes', async () => {
+      gateway = timingOutGateway();
+      const registry = register('read');
+      const tool = registry.get('easyeda_fixture_read_then_read')!;
+      const out = await handleRegisteredToolCall(
+        tool,
+        relayContext(gateway),
+        { remoteSessionId: 'sess_1' },
+        authInfo('relay-user'),
+      );
+      expect(gateway.routeToolRequest).toHaveBeenCalledTimes(2);
+      expect(gateway.routeToolRequest.mock.calls[0]![0]).toMatchObject({ riskLevel: 'read' });
+      expect(out.structuredContent).toMatchObject({
+        writeOutcome: 'unknown',
+        diagnostic: { result: 'after-timeout read' },
+      });
+    });
   });
 });

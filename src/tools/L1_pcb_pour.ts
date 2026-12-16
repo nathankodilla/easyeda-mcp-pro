@@ -632,8 +632,12 @@ function unsettledGroupReason(
   }
   const group = isRecord(r.commandGroup) ? r.commandGroup : undefined;
   if (group?.state === 'dangling') return 'pcb.addPour could not close its command group';
-  if (attempt.group.external && outcome === 'unknown') {
-    return 'pcb.addPour ended with an unknown outcome inside the joined command group';
+  // An unknown outcome is never released unsettled: a joined user group becomes dangling, and
+  // the internal reservation becomes a dangling record (the pour may still exist).
+  if (outcome === 'unknown') {
+    return attempt.group.external
+      ? 'pcb.addPour ended with an unknown outcome inside the joined command group'
+      : 'pcb.addPour ended with an unknown outcome';
   }
   return undefined;
 }

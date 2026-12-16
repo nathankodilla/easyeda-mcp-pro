@@ -10,6 +10,12 @@ import {
 import { fetchComponentPins } from './schematic-helpers.js';
 import { currentPcbProjectId } from './L1_pcb_primitives.js';
 import {
+  admittedPcbHandler,
+  isPcbWriteRequest,
+  isPcbWriterRefusedError,
+  runWithPcbWriterAdmission,
+} from './pcb-writer-admission.js';
+import {
   decodeBinaryPayload,
   isFileRefusal,
   safeFileName,
@@ -433,6 +439,29 @@ async function runPcbRegression(
   });
 }
 
+/**
+ * The PCB regression under the shared PCB writer admission (focused PCB pinned, admitted before
+ * the first write, held through the final read-back); a timed-out write leaves the dangling
+ * marker before release. A refusal is reported as a failed step: nothing was written.
+ */
+async function runAdmittedPcbRegression(
+  ctx: ToolContext,
+  steps: RegressionStep[],
+  projectId: string,
+): Promise<void> {
+  try {
+    await runWithPcbWriterAdmission(
+      ctx,
+      {},
+      { what: 'PCB live write regression', isUnknown: () => false },
+      (admitted) => runPcbRegression(admitted, steps, projectId),
+    );
+  } catch (err) {
+    if (!isPcbWriterRefusedError(err)) throw err;
+    steps.push({ id: 'pcb.writer_admission', ok: false, error: err.message });
+  }
+}
+
 const savedFileSchema = z.object({
   file_path: z.string(),
   file_name: z.string(),
@@ -460,6 +489,82 @@ function saveApiFileResult(ctx: ToolContext, result: unknown, target: string): S
     sha256: sha256Hex(decoded.bytes),
   };
   return { result: { $file: saved }, saved_file: saved };
+}
+
+const COMMAND_GROUP_PATH = /^PCB_Document\.(begin|commit|rollback|undoLast|redoLast)CommandGroup$/;
+
+/** A PCB_ method that may mutate the PCB: it runs under the shared PCB writer admission. */
+function isPcbNativeWritePath(path: unknown): boolean {
+  return (
+    typeof path === 'string' &&
+    isAllowedApiPath(path) &&
+    !COMMAND_GROUP_PATH.test(path) &&
+    path.startsWith('PCB_') &&
+    isPcbWriteRequest('api.call', { path })
+  );
+}
+
+/**
+ * Native command-group calls bypass the server's group tracking (admission, dangling markers),
+ * so a raw call could open a group that absorbs or rolls back another writer's work.
+ */
+function commandGroupPathRefusal(
+  params: unknown,
+): { ok: false; path: string; error: string } | null {
+  const path = (params as { path?: unknown } | null)?.path;
+  if (typeof path !== 'string' || !COMMAND_GROUP_PATH.test(path)) return null;
+  return {
+    ok: false,
+    path,
+    error: `${path} is not reachable through easyeda_api_call: command groups are tracked by the server. Use easyeda_pcb_command_group.`,
+  };
+}
+
+async function handleApiCall(ctx: ToolContext, params: unknown) {
+  const refused = disallowedPathRefusal(params) ?? commandGroupPathRefusal(params);
+  if (refused) return refused;
+  const { path, args, confirmWrite, maxDepth, includeMethods, saveFileResultAs } =
+    apiCallInputSchema.parse(params);
+  if (requiresWriteConfirmation(path) && !confirmWrite) {
+    return {
+      ok: false,
+      path,
+      requires_confirmation: true,
+      error: `Potentially mutating EasyEDA API method "${path}" requires confirmWrite=true.`,
+    };
+  }
+
+  try {
+    const bridgeParams: Record<string, unknown> = { path, args };
+    if (maxDepth !== undefined) bridgeParams.maxDepth = maxDepth;
+    if (includeMethods) bridgeParams.includeMethods = true;
+    const result = await ctx.bridge.call('api.call', bridgeParams);
+    const data = result as { path?: string; resolvedPath?: string; result?: unknown };
+    if (isEmptyCreateResult(path, data.result)) {
+      return {
+        ok: false,
+        path: data.path ?? path,
+        resolvedPath: data.resolvedPath,
+        error: `EasyEDA returned ${String(data.result)} for "${path}": nothing was created.`,
+      };
+    }
+    const saved = saveFileResultAs
+      ? saveApiFileResult(ctx, data.result, saveFileResultAs)
+      : undefined;
+    return {
+      ok: true,
+      path: data.path ?? path,
+      resolvedPath: data.resolvedPath,
+      result: data.result,
+      ...saved,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      path,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
 }
 
 function registerDiagnosticsApi(
@@ -499,52 +604,13 @@ function registerDiagnosticsApi(
       saved_file: savedFileSchema.optional(),
       save_error: z.string().optional(),
     }),
-    handler: async (ctx: ToolContext, params: unknown) => {
-      const refused = disallowedPathRefusal(params);
-      if (refused) return refused;
-      const { path, args, confirmWrite, maxDepth, includeMethods, saveFileResultAs } =
-        apiCallInputSchema.parse(params);
-      if (requiresWriteConfirmation(path) && !confirmWrite) {
-        return {
-          ok: false,
-          path,
-          requires_confirmation: true,
-          error: `Potentially mutating EasyEDA API method "${path}" requires confirmWrite=true.`,
-        };
-      }
-
-      try {
-        const bridgeParams: Record<string, unknown> = { path, args };
-        if (maxDepth !== undefined) bridgeParams.maxDepth = maxDepth;
-        if (includeMethods) bridgeParams.includeMethods = true;
-        const result = await ctx.bridge.call('api.call', bridgeParams);
-        const data = result as { path?: string; resolvedPath?: string; result?: unknown };
-        if (isEmptyCreateResult(path, data.result)) {
-          return {
-            ok: false,
-            path: data.path ?? path,
-            resolvedPath: data.resolvedPath,
-            error: `EasyEDA returned ${String(data.result)} for "${path}": nothing was created.`,
-          };
-        }
-        const saved = saveFileResultAs
-          ? saveApiFileResult(ctx, data.result, saveFileResultAs)
-          : undefined;
-        return {
-          ok: true,
-          path: data.path ?? path,
-          resolvedPath: data.resolvedPath,
-          result: data.result,
-          ...saved,
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          path,
-          error: err instanceof Error ? err.message : String(err),
-        };
-      }
-    },
+    handler: admittedPcbHandler(handleApiCall, {
+      what: 'easyeda_api_call',
+      applies: (params) => {
+        const p = params as { path?: unknown; confirmWrite?: unknown } | null;
+        return p?.confirmWrite === true && isPcbNativeWritePath(p.path);
+      },
+    }),
   });
 
   registry.register({
@@ -985,7 +1051,7 @@ function registerDiagnosticsApi(
         createdSchematicIds = await runSchematicRegression(ctx, projectId, testDeviceItem, steps);
       }
       if (scope === 'pcb' || scope === 'both') {
-        await runPcbRegression(ctx, steps, projectId);
+        await runAdmittedPcbRegression(ctx, steps, projectId);
       }
 
       if (createdSchematicIds.length > 0) {

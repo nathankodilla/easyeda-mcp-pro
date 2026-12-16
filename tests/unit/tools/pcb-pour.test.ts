@@ -550,6 +550,22 @@ describe('PCB pour and image tools', () => {
         expect(getOpenGroup('pcb-1')).toMatchObject({ groupId: 'g1', state: 'dangling' });
       });
 
+      it('never releases an unknown outcome as settled: the internal reservation turns dangling', async () => {
+        // The extension closed its own group (committed) but could not grade the pour.
+        bridge(() => ({
+          outcome: 'unknown',
+          commandGroup: { mechanism: 'command-group', groupId: 'g1', state: 'committed' },
+          errors: ['Pour.create returned no readable id'],
+        }));
+        const result = await pourTool().handler(context, APPLY);
+        expect(result).toMatchObject({ writeOutcome: 'unknown', verified: false });
+        expect(result.errors.join(' ')).toContain('ended with an unknown outcome');
+        expect(getOpenGroup('pcb-1')).toMatchObject({ state: 'dangling' });
+        calls = [];
+        const next = await pourTool().handler(context, APPLY);
+        expect(next).toMatchObject({ writeOutcome: 'not_attempted' });
+      });
+
       it('turns the reservation dangling after a timed-out RPC and releases it on a pre-write refusal', async () => {
         bridge(
           () => {

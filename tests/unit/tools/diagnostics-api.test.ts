@@ -3,6 +3,8 @@ import { registerBuiltinTools } from '../../../src/tools/register.js';
 import { EnvSchema } from '../../../src/config/env.js';
 import { ToolRegistry } from '../../../src/tools/registry.js';
 import { type ToolContext } from '../../../src/tools/types.js';
+import { getOpenGroup } from '../../../src/tools/pcb-command-group.js';
+import { ADMISSION_BLOCKERS, admissionRefusal, pcbWritesIn } from './pcb-admission-blockers.js';
 
 function createDevContext(bridgeCall = vi.fn()): ToolContext {
   const config = EnvSchema.parse({ NODE_ENV: 'test', TOOL_PROFILE: 'dev' });
@@ -11,7 +13,13 @@ function createDevContext(bridgeCall = vi.fn()): ToolContext {
     profile: 'dev',
     bridge: {
       connected: true,
-      call: bridgeCall,
+      // PCB writes pin the focused PCB first (shared writer admission): answer that read here.
+      call: (method: string, params?: { path?: string }, opts?: unknown) =>
+        method === 'api.call' && params?.path === 'DMT_SelectControl.getCurrentDocumentInfo'
+          ? Promise.resolve({ result: { uuid: 'pcb-focused', documentType: 3 } })
+          : opts === undefined
+            ? bridgeCall(method, params)
+            : bridgeCall(method, params, opts),
     },
     config,
   } as unknown as ToolContext;
@@ -44,6 +52,90 @@ describe('diagnostics API tools', () => {
     const result = await tool?.handler(createDevContext(call), { path, args: [] });
     expect(result).toMatchObject({ ok: false, requires_confirmation: true });
     expect(call).not.toHaveBeenCalled();
+  });
+
+  describe.each(ADMISSION_BLOCKERS)('shared PCB writer admission while %s', (_, block) => {
+    it('refuses a confirmed native PCB write before sending it', async () => {
+      block('pcb-focused');
+      const call = vi.fn();
+      const tool = createDevRegistry().get('easyeda_api_call')!;
+      await admissionRefusal(() =>
+        tool.handler(createDevContext(call), {
+          path: 'PCB_PrimitiveVia.create',
+          args: [],
+          confirmWrite: true,
+        }),
+      );
+      expect(call).not.toHaveBeenCalled();
+    });
+
+    it('still serves a PCB getter', async () => {
+      block('pcb-focused');
+      const call = vi.fn().mockResolvedValue({ result: [] });
+      const tool = createDevRegistry().get('easyeda_api_call')!;
+      await expect(
+        tool.handler(createDevContext(call), { path: 'PCB_PrimitiveVia.getAll', args: [] }),
+      ).resolves.toMatchObject({ ok: true });
+    });
+
+    it('refuses the PCB live write regression before its first write', async () => {
+      block('pcb-focused');
+      const call = vi.fn(async (method: string) =>
+        method === 'api.call' ? { result: { uuid: 'proj-focused' } } : {},
+      );
+      const result = (await createDevRegistry()
+        .get('easyeda_live_write_regression')!
+        .handler(createDevContext(call), {
+          testDeviceItem: { uuid: 'dev-uuid', libraryUuid: 'lib-uuid' },
+          scope: 'pcb',
+          confirmWrite: true,
+        })) as {
+        ok: boolean;
+        steps: Array<{ id: string; ok: boolean; error?: string }>;
+      };
+      expect(result.ok).toBe(false);
+      expect(result.steps.find((s) => s.id === 'pcb.writer_admission')?.error).toMatch(
+        /COMMAND_GROUP_(BUSY|DANGLING)/,
+      );
+      expect(pcbWritesIn(call.mock.calls)).toEqual([]);
+    });
+  });
+
+  it('refuses raw PCB command-group calls and points to easyeda_pcb_command_group', async () => {
+    const call = vi.fn();
+    const tool = createDevRegistry().get('easyeda_api_call')!;
+    for (const path of ['PCB_Document.beginCommandGroup', 'PCB_Document.commitCommandGroup']) {
+      const result = await tool.handler(createDevContext(call), {
+        path,
+        args: [],
+        confirmWrite: true,
+      });
+      expect(result).toMatchObject({ ok: false });
+      expect(JSON.stringify(result)).toMatch(/easyeda_pcb_command_group/);
+    }
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  it('settles a timed-out native PCB write as a dangling marker before release', async () => {
+    const call = vi.fn(async () => {
+      throw Object.assign(new Error('Bridge request timed out'), { code: 'BRIDGE_TIMEOUT' });
+    });
+    const tool = createDevRegistry().get('easyeda_api_call')!;
+    await tool
+      .handler(createDevContext(call), {
+        path: 'PCB_PrimitiveVia.create',
+        args: [],
+        confirmWrite: true,
+      })
+      .catch(() => undefined);
+    expect(call).toHaveBeenCalledWith(
+      'api.call',
+      expect.objectContaining({ path: 'PCB_PrimitiveVia.create', expectedPcbUuid: 'pcb-focused' }),
+    );
+    expect(getOpenGroup('pcb-focused')).toMatchObject({
+      owner: 'ungrouped-write',
+      state: 'dangling',
+    });
   });
 
   it.each(['PCB_PrimitivePour.getAll', 'DMT_Project.getCurrentProjectInfo'])(

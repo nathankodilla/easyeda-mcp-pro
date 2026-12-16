@@ -683,6 +683,9 @@ const placedComponentSchema = z.object({
   rotation: z.unknown().optional(),
   footprintUuid: z.unknown().optional(),
   footprintLibraryUuid: z.unknown().optional(),
+  // getState_Component() library device reference; older extensions omit both fields.
+  deviceUuid: z.unknown().optional(),
+  deviceLibraryUuid: z.unknown().optional(),
 });
 type PlacedComponent = z.infer<typeof placedComponentSchema>;
 
@@ -843,9 +846,30 @@ function footprintReferenceMatches(component: PlacedComponent, input: PlaceInput
   return component.footprintUuid === ref.uuid && component.footprintLibraryUuid === ref.libraryUuid;
 }
 
+/**
+ * A device placement's read-back device reference (pcb.listComponents deviceUuid /
+ * deviceLibraryUuid from getState_Component). 'unreported' when an older extension omits it
+ * or a value is not a string: never proof either way, so the placement stays unverified.
+ */
+type DeviceIdentity = 'not_applicable' | 'match' | 'mismatch' | 'unreported';
+
+function deviceIdentity(component: PlacedComponent, input: PlaceInput): DeviceIdentity {
+  const ref = input.component;
+  if (ref === undefined || ref.kind === 'footprint') return 'not_applicable';
+  const { deviceUuid, deviceLibraryUuid } = component;
+  if (typeof deviceUuid !== 'string' || typeof deviceLibraryUuid !== 'string') return 'unreported';
+  if (deviceUuid === '' || deviceLibraryUuid === '') return 'unreported';
+  return deviceUuid === ref.uuid && deviceLibraryUuid === ref.libraryUuid ? 'match' : 'mismatch';
+}
+
+const DEVICE_IDENTITY_UNREPORTED =
+  'DEVICE_IDENTITY_UNVERIFIED: pcb.listComponents did not report the placed device reference ' +
+  '(update the EasyEDA extension), so the device UUID could not be checked.';
+
 function placementMatches(component: PlacedComponent, input: PlaceInput): boolean {
   return (
     footprintReferenceMatches(component, input) &&
+    deviceIdentity(component, input) !== 'mismatch' &&
     closeTo(component.x, input.x) &&
     closeTo(component.y, input.y) &&
     component.layer === input.layer &&
@@ -874,14 +898,23 @@ function outcomeForSingleMatch(
 ): PlaceOutput {
   const extra = { plan: pc.plan, libraryItem: pc.libraryItem, primitiveId: added.primitiveId };
   const readBack = { added: [added], removed };
+  const unreported = deviceIdentity(added, pc.input) === 'unreported';
   if (pc.status === 'acknowledged') {
     // A pre-write component that vanished means the post-state is not "pre + one new".
+    const errors = [
+      ...(removed.length === 0
+        ? []
+        : [`Pre-write component(s) disappeared: ${removed.join(', ')}.`]),
+      ...(unreported ? [DEVICE_IDENTITY_UNREPORTED] : []),
+    ];
+    // An older extension that omits the device reference: applied (geometry matched) but
+    // not verified, so success reflects the write and verified stays false.
     return placeResult('apply', 'applied', {
       ...extra,
-      verified: removed.length === 0,
+      success: removed.length === 0,
+      verified: removed.length === 0 && !unreported,
       readBack,
-      errors:
-        removed.length === 0 ? [] : [`Pre-write component(s) disappeared: ${removed.join(', ')}.`],
+      errors,
     });
   }
   return placeResult('apply', 'applied_unacknowledged', {

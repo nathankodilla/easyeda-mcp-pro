@@ -29,6 +29,7 @@ import {
 } from './document-targeting.js';
 import { documentDomainForTool, focusLockModeFor } from './document-scope.js';
 import { isDocumentFocusBusyError, withDocumentFocusLock } from './document-focus-lock.js';
+import { isPcbWriterRefusedError } from './pcb-writer-admission.js';
 
 // ── Structured error codes ────────────────────────────────────────────────
 
@@ -821,6 +822,11 @@ function documentFocusFailureResponse(tool: ToolDefinition, err: unknown) {
   });
 }
 
+/** A PCB writer refusal (pin or admission): nothing was sent, so the outcome is known. */
+function refusalDetails(err: unknown): { code?: string; writeOutcome?: 'not_attempted' } {
+  return isPcbWriterRefusedError(err) ? { code: err.code, writeOutcome: err.writeOutcome } : {};
+}
+
 function toolFailureResponse(tool: ToolDefinition, context: ToolContext, err: unknown) {
   if (err instanceof ZodError) {
     return structuredErrorResponse({
@@ -871,7 +877,11 @@ function toolFailureResponse(tool: ToolDefinition, context: ToolContext, err: un
   return structuredErrorResponse({
     errorCode: ErrorCodes.TOOL_EXECUTION,
     message: `Tool "${tool.name}" failed: ${msg}`,
-    details: { toolName: tool.name, ...(documentSwitch ? { documentSwitch } : {}) },
+    details: {
+      toolName: tool.name,
+      ...refusalDetails(err),
+      ...(documentSwitch ? { documentSwitch } : {}),
+    },
   });
 }
 

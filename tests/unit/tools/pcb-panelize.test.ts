@@ -212,6 +212,9 @@ describe('easyeda_pcb_panelize', () => {
       const out = await run({ ...APPLY, ...CREATE });
       expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
       expect(errorsOf(out)).toContain('RENDER_UNOBSERVABLE');
+      // The unknown ungrouped create is settled as a dangling marker before release.
+      expect(errorsOf(out)).toContain('COMMAND_GROUP_DANGLING');
+      expect(getOpenGroup(PCB_UUID)).toMatchObject({ owner: 'ungrouped-write', state: 'dangling' });
     });
 
     it('keeps the baseline complete when a Pour and its Poured share one id', async () => {
@@ -542,6 +545,10 @@ describe('easyeda_pcb_panelize', () => {
       pcb.faults.set('PCB_Document.modifyPanelize', 'false');
       const out = await run({ ...APPLY, ...modify({ columns: 4 }) });
       expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      // An unknown modify never commits its internal group: it is left dangling.
+      expect(pcb.paths()).not.toContain('PCB_Document.commitCommandGroup');
+      expect(getOpenGroup(PCB_UUID)).toMatchObject({ owner: 'internal', state: 'dangling' });
+      expect(errorsOf(out)).toContain('COMMAND_GROUP_DANGLING');
     });
 
     it('rolls back false with a changed state through the group', async () => {
@@ -569,6 +576,7 @@ describe('easyeda_pcb_panelize', () => {
       const out = await run({ ...APPLY, ...modify({ columns: 4 }) });
       expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
       expect(errorsOf(out)).toContain('NOT_RESTORED');
+      expect(getOpenGroup(PCB_UUID)).toMatchObject({ owner: 'ungrouped-write', state: 'dangling' });
     });
 
     it('reports unknown on a timeout with one read-back and a dangling group', async () => {

@@ -18,6 +18,7 @@ import {
   type PinnedDocumentKind,
   type PinnedTargetDocument,
 } from './native-call-target.js';
+import { outcomeUnknown, runAdmittedWrite, tryAdmitPcbWriter } from './pcb-command-group.js';
 import type { ToolContext } from './types.js';
 
 /**
@@ -352,8 +353,16 @@ export async function runNativeOp<S>(
   if (op.mode === 'preview') {
     return buildOpOutput(frame, [], { writeOutcome: 'not_attempted', readBack: summary });
   }
-  const run = await runWrite(ctx, op, pinned);
-  // A timeout or native error may follow a committed write: read back, never retry.
-  const after = await readAfterWrite(ctx, op, pinned, run);
-  return applyResult(frame, op, run, before, after);
+  const apply = async () => {
+    const run = await runWrite(ctx, op, pinned);
+    // A timeout or native error may follow a committed write: read back, never retry.
+    const after = await readAfterWrite(ctx, op, pinned, run);
+    return applyResult(frame, op, run, before, after);
+  };
+  if (kind !== 'pcb') return apply();
+  // Shared PCB writer admission, taken immediately before the write and held through the
+  // read-back; an unknown verdict is settled (dangling marker) before it is released.
+  const admission = tryAdmitPcbWriter(pinned.uuid);
+  if ('refusal' in admission) return refuseOp(frame, [admission.refusal], summary);
+  return runAdmittedWrite(admission, op.write.path, outcomeUnknown, apply);
 }

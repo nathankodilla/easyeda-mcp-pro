@@ -169,7 +169,7 @@ describe('PCB read operations', () => {
         getState_PrimitiveId: () => 'c1',
         getState_Designator: () => 'R1',
         getState_Footprint: () => ({ name: 'R0603', uuid: 'fp-1', libraryUuid: 'lib-1' }),
-        getState_Component: () => ({ name: 'Resistor' }),
+        getState_Component: () => ({ name: 'Resistor', uuid: 'dev-1', libraryUuid: 'lib-2' }),
         getState_X: () => 10,
         getState_Y: () => 20,
         getState_Rotation: () => 90,
@@ -195,6 +195,9 @@ describe('PCB read operations', () => {
           footprintUuid: 'fp-1',
           footprintLibraryUuid: 'lib-1',
           deviceName: 'Resistor',
+          // The placed device reference, for server-side placement identity checks.
+          deviceUuid: 'dev-1',
+          deviceLibraryUuid: 'lib-2',
           x: 10,
           y: 20,
           rotation: 90,

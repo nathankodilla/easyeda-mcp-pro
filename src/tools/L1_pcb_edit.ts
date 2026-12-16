@@ -914,13 +914,67 @@ async function applyModify(mc: ModifyContext): Promise<PcbEditOutput> {
       mc.ctx,
       `easyeda-mcp modify ${mc.cls}`,
       groupOptions(mc.pin),
-      (handle) => modifyInGroup(mc, handle),
+      (handle) => settleInGroup(handle, modifyInGroup(mc, handle), modifyAmbiguity),
     );
   } catch (err) {
     return handleRunError(err, mc.stage, modifyProbe(mc), mc.extras);
   }
   const extras = { ...mc.extras, commandGroup: groupInfo(run) };
-  return MODIFY_FINALIZERS[run.result.status](mc, run, extras);
+  return withAmbiguousSettlement(run, await MODIFY_FINALIZERS[run.result.status](mc, run, extras));
+}
+
+/**
+ * Why a modify result is graded 'unknown' without a group rollback (see MODIFY_FINALIZERS), or
+ * undefined. Settled inside the run, so an internal group is not committed and an external or
+ * ungrouped reservation is not released unsettled.
+ */
+function modifyAmbiguity(result: ModifyResult): string | undefined {
+  switch (result.status) {
+    case 'unacknowledged':
+    case 'unattributed':
+    case 'misidentified':
+      return `modify outcome unknown (${result.status})`;
+    case 'unverified':
+      return result.acknowledged ? undefined : 'modify unacknowledged and read-back failed';
+    case 'mismatch':
+      return result.restore && result.restore.rollback !== 'compensated'
+        ? 'modify read-back mismatch and the restore was not verified'
+        : undefined;
+    default:
+      return undefined;
+  }
+}
+
+/** Mark the run ambiguous (handle.markAmbiguous) when the result is graded unknown. */
+async function settleInGroup<R>(
+  handle: PcbCommandGroupHandle,
+  pending: Promise<R>,
+  ambiguity: (result: R) => string | undefined,
+): Promise<R> {
+  const result = await pending;
+  const reason = ambiguity(result);
+  if (reason !== undefined) handle.markAmbiguous(reason);
+  return result;
+}
+
+/** An ambiguous run was settled before release: say which dangling record now blocks writes. */
+function withAmbiguousSettlement(
+  run: PcbCommandGroupRun<unknown>,
+  out: PcbEditOutput,
+): PcbEditOutput {
+  if (!run.ambiguous?.dangling) return out;
+  const hint = run.mechanism === 'none' ? UNGROUPED_DANGLING_HINT : DANGLING_GROUP_HINT;
+  const state =
+    run.mechanism === 'command-group'
+      ? `command group ${run.groupId ?? 'unknown'} was neither committed nor rolled back`
+      : 'the PCB was marked';
+  return {
+    ...out,
+    errors: [
+      ...out.errors,
+      `COMMAND_GROUP_DANGLING: the outcome is unknown, so ${state} and left dangling. ${hint}`,
+    ],
+  };
 }
 
 /** Checks that need the existing primitive: a dimension's coordinate count vs its type. */
@@ -1284,12 +1338,29 @@ async function runCreate(
       ctx,
       `easyeda-mcp ${spec.label}`,
       groupOptions(pin),
-      (handle) => createInGroup(cc, handle),
+      (handle) => settleInGroup(handle, createInGroup(cc, handle), createAmbiguity),
     );
   } catch (err) {
     return handleRunError(err, cc.stage, createProbe(cc), extras);
   }
-  return CREATE_FINALIZERS[run.result.status](cc, run, { ...extras, commandGroup: groupInfo(run) });
+  const out = await CREATE_FINALIZERS[run.result.status](cc, run, {
+    ...extras,
+    commandGroup: groupInfo(run),
+  });
+  return withAmbiguousSettlement(run, out);
+}
+
+/** Why a create result is graded 'unknown' without a group rollback, or undefined. */
+function createAmbiguity(result: CreateResult): string | undefined {
+  if (result.status === 'unidentified' && !result.rolledBack) {
+    return 'create returned no attributable primitive id';
+  }
+  if (result.status === 'mismatch' && result.compensation) {
+    return result.compensation.rollback === 'compensated'
+      ? undefined
+      : 'create read-back mismatch and the compensating delete was not verified';
+  }
+  return undefined;
 }
 
 // pad

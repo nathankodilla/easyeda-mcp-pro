@@ -212,6 +212,24 @@ describe('PCB edit tools', () => {
       expect((out.errors as string[])[0]).toContain('NATIVE_UNDEFINED');
     });
 
+    it('leaves the group dangling when an unacknowledged modify changed the state', async () => {
+      // Native returns no acknowledgement, yet the read-back shows the requested values.
+      const fake = pcb as unknown as {
+        modify: (cls: string, args: unknown[], fault: unknown) => unknown;
+      };
+      const modify = fake.modify.bind(pcb);
+      fake.modify = (cls, args) => {
+        modify(cls, args, undefined);
+        return null;
+      };
+      const out = await run(name, { ...APPLY, ...lineEdit({ lineWidth: 12 }) });
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect(pcb.paths()).not.toContain('PCB_Document.commitCommandGroup');
+      expect(pcb.paths()).not.toContain('PCB_Document.rollbackCommandGroup');
+      expect(getOpenGroup(PCB_UUID)).toMatchObject({ owner: 'internal', state: 'dangling' });
+      expect((out.errors as string[]).join(' ')).toContain('COMMAND_GROUP_DANGLING');
+    });
+
     it('leaves a timed-out group dangling, reads back once and never rolls back', async () => {
       pcb.faults.set('PCB_PrimitiveLine.modify', 'timeout');
       const out = await run(name, { ...APPLY, ...lineEdit({ lineWidth: 12 }) });
@@ -566,6 +584,10 @@ describe('PCB edit tools', () => {
       const out = await run(name, pad);
       expect(out.writeOutcome).toBe('unknown');
       expect((out.errors as string[]).join(' ')).toContain('BASELINE_CHANGED');
+      // An unknown create never commits its internal group: it is left dangling.
+      expect(pcb.paths()).not.toContain('PCB_Document.commitCommandGroup');
+      expect(getOpenGroup(PCB_UUID)).toMatchObject({ owner: 'internal', state: 'dangling' });
+      expect((out.errors as string[]).join(' ')).toContain('COMMAND_GROUP_DANGLING');
     });
 
     it('does not claim compensation when a baseline id vanished during the create', async () => {

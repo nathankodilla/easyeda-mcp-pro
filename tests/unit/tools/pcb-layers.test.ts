@@ -2,6 +2,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { ToolRegistry, handleRegisteredToolCall } from '../../../src/tools/registry.js';
 import { registerPcbLayerTools } from '../../../src/tools/L1_pcb_layers.js';
 import type { ToolContext } from '../../../src/tools/types.js';
+import {
+  getOpenGroup,
+  resetPcbCommandGroupsForTests,
+} from '../../../src/tools/pcb-command-group.js';
+import { ADMISSION_BLOCKERS } from './pcb-admission-blockers.js';
 
 type Json = Record<string, unknown>;
 type Fault = 'timeout' | 'false' | 'noop' | 'throw' | 'mismatch';
@@ -263,6 +268,22 @@ describe('PCB layer tools (stream F)', () => {
     expect(pcb.writes()).toEqual([]);
   });
 
+  describe('shared PCB writer admission', () => {
+    it.each(ADMISSION_BLOCKERS)('refuses every layer write while %s', async (_, block) => {
+      block('pcb-1');
+      for (const [run, input] of [
+        [layerTool, { action: 'lock', layers: [1] }],
+        [layerTool, { action: 'remove_custom', layer: 71, acknowledgeLayerLoss: true }],
+        [stackTool, { action: 'set_default', configurationName: 'Thick' }],
+      ] as const) {
+        const out = await run({ ...input, ...apply });
+        expect(out).toMatchObject({ writeOutcome: 'not_attempted' });
+        expect((out.errors as string[]).join(' ')).toMatch(/COMMAND_GROUP_(BUSY|DANGLING)/);
+      }
+      expect(pcb.writes()).toEqual([]);
+    });
+  });
+
   describe('lock / unlock', () => {
     it('previews without writing and pins the focused PCB on every native call', async () => {
       const out = await layerTool({ action: 'lock', layers: [1, 15] });
@@ -503,6 +524,10 @@ describe('PCB layer tools (stream F)', () => {
         const out = await stackTool({ action, ...extra, ...apply });
         expect(out.writeOutcome).toBe('unknown');
         expect(afterCall(path)).toEqual([]);
+        // The unknown outcome was settled before the admission was released.
+        expect(getOpenGroup('pcb-1')).toMatchObject({ owner: 'ungrouped-write' });
+        expect((out.errors as string[]).join(' ')).toMatch(/COMMAND_GROUP_DANGLING/);
+        resetPcbCommandGroupsForTests();
       }
     });
 
@@ -511,6 +536,8 @@ describe('PCB layer tools (stream F)', () => {
       const lock = await layerTool({ action: 'lock', layers: [1], ...apply });
       expect(lock.writeOutcome).toBe('unknown');
       expect(afterCall('PCB_Layer.lockLayer')).toEqual(['PCB_Layer.getAllLayers']);
+      expect(getOpenGroup('pcb-1')).toMatchObject({ owner: 'ungrouped-write' });
+      resetPcbCommandGroupsForTests();
       pcb.calls = [];
       pcb.faults.set('PCB_Layer.removeLayer', 'timeout');
       const remove = await layerTool({

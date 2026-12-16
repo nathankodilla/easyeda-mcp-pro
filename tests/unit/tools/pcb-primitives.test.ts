@@ -459,7 +459,16 @@ describe('PCB primitive tools', () => {
     const device = { libraryUuid: 'lib-1', uuid: 'dev-1' };
     const placeInput = { component: device, x: 1000, y: 2000, rotation: 90, layer: 1 };
     const existing = { primitiveId: 'c-old', x: 0, y: 0, layer: 1, rotation: 0 };
-    const placed = { primitiveId: 'c-new', x: 1000, y: 2000, layer: 1, rotation: 90 };
+    // pcb.listComponents reports the placed device reference (getState_Component).
+    const placed = {
+      primitiveId: 'c-new',
+      x: 1000,
+      y: 2000,
+      layer: 1,
+      rotation: 90,
+      deviceUuid: 'dev-1',
+      deviceLibraryUuid: 'lib-1',
+    };
 
     function listSequence(...lists: unknown[][]) {
       let index = 0;
@@ -554,6 +563,42 @@ describe('PCB primitive tools', () => {
         errors: [],
       });
       expect(result).not.toHaveProperty('remediation');
+    });
+
+    it('keeps a device placement unverified when the extension omits the device reference', async () => {
+      const { deviceUuid: _u, deviceLibraryUuid: _l, ...withoutDevice } = placed;
+      native(
+        {
+          'LIB_Device.get': () => ({ uuid: 'dev-1', libraryUuid: 'lib-1' }),
+          'PCB_PrimitiveComponent.create': () => ({ state: { PrimitiveId: 'c-new' } }),
+        },
+        listSequence([existing], [existing, withoutDevice]),
+      );
+      const result = await registry
+        .get('easyeda_pcb_place_component')
+        ?.handler(context, { ...placeInput, mode: 'apply', confirmWrite: true });
+      expect(result).toMatchObject({
+        success: true,
+        writeOutcome: 'applied',
+        verified: false,
+        primitiveId: 'c-new',
+        errors: [expect.stringContaining('DEVICE_IDENTITY_UNVERIFIED')],
+      });
+    });
+
+    it('never matches a placed component whose device reference differs', async () => {
+      native(
+        {
+          'LIB_Device.get': () => ({ uuid: 'dev-1', libraryUuid: 'lib-1' }),
+          'PCB_PrimitiveComponent.create': () => ({ state: { PrimitiveId: 'c-new' } }),
+        },
+        listSequence([existing], [existing, { ...placed, deviceUuid: 'dev-other' }]),
+      );
+      const result = await registry
+        .get('easyeda_pcb_place_component')
+        ?.handler(context, { ...placeInput, mode: 'apply', confirmWrite: true });
+      expect(result).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect(result?.errors?.join(' ')).toContain('without a unique match');
     });
 
     it('reports unknown after one read-back when create times out and nothing appears', async () => {
@@ -843,7 +888,15 @@ describe('PCB primitive tools', () => {
 
     it('carries the pinned PCB on the place_component pre-read, create and read-back', async () => {
       const existing = { primitiveId: 'c-old', x: 0, y: 0, layer: 1, rotation: 0 };
-      const placed = { primitiveId: 'c-new', x: 1000, y: 2000, layer: 1, rotation: 90 };
+      const placed = {
+        primitiveId: 'c-new',
+        x: 1000,
+        y: 2000,
+        layer: 1,
+        rotation: 90,
+        deviceUuid: 'dev-1',
+        deviceLibraryUuid: 'lib-1',
+      };
       let listed = 0;
       native(
         {
