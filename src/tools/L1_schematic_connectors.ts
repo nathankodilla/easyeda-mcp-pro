@@ -1,7 +1,12 @@
 import { z } from 'zod';
 import { type EnvConfig } from '../config/env.js';
 import { newIds } from '../pcb-layout/auto-job-plan.js';
-import { nativePrimitiveId, nativeState, type WriteOutcome } from './native-call.js';
+import {
+  isBridgeTimeout,
+  nativePrimitiveId,
+  nativeState,
+  type WriteOutcome,
+} from './native-call.js';
 import { type PinnedTargetDocument } from './native-call-target.js';
 import {
   applyGate,
@@ -244,12 +249,29 @@ async function readCreated(
   pin: PinnedTargetDocument,
   spec: ConnectorSpec,
   id: string,
-): Promise<{ state?: Record<string, unknown>; error?: string }> {
+): Promise<{ state?: Record<string, unknown>; error?: string; timedOut?: boolean }> {
   try {
     return { state: nativeState(await pinnedCall(ctx, pin, `${spec.readClass}.get`, [id])) };
   } catch (error) {
-    return { error: describeError(error, `${spec.readClass}.get`) };
+    return {
+      error: describeError(error, `${spec.readClass}.get`),
+      timedOut: isBridgeTimeout(error),
+    };
   }
+}
+
+/** The read-back must report exactly the requested PrimitiveId before any field counts. */
+function readBackIdentity(
+  state: Record<string, unknown> | undefined,
+  id: string,
+  spec: ConnectorSpec,
+): string | undefined {
+  if (!state) return undefined; // handled as an unreadable primitive by stateMismatches
+  const readId = state.PrimitiveId;
+  if (readId === id) return undefined;
+  return readId === undefined || readId === null || readId === ''
+    ? `READ_BACK_IDENTITY_MISSING: ${spec.readClass}.get(${id}) reported no PrimitiveId; the read-back is inconclusive.`
+    : `READ_BACK_IDENTITY_MISMATCH: ${spec.readClass}.get(${id}) returned primitive ${JSON.stringify(readId)}; the read-back is inconclusive.`;
 }
 
 async function verifyCreated(
@@ -262,11 +284,22 @@ async function verifyCreated(
   const spec = SPECS[input.kind];
   const read = await readCreated(ctx, pin, spec, id);
   if (read.error) {
+    // A timed-out read-back stays typed: the created primitive's state is unknown.
     return buildOpOutput(frame, [], {
-      writeOutcome: 'applied',
+      writeOutcome: read.timedOut ? 'unknown' : 'applied',
       verified: false,
       readBack: { primitiveId: id },
       errors: [`READ_BACK_FAILED: ${read.error} Native returned primitive ${id}.`],
+    });
+  }
+  const identity = readBackIdentity(read.state, id, spec);
+  if (identity) {
+    // A missing or different PrimitiveId proves nothing about the created primitive.
+    return buildOpOutput(frame, [], {
+      writeOutcome: 'unknown',
+      verified: false,
+      readBack: { primitiveId: id, state: read.state ?? null },
+      errors: [identity],
     });
   }
   const { problems, missing } = stateMismatches(read.state, input, spec);

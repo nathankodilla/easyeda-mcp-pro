@@ -669,4 +669,56 @@ describe('editor selection and view tools', () => {
       expect(afterWrite('PCB_Layer.setLayerVisible')).toEqual(['PCB_Layer.getAllLayers']);
     });
   });
+
+  describe('codex-r5 #14: read-back timeouts stay typed', () => {
+    /** Time out `path` only after `write` has been sent. */
+    function timeoutAfter(write: string, path: string) {
+      const realBridge = editor.bridge.bind(editor);
+      let wrote = false;
+      editor.bridge = (method: string, params: Json) => {
+        if (params.path === write) wrote = true;
+        if (wrote && params.path === path) {
+          editor.calls.push({ path, args: [], guard: {} });
+          throw Object.assign(new Error('Bridge request timed out'), { code: 'BRIDGE_TIMEOUT' });
+        }
+        return realBridge(method, params);
+      };
+    }
+
+    it('reports unknown, never applied, when the active-layer read-back times out', async () => {
+      timeoutAfter('PCB_Layer.selectLayer', 'PCB_Layer.getCurrentLayer');
+      const out = await run('easyeda_pcb_view', { action: 'active_layer', layer: 2 });
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect((out.errors as string[]).join(' ')).toContain('BRIDGE_TIMEOUT');
+    });
+
+    it('reports unknown, never applied, when the selection read-back times out', async () => {
+      timeoutAfter(
+        'PCB_SelectControl.doSelectPrimitives',
+        'PCB_SelectControl.getAllSelectedPrimitives_PrimitiveId',
+      );
+      const out = await run('easyeda_select', {
+        action: 'select',
+        primitiveIds: ['p1'],
+        clearFirst: false,
+      });
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+    });
+
+    it('reports unknown, never applied, when the camera read-back times out', async () => {
+      timeoutAfter('PCB_3DPreview.setCamera', 'PCB_3DPreview.getCamera');
+      const out = await run('easyeda_pcb_view', {
+        action: 'set_3d_camera',
+        camera: { scale: 2 },
+      });
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+    });
+
+    it('refuses on a selection list with a repeated id', async () => {
+      editor.selected.PCB = ['p0', 'p0'];
+      const out = await run('easyeda_select', { action: 'select', primitiveIds: ['p1'] });
+      expect(out).toMatchObject({ writeOutcome: 'not_attempted' });
+      expect(editor.writes()).toEqual([]);
+    });
+  });
 });

@@ -87,7 +87,12 @@ class FakeBoard {
   }
 
   private nativeCopper(): number {
-    if (this.nativeCopperCount === undefined) throw new Error('not a function');
+    // Mirrors api-runtime.ts: an absent native method is reported as METHOD_NOT_FOUND.
+    if (this.nativeCopperCount === undefined) {
+      throw Object.assign(new Error('No EasyEDA API implementation found'), {
+        code: 'METHOD_NOT_FOUND',
+      });
+    }
     return this.nativeCopperCount === 'derived' ? this.copperCount() : this.nativeCopperCount;
   }
 
@@ -1208,6 +1213,56 @@ describe('PCB setup tools', () => {
       board.faults.set('PCB_Document.clearRouting', 'throw');
       await run('easyeda_pcb_clear_routing', { ...apply, acknowledgeRoutingLoss: true });
       expect(callsAfter('PCB_Document.clearRouting').length).toBeGreaterThan(1);
+    });
+  });
+
+  describe('R5 review #14: verification timeouts stay typed', () => {
+    const name = 'easyeda_pcb_set_copper_layer_count';
+    const COUNTER = 'PCB_Layer.getTheNumberOfCopperLayers';
+
+    it('refuses when the copper-layer counter times out in preflight, never falling back', async () => {
+      board.nativeCopperCount = 'derived';
+      board.faults.set(COUNTER, 'timeout');
+      const out = await run(name, { ...apply, layerCount: 4 });
+      expect(out).toMatchObject({ writeOutcome: 'not_attempted', verified: false });
+      expect((out.errors as string[])[0]).toContain('BRIDGE_TIMEOUT');
+      expect(board.writes()).toEqual([]);
+    });
+
+    it('refuses when the counter throws natively instead of treating it as a capability gap', async () => {
+      board.nativeCopperCount = 'derived';
+      board.faults.set(COUNTER, 'throw');
+      const out = await run(name, { ...apply, layerCount: 4 });
+      expect(out).toMatchObject({ writeOutcome: 'not_attempted' });
+      expect(board.writes()).toEqual([]);
+    });
+
+    it('keeps a read-back counter timeout unknown, never verified', async () => {
+      board.nativeCopperCount = 'derived';
+      board.beforeWrite = () => board.faults.set(COUNTER, 'timeout');
+      const out = await run(name, { ...apply, layerCount: 4 });
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect((out.errors as string[]).join(' ')).toContain('BRIDGE_TIMEOUT');
+      const writeIndex = board.calls.findIndex(
+        (c) => c.path === 'PCB_Layer.setTheNumberOfCopperLayers',
+      );
+      // getAllLayers then the timed-out counter: nothing else after the timeout.
+      expect(board.calls.slice(writeIndex + 1).map((c) => c.path)).toEqual([
+        'PCB_Layer.getAllLayers',
+        COUNTER,
+      ]);
+    });
+
+    it('treats a duplicated component id as an unreadable fanout inventory', async () => {
+      board.components = ['comp-1', 'comp-1'];
+      const out = await run('easyeda_pcb_fanout', {
+        ...apply,
+        componentIds: ['comp-1'],
+        fanoutType: 'BGA',
+      });
+      expect(out).toMatchObject({ writeOutcome: 'not_attempted' });
+      expect((out.errors as string[])[0]).toContain('NATIVE_RESULT_INVALID');
+      expect(board.writes()).toEqual([]);
     });
   });
 });

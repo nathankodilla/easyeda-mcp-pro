@@ -290,6 +290,19 @@ async function createFailure(
   return reconcileCreate(ctx, spec, before, timedOut, [message]);
 }
 
+/** The read-back must report exactly the requested primitive id before any property counts. */
+export function readBackIdentityError(
+  className: string,
+  primitiveId: string,
+  state: Record<string, unknown>,
+): string | undefined {
+  const readId = state.PrimitiveId;
+  if (readId === primitiveId) return undefined;
+  return readId === undefined || readId === null || readId === ''
+    ? `READ_BACK_IDENTITY_MISSING: ${className}.get(${primitiveId}) reported no PrimitiveId; the read-back is inconclusive.`
+    : `READ_BACK_IDENTITY_MISMATCH: ${className}.get(${primitiveId}) returned primitive ${JSON.stringify(readId)}; the read-back is inconclusive.`;
+}
+
 async function verifyCreated(
   ctx: ToolContext,
   spec: NativeCreateSpec,
@@ -311,6 +324,16 @@ async function verifyCreated(
       primitiveId,
       plan,
       errors: [`${spec.className}.get returned no primitive for ${primitiveId}.`],
+    });
+  }
+  const identityError = readBackIdentityError(spec.className, primitiveId, state);
+  if (identityError) {
+    // A missing or different identity proves nothing about the created primitive.
+    return createResult('apply', 'unknown', {
+      primitiveId,
+      plan,
+      readBack: pickState(state, Object.keys(spec.expected)),
+      errors: [identityError],
     });
   }
   const errors = stateMismatches(spec.expected, state);
@@ -584,6 +607,8 @@ const placedComponentSchema = z.object({
   y: z.unknown(),
   layer: z.unknown(),
   rotation: z.unknown().optional(),
+  footprintUuid: z.unknown().optional(),
+  footprintLibraryUuid: z.unknown().optional(),
 });
 type PlacedComponent = z.infer<typeof placedComponentSchema>;
 
@@ -700,6 +725,10 @@ async function listPlacedComponents(
     .array(placedComponentSchema)
     .safeParse(isRecord(result) ? result.items : undefined);
   if (!parsed.success) throw new Error('pcb.listComponents returned an unexpected shape.');
+  // The unpaged list must cover the reported total; a short page is not a complete inventory.
+  if (!isRecord(result) || result.total !== parsed.data.length) {
+    throw new Error('pcb.listComponents returned an incomplete inventory; unreadable.');
+  }
   // A blank or repeated identity makes the inventory unreadable rather than shorter.
   if (!validIdInventory(parsed.data.map((component) => component.primitiveId))) {
     throw new Error('pcb.listComponents returned a blank or duplicated primitiveId; unreadable.');
@@ -726,8 +755,16 @@ export function rotationMatches(actual: unknown, expected: number): boolean {
   return Math.min(delta, 360 - delta) <= ROTATION_TOLERANCE_DEG;
 }
 
+/** A footprint placement must read back the requested library footprint reference. */
+function footprintReferenceMatches(component: PlacedComponent, input: PlaceInput): boolean {
+  const ref = input.component;
+  if (ref?.kind !== 'footprint') return true;
+  return component.footprintUuid === ref.uuid && component.footprintLibraryUuid === ref.libraryUuid;
+}
+
 function placementMatches(component: PlacedComponent, input: PlaceInput): boolean {
   return (
+    footprintReferenceMatches(component, input) &&
     closeTo(component.x, input.x) &&
     closeTo(component.y, input.y) &&
     component.layer === input.layer &&

@@ -1038,4 +1038,124 @@ describe('PCB primitive tools', () => {
       expect(result?.error).toContain('CREATE_NOT_FRESH');
     });
   });
+
+  describe('R5 review #13: read-back identity before property verification', () => {
+    const apply = { mode: 'apply', confirmWrite: true };
+
+    it('does not verify a fresh arc id whose get() returns a different primitive', async () => {
+      native({
+        'PCB_PrimitiveArc.getAllPrimitiveId': () => ['old'],
+        'PCB_PrimitiveArc.create': () => ({ state: { ...arcState, PrimitiveId: 'new' } }),
+        // Same geometry, but the read-back object is the pre-existing arc.
+        'PCB_PrimitiveArc.get': () => ({ state: { ...arcState, PrimitiveId: 'old' } }),
+      });
+      const result = await registry
+        .get('easyeda_pcb_add_arc')
+        ?.handler(context, { ...arcInput, ...apply });
+      expect(result).toMatchObject({
+        success: false,
+        writeOutcome: 'unknown',
+        verified: false,
+        primitiveId: 'new',
+      });
+      expect(result?.errors.join(' ')).toContain('READ_BACK_IDENTITY_MISMATCH');
+    });
+
+    it('does not verify a read-back that reports no PrimitiveId', async () => {
+      const { PrimitiveId: _omitted, ...anonymous } = arcState;
+      native({
+        'PCB_PrimitiveArc.getAllPrimitiveId': () => [],
+        'PCB_PrimitiveArc.create': () => ({ state: { ...arcState, PrimitiveId: 'new' } }),
+        'PCB_PrimitiveArc.get': () => ({ state: anonymous }),
+      });
+      const result = await registry
+        .get('easyeda_pcb_add_arc')
+        ?.handler(context, { ...arcInput, ...apply });
+      expect(result).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect(result?.errors.join(' ')).toContain('READ_BACK_IDENTITY_MISSING');
+    });
+
+    it('does not verify a dimension whose read-back identifies another primitive', async () => {
+      const coordinates = [0, 0, 0, -200, 2000, -200, 2000, 0];
+      native({
+        'PCB_PrimitiveDimension.getAllPrimitiveId': () => ['old'],
+        'PCB_PrimitiveDimension.create': () => ({ state: { PrimitiveId: 'new' } }),
+        'PCB_PrimitiveDimension.get': () => ({
+          state: {
+            PrimitiveId: 'old',
+            DimensionType: 'Length Dimension',
+            CoordinateSet: coordinates,
+            Layer: 3,
+            Unit: 'mm',
+          },
+        }),
+      });
+      const result = await registry
+        .get('easyeda_pcb_add_dimension')
+        ?.handler(context, { type: 'length', coordinates, layer: 3, unit: 'mm', ...apply });
+      expect(result).toMatchObject({ writeOutcome: 'unknown', verified: false });
+    });
+
+    const footprint = { libraryUuid: 'lib-1', uuid: 'fp-1', kind: 'footprint' };
+    const placeInput = { component: footprint, x: 1000, y: 2000, rotation: 90, layer: 1, ...apply };
+    const fpPlaced = {
+      primitiveId: 'c-new',
+      x: 1000,
+      y: 2000,
+      layer: 1,
+      rotation: 90,
+      footprintUuid: 'fp-1',
+      footprintLibraryUuid: 'lib-1',
+    };
+    function lists(...seq: Array<{ total: number; items: unknown[] }>) {
+      let index = 0;
+      return (call: Call) => {
+        if (call.method !== 'pcb.listComponents') throw new Error(`unexpected ${call.method}`);
+        return seq[Math.min(index++, seq.length - 1)];
+      };
+    }
+    const libFootprint = { 'LIB_Footprint.get': () => ({ uuid: 'fp-1', libraryUuid: 'lib-1' }) };
+
+    it('verifies a footprint placement whose read-back names the requested footprint', async () => {
+      native(
+        {
+          ...libFootprint,
+          'PCB_PrimitiveComponent.create': () => ({ state: { PrimitiveId: 'c-new' } }),
+        },
+        lists({ total: 0, items: [] }, { total: 1, items: [fpPlaced] }),
+      );
+      const result = await registry
+        .get('easyeda_pcb_place_component')
+        ?.handler(context, placeInput);
+      expect(result).toMatchObject({ writeOutcome: 'applied', verified: true });
+    });
+
+    it('does not verify a footprint placement whose read-back names another footprint', async () => {
+      native(
+        {
+          ...libFootprint,
+          'PCB_PrimitiveComponent.create': () => ({ state: { PrimitiveId: 'c-new' } }),
+        },
+        lists(
+          { total: 0, items: [] },
+          { total: 1, items: [{ ...fpPlaced, footprintUuid: 'fp-9' }] },
+        ),
+      );
+      const result = await registry
+        .get('easyeda_pcb_place_component')
+        ?.handler(context, placeInput);
+      expect(result).toMatchObject({ writeOutcome: 'unknown', verified: false });
+    });
+
+    it('treats a component list shorter than its total as unreadable', async () => {
+      native(
+        { ...libFootprint, 'PCB_PrimitiveComponent.create': () => null },
+        lists({ total: 0, items: [] }, { total: 2, items: [] }),
+      );
+      const result = await registry
+        .get('easyeda_pcb_place_component')
+        ?.handler(context, placeInput);
+      expect(result).toMatchObject({ writeOutcome: 'unknown', readBack: { readable: false } });
+    });
+  });
 });
