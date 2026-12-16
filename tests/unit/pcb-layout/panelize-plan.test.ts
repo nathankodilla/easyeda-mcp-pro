@@ -1,8 +1,13 @@
 import { describe, expect, it } from 'vitest';
 import {
+  PANELIZE_INVENTORY_CLASSES,
+  PRIMITIVE_TYPE_CLASS,
   classifyOwnership,
   compareRequested,
   judgeModify,
+  planDeletion,
+  provesUnchanged,
+  validateIdInventory,
   panelizeParamProblems,
   panelizeParamWarnings,
   parsePanelizeCreateResult,
@@ -87,6 +92,63 @@ describe('panelize plan', () => {
     });
   });
 
+  it('never classifies the render primitive as fresh', () => {
+    const ids = new Set(['old']);
+    expect(classifyOwnership(['r', 'new'], { ids, complete: true }, 'r')).toEqual({
+      fresh: ['new'],
+      stale: [],
+      unproven: ['r'],
+    });
+    expect(classifyOwnership(['old'], { ids, complete: true }, 'old').stale).toEqual(['old']);
+  });
+
+  it('derives the inventory classes from the one deletion mapping', () => {
+    expect([...PANELIZE_INVENTORY_CLASSES].sort()).toEqual(
+      [...new Set(Object.values(PRIMITIVE_TYPE_CLASS))].sort(),
+    );
+    expect(PANELIZE_INVENTORY_CLASSES).toContain('PCB_PrimitiveAttribute');
+    expect(PANELIZE_INVENTORY_CLASSES).toContain('PCB_PrimitivePoured');
+  });
+
+  it('accepts only arrays of unique, non-blank, trimmed id strings', () => {
+    expect(validateIdInventory(['a', 'b'])).toEqual({ ids: ['a', 'b'] });
+    expect(validateIdInventory([])).toEqual({ ids: [] });
+    for (const bad of [undefined, null, 'a', ['a', 'a'], ['a', ''], [' a'], ['a', 3]]) {
+      expect(validateIdInventory(bad), JSON.stringify(bad)).toHaveProperty('problem');
+    }
+  });
+
+  it('deletes only through a class with a complete baseline that does not list the id', () => {
+    const classes = new Map([
+      ['PCB_PrimitiveLine', new Set(['old-line'])],
+      ['PCB_PrimitivePad', new Set<string>()],
+    ]);
+    const types = new Map<string, string | undefined>([
+      ['l1', 'Line'],
+      ['p1', 'Pad'],
+      ['a1', 'Attribute'],
+      ['old-line', 'Pad'],
+      ['cp1', 'ComponentPad'],
+      ['u1', undefined],
+    ]);
+    const plan = planDeletion(types, { complete: true, classes });
+    expect([...plan.byClass]).toEqual([
+      ['PCB_PrimitiveLine', ['l1']],
+      ['PCB_PrimitivePad', ['p1']],
+    ]);
+    expect(plan.refused).toEqual(['a1', 'old-line', 'cp1', 'u1']);
+    const incomplete = planDeletion(types, { complete: false, classes });
+    expect(incomplete.byClass.size).toBe(0);
+    expect(incomplete.refused).toHaveLength(types.size);
+  });
+
+  it('proves an unchanged state only when the requested fields are observable in both', () => {
+    expect(provesUnchanged(['row'], { Row: 1 }, { Row: 1 })).toBe(true);
+    expect(provesUnchanged(['row'], { PrimitiveId: 'r' }, { PrimitiveId: 'r' })).toBe(false);
+    expect(provesUnchanged(['row'], { Row: 1 }, undefined)).toBe(false);
+    expect(provesUnchanged([], { Row: 1 }, { Row: 1 })).toBe(false);
+  });
+
   it('compares numbers with a small tolerance and structures deeply', () => {
     expect(valuesEqual(236.22, 236.2205)).toBe(true);
     expect(valuesEqual(236.22, 236.3)).toBe(false);
@@ -122,6 +184,8 @@ describe('panelize plan', () => {
       expect(judgeModify(false, match, { Row: 1 }, { Row: 2 })).toBe('rejected_changed');
       expect(judgeModify(false, unverifiable, undefined, { Row: 1 })).toBe('rejected_unknown');
       expect(judgeModify(false, unverifiable, { Row: 1 }, undefined)).toBe('rejected_unknown');
+      // Equal states that hide the requested field prove nothing.
+      expect(judgeModify(false, unverifiable, { Id: 'r' }, { Id: 'r' })).toBe('rejected_unknown');
     });
   });
 });

@@ -13,7 +13,7 @@ export type PanelFault =
   | 'undefined'
   /** createPanelize: generate, then return a result with a non-string render id. */
   | 'malformed'
-  /** createPanelize: generate, then also list the baseline id line-1. */
+  /** createPanelize: generate, then also list the baseline id `staleId` (default line-1). */
   | 'stale'
   /** createPanelize: generate, then also list an id that was never created. */
   | 'ghost'
@@ -26,11 +26,26 @@ export type PanelFault =
 
 export const PCB_UUID = 'pcb-1';
 
-const CLASS_OF_TYPE: Record<string, string> = {
-  Line: 'PCB_PrimitiveLine',
-  Pad: 'PCB_PrimitivePad',
-  Component: 'PCB_PrimitiveComponent',
-};
+/** Every EPCB_PrimitiveType with its own class (d.ts 0.4.33), as the tool maps them. */
+const CLASS_OF_TYPE: Record<string, string> = Object.fromEntries(
+  [
+    'Arc',
+    'Component',
+    'Pad',
+    'Polyline',
+    'Pour',
+    'Fill',
+    'Region',
+    'Line',
+    'Via',
+    'Dimension',
+    'Image',
+    'Object',
+    'Poured',
+    'String',
+    'Attribute',
+  ].map((type) => [type, `PCB_Primitive${type}`]),
+);
 
 function coded(message: string, code: string): Error {
   return Object.assign(new Error(message), { code });
@@ -58,6 +73,20 @@ export class FakePanelPcb {
   renders = new Map<string, Json>();
   /** False hides render primitives from PCB_Primitive getters (not exposed natively). */
   renderReadable = true;
+  /**
+   * The d.ts guarantees only getState_PrimitiveId/PrimitiveType on IPCB_Primitive, and
+   * EPCB_PrimitiveType has no panel member: by default a render primitive reads back as its id
+   * only. True opts in to OPTIONAL runtime getters for the IPCB_PanelizeParam fields.
+   */
+  renderFieldsExposed = false;
+  /** How a render read identifies itself: its own id, no id, or another primitive's id. */
+  renderIdentity: 'own' | 'missing' | 'other' = 'own';
+  /** The baseline id the 'stale' fault lists as created. */
+  staleId = 'line-1';
+  /** Skip a path's fault for its first n calls. */
+  faultSkip = new Map<string, number>();
+  /** Replace a class's getAllPrimitiveId reply (malformed-inventory tests). */
+  inventoryReply = new Map<string, unknown>();
   /** False drops PrimitiveType from primitive state (type not exposed). */
   typeExposed = true;
   faults = new Map<string, PanelFault>();
@@ -72,6 +101,11 @@ export class FakePanelPcb {
   }
 
   private raiseFault(path: string): PanelFault | undefined {
+    const skip = this.faultSkip.get(path) ?? 0;
+    if (skip > 0) {
+      this.faultSkip.set(path, skip - 1);
+      return undefined;
+    }
     const fault = this.faults.get(path);
     if (fault === 'timeout') throw coded('Bridge request timed out', 'BRIDGE_TIMEOUT');
     if (fault === 'unavailable')
@@ -107,7 +141,7 @@ export class FakePanelPcb {
     if (params.createPositionHole !== false) for (let i = 0; i < 4; i++) ids.push(`ph-${n}-${i}`);
     for (const id of ids) this.primitives.set(id, id.startsWith('pl-') ? 'Line' : 'Pad');
     const render = `render-${n}`;
-    const state: Json = { PrimitiveId: render, PrimitiveType: 'Panelize', Row: 1, Column: 1 };
+    const state: Json = { PrimitiveId: render, Row: 1, Column: 1 };
     for (const [key, value] of Object.entries(params)) state[capitalize(key)] = value;
     this.renders.set(render, state);
     return { render, ids };
@@ -118,7 +152,8 @@ export class FakePanelPcb {
     const { render, ids } = this.generate((args[0] as Json) ?? {});
     if (fault === 'undefined_after_write') return null;
     if (fault === 'malformed') return { renderPrimitiveId: 42, primitiveIds: ids };
-    if (fault === 'stale') return { renderPrimitiveId: render, primitiveIds: [...ids, 'line-1'] };
+    if (fault === 'stale')
+      return { renderPrimitiveId: render, primitiveIds: [...ids, this.staleId] };
     if (fault === 'ghost') return { renderPrimitiveId: render, primitiveIds: [...ids, 'ghost-1'] };
     return { renderPrimitiveId: render, primitiveIds: ids };
   }
@@ -139,7 +174,14 @@ export class FakePanelPcb {
       return this.typeExposed ? { PrimitiveId: id, PrimitiveType: type } : { PrimitiveId: id };
     }
     const render = this.renderReadable ? this.renders.get(id) : undefined;
-    return render ? { ...render } : undefined;
+    return render ? this.renderState(id, render) : undefined;
+  }
+
+  private renderState(id: string, render: Json): Json {
+    const state: Json = this.renderFieldsExposed ? { ...render } : { PrimitiveId: id };
+    if (this.renderIdentity === 'missing') delete state.PrimitiveId;
+    if (this.renderIdentity === 'other') state.PrimitiveId = 'line-1';
+    return state;
   }
 
   private primitive(method: string, args: unknown[]): unknown {
@@ -177,7 +219,9 @@ export class FakePanelPcb {
     if (path === 'PCB_Document.modifyPanelize') return this.modifyPanelize(args, fault);
     if (cls === 'PCB_Document') return this.group(method, args);
     if (cls === 'PCB_Primitive') return this.primitive(method, args);
-    if (method === 'getAllPrimitiveId') return this.ids(cls);
+    if (method === 'getAllPrimitiveId') {
+      return this.inventoryReply.has(cls) ? this.inventoryReply.get(cls) : this.ids(cls);
+    }
     if (method === 'delete') return this.remove(cls, args);
     throw coded(`unexpected native path ${path}`, 'METHOD_NOT_FOUND');
   }
