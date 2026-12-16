@@ -40,6 +40,7 @@ import {
   type NativeOpOutput,
 } from './native-op-runner.js';
 import { currentPcbProjectId } from './L1_pcb_primitives.js';
+import { isBridgeTimeout } from './native-call.js';
 import { type ToolRegistry } from './registry.js';
 import { type ToolContext, type ToolDefinition } from './types.js';
 
@@ -252,6 +253,8 @@ async function readLayerInventory(
     try {
       inventory.counts[kind] = await read();
     } catch (error) {
+      // A timeout refuses the whole pre-write read: no further native calls.
+      if (isBridgeTimeout(error)) throw error;
       inventory.unreadable.push(`${kind}: ${describeError(error, kind)}`);
     }
   }

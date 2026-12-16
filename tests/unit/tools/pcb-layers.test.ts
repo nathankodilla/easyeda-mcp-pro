@@ -416,6 +416,23 @@ describe('PCB layer tools (stream F)', () => {
       expect(String((notCustom.errors as string[])[0])).toMatch(/NOT_CUSTOM_LAYER/);
     });
 
+    it('refuses removal and stops reading when an inventory read times out', async () => {
+      pcb.faults.set('PCB_PrimitiveFill.getAllPrimitiveId', 'timeout');
+      const out = await layerTool({
+        action: 'remove_custom',
+        layer: 71,
+        acknowledgeLayerLoss: true,
+        ...apply,
+      });
+      expect(out.writeOutcome).not.toBe('applied');
+      expect(String((out.errors as string[])[0])).toMatch(/time/i);
+      expect(pcb.writes()).toEqual([]);
+      const methods = pcb.calls.map((c) => (c.params?.path as string | undefined) ?? c.method);
+      const afterTimeout = methods.slice(methods.indexOf('PCB_PrimitiveFill.getAllPrimitiveId') + 1);
+      expect(afterTimeout).toEqual([]);
+      expect(pcb.layers.some((l) => l.id === 71)).toBe(true);
+    });
+
     it('removes the custom layer and verifies it is gone', async () => {
       const out = await layerTool({
         action: 'remove_custom',
