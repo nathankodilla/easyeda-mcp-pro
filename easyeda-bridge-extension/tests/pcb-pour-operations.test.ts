@@ -742,3 +742,145 @@ describe('pcb.addPour / pcb.rebuildPours target continuity and timeouts (r3)', (
     expect(latch.requiresReconciliation).toBe(true);
   });
 });
+
+describe('pcb.addPour group-close timeouts, ownership and evidence (review r3)', () => {
+  const timeout = () => Object.assign(new Error('native call timed out'), { code: 'TIMEOUT' });
+
+  it('#6: a timed-out commit is unknown with a dangling group, never created_filled', async () => {
+    const latch = createCopperWriteLatch();
+    const world = makeWorld({ latch });
+    (world.document.commitCommandGroup as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      timeout(),
+    );
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.outcome).toBe('unknown');
+    expect(result.commitTimedOut).toBe(true);
+    expect(result.uncommittedOutcome).toBe('created_filled');
+    expect(result.commandGroup).toMatchObject({ state: 'dangling', closeTimedOut: 'commit' });
+    expect(world.document.rollbackCommandGroup).not.toHaveBeenCalled();
+    expect(world.pour.delete).not.toHaveBeenCalled();
+    expect(latch.requiresReconciliation).toBe(true);
+  });
+
+  it('#6: a timed-out rollback makes no delete and one diagnostic pour-id read', async () => {
+    const latch = createCopperWriteLatch();
+    const world = makeWorld({ latch, fill: 'never' });
+    (world.document.rollbackCommandGroup as ReturnType<typeof vi.fn>).mockRejectedValueOnce(
+      timeout(),
+    );
+    const idReads = () => (world.pour.getAllPrimitiveId as ReturnType<typeof vi.fn>).mock.calls;
+    const pouredReads = () =>
+      (world.classes.PCB_PrimitivePoured as { getAll: ReturnType<typeof vi.fn> }).getAll.mock.calls;
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.outcome).toBe('unknown');
+    expect(result.commandGroup).toMatchObject({ state: 'dangling', closeTimedOut: 'rollback' });
+    expect(world.pour.delete).not.toHaveBeenCalled();
+    // baseline + post-create, then exactly one diagnostic read; no Poured read after rollback.
+    expect(idReads()).toHaveLength(3);
+    expect(pouredReads()).toHaveLength(2);
+    expect(result.rollbackReadBack).toMatchObject({ layerCopperMatchesBaseline: null });
+    expect(result.rollback).not.toBe('compensated');
+    expect(latch.requiresReconciliation).toBe(true);
+  });
+
+  it('#3: never deletes a returned baseline id when the post-create inventory is unreadable', async () => {
+    const world = makeWorld({ commandGroup: false });
+    const create = world.pour.create as ReturnType<typeof vi.fn>;
+    create.mockImplementationOnce(async () => ({ getState_PrimitiveId: () => 'p-old' }));
+    const ids = world.pour.getAllPrimitiveId as ReturnType<typeof vi.fn>;
+    const original = ids.getMockImplementation()!;
+    ids.mockImplementationOnce(original).mockImplementationOnce(async () => {
+      throw new Error('unreadable');
+    });
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(world.pour.delete).not.toHaveBeenCalled();
+    expect(world.pours.has('p-old')).toBe(true);
+    // Nothing was deleted; the later full read-back proves the baseline is unchanged.
+    expect(result.rollbackReadBack).toMatchObject({ baselineIntact: true });
+  });
+
+  it('#3: deletes a fresh returned id only after its pourName nonce proves ownership', async () => {
+    for (const renamed of [false, true]) {
+      const world = makeWorld({ commandGroup: false });
+      const create = world.pour.create as ReturnType<typeof vi.fn>;
+      const createImpl = create.getMockImplementation()!;
+      create.mockImplementationOnce(async (...args: unknown[]) => {
+        const created = (await createImpl(...args)) as { getState_PrimitiveId: () => string };
+        if (renamed) world.pours.get(created.getState_PrimitiveId())!.name = 'someone else';
+        return created;
+      });
+      const ids = world.pour.getAllPrimitiveId as ReturnType<typeof vi.fn>;
+      const original = ids.getMockImplementation()!;
+      ids.mockImplementationOnce(original).mockImplementationOnce(async () => undefined);
+      const result = (await world.operations.addPour(PARAMS)) as PourResult;
+      if (renamed) expect(world.pour.delete).not.toHaveBeenCalled();
+      else expect(world.pour.delete).toHaveBeenCalledWith(['p-new1']);
+      expect(world.pours.has('p-old')).toBe(true);
+      expect(result.outcome).toBe(renamed ? 'unknown' : 'rolled_back');
+    }
+  });
+
+  it('#15: no new pour id with a vanished baseline id is unknown, not not_created', async () => {
+    const world = makeWorld();
+    const create = world.pour.create as ReturnType<typeof vi.fn>;
+    create.mockImplementationOnce(async () => {
+      world.pours.delete('p-old');
+      throw new Error('create rejected');
+    });
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.outcome).toBe('unknown');
+    expect(result.errors.join(' ')).toContain('p-old');
+  });
+
+  it('#15: no new pour id with an unchanged inventory is still not_created', async () => {
+    const world = makeWorld();
+    (world.pour.create as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error('rejected'));
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.outcome).toBe('not_created');
+  });
+
+  function setFills(world: ReturnType<typeof makeWorld>, fills: unknown[]) {
+    const rebuild = world.pour.rebuildCopperRegions as ReturnType<typeof vi.fn>;
+    const getAll = (world.classes.PCB_PrimitivePoured as { getAll: ReturnType<typeof vi.fn> })
+      .getAll;
+    rebuild.mockImplementationOnce(async (ids: string[]) => {
+      const [id] = ids;
+      const base = getAll.getMockImplementation()!;
+      const before = (await base()) as unknown[];
+      getAll.mockImplementation(async () => [
+        ...before,
+        {
+          getState_PrimitiveId: () => `f-${id}`,
+          getState_PourPrimitiveId: () => id,
+          getState_Layer: () => 1,
+          getState_PourFills: () => fills,
+        },
+      ]);
+      return [];
+    });
+  }
+
+  it('#9: unfilled geometry is never counted as copper', async () => {
+    const world = makeWorld();
+    setFills(world, [
+      { id: 'x', lineWidth: 0, fill: false, path: { getSource: () => ['R', 0, 0, 10, 10, 0, 0] } },
+    ]);
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.outcome).not.toBe('created_filled');
+    expect(result.fill).toEqual({ pouredIds: ['f-p-new1'], fillCount: 0 });
+  });
+
+  it('#9: a malformed fill entry makes the evidence unreadable, not silently dropped', async () => {
+    const world = makeWorld();
+    const good = {
+      id: 'a',
+      lineWidth: 0,
+      fill: true,
+      path: { getSource: () => ['R', 0, 0, 1, 1, 0, 0] },
+    };
+    setFills(world, [good, { id: 'b', lineWidth: 0, path: good.path }]);
+    const result = (await world.operations.addPour(PARAMS)) as PourResult;
+    expect(result.outcome).not.toBe('created_filled');
+    expect(result.rebuild[0]).toMatchObject({ readBack: 'unreadable' });
+  });
+});

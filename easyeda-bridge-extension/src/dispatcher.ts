@@ -2121,6 +2121,7 @@ export function createDispatcher(toolkit: DispatcherToolkit): Dispatcher {
   });
   pcbWriteOperations = createPcbWriteOperations({
     callFirst,
+    readFirstPath,
     extractPrimitiveId,
     createBridgeError: newBridgeError,
   });

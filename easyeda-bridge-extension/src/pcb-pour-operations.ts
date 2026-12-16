@@ -46,6 +46,7 @@ type FillMethod = 'solid' | '45grid' | '90grid';
 type Outcome = 'created_filled' | 'created_unfilled' | 'rolled_back' | 'not_created' | 'unknown';
 type GroupState = 'none' | 'external' | 'open' | 'committed' | 'rolled_back' | 'dangling';
 type RollbackStatus = 'not_needed' | 'compensated' | 'partial' | 'failed';
+type CloseResult = 'ok' | 'failed' | 'timeout';
 
 interface PourRequest {
   netName: string;
@@ -81,6 +82,8 @@ interface GroupRun {
   mechanism: 'command-group' | 'external-group' | 'none';
   groupId?: string;
   state: GroupState;
+  /** commit/rollback timed out: it may still complete, so the group is dangling. */
+  closeTimedOut?: 'commit' | 'rollback';
 }
 
 interface RebuildAttempt {
@@ -117,6 +120,8 @@ interface PourRun {
   effective?: Record<string, unknown>;
   fill?: PourAttribution;
   rollbackReadBack?: RollbackReadBack;
+  /** The outcome the run would have reported had its commitCommandGroup not timed out. */
+  uncommittedOutcome?: Outcome;
 }
 
 interface RollbackReadBack {
@@ -480,23 +485,51 @@ export function createPcbPourOperations(
     return { mechanism: 'command-group', groupId, state: 'open' };
   }
 
-  async function closeGroup(run: PourRun, action: 'commit' | 'rollback'): Promise<boolean> {
+  /** Timeouts stay distinct from failures: a timed-out close may still complete. */
+  async function closeGroup(run: PourRun, action: 'commit' | 'rollback'): Promise<CloseResult> {
     const name = action === 'commit' ? 'commitCommandGroup' : 'rollbackCommandGroup';
-    let ok = false;
+    let result: CloseResult = 'failed';
     try {
-      if (await held(run))
-        ok = (await invoke(run.classes.document, name, run.group.groupId)) === true;
+      if (await held(run)) {
+        const reply = await invoke(run.classes.document, name, run.group.groupId);
+        result = reply === true ? 'ok' : 'failed';
+      }
     } catch (error) {
       run.errors.push(`${name} threw: ${message(error)}`);
+      if (isNativeTimeout(error)) result = 'timeout';
     }
-    run.group.state = ok ? (action === 'commit' ? 'committed' : 'rolled_back') : 'dangling';
-    if (!ok) run.warnings.push(`${name} did not return true; command group may still be open.`);
-    return ok;
+    run.group.state =
+      result === 'ok' ? (action === 'commit' ? 'committed' : 'rolled_back') : 'dangling';
+    if (result === 'timeout') {
+      run.group.closeTimedOut = action;
+      run.warnings.push(
+        `${name} timed out and may still complete; command group left dangling, no further writes.`,
+      );
+    } else if (result === 'failed') {
+      run.warnings.push(`${name} did not return true; command group may still be open.`);
+    }
+    return result;
   }
 
+  /** A timed-out commit is never an applied verdict: unknown, with what it would have been. */
   async function commit(run: PourRun, outcome: Outcome): Promise<Outcome> {
-    if (run.group.mechanism === 'command-group') await closeGroup(run, 'commit');
-    return outcome;
+    if (run.group.mechanism !== 'command-group') return outcome;
+    if ((await closeGroup(run, 'commit')) !== 'timeout') return outcome;
+    run.uncommittedOutcome = outcome;
+    return 'unknown';
+  }
+
+  function idProof(
+    run: PourRun,
+    ids: Set<string> | undefined,
+    checkIds: readonly string[],
+  ): Pick<RollbackReadBack, 'pourAbsent' | 'baselineIntact'> {
+    return {
+      pourAbsent: ids
+        ? [...ids].every((id) => run.baselineIds.has(id)) && checkIds.every((id) => !ids.has(id))
+        : null,
+      baselineIntact: ids ? [...run.baselineIds].every((id) => ids.has(id)) : null,
+    };
   }
 
   /** Restoration needs full pre/post id equality: pourAbsent plus baselineIntact. */
@@ -511,20 +544,28 @@ export function createPcbPourOperations(
     const records = await readPouredRecords(run.classes.poured, readState);
     const layer = run.request.layer;
     return {
-      pourAbsent: ids
-        ? [...ids].every((id) => run.baselineIds.has(id)) && checkIds.every((id) => !ids.has(id))
-        : null,
-      baselineIntact: ids ? [...run.baselineIds].every((id) => ids.has(id)) : null,
+      ...idProof(run, ids, checkIds),
       layerCopperMatchesBaseline: records
         ? layerSignature(records, layer) === layerSignature(run.baselinePoured, layer)
         : null,
     };
   }
 
+  /** After a timed-out rollback: no delete or other write, one diagnostic pour-id read. */
+  async function rollbackTimedOut(run: PourRun, checkIds: readonly string[]): Promise<Outcome> {
+    const ids = (await held(run)) ? await readIds(run.classes.pour) : undefined;
+    run.rollbackReadBack = { ...idProof(run, ids, checkIds), layerCopperMatchesBaseline: null };
+    run.rollback = run.rollbackReadBack.pourAbsent === true ? 'partial' : 'failed';
+    return 'unknown';
+  }
+
+  /** Exact-id compensation; a baseline id is never ours and is never deleted. */
   async function deleteExact(run: PourRun, ids: readonly string[]): Promise<void> {
-    if (!(await held(run))) return;
+    const owned = ids.filter((id) => !run.baselineIds.has(id));
+    if (owned.length < ids.length) run.errors.push('Refused to delete a pre-existing pour id.');
+    if (owned.length === 0 || !(await held(run))) return;
     try {
-      const deleted = await invoke(run.classes.pour, 'delete', [...ids]);
+      const deleted = await invoke(run.classes.pour, 'delete', owned);
       if (deleted !== true) run.errors.push('Pour.delete did not return true.');
     } catch (error) {
       run.errors.push(`Pour.delete threw: ${message(error)}`);
@@ -539,9 +580,10 @@ export function createPcbPourOperations(
     reason: string,
   ): Promise<Outcome> {
     run.errors.push(reason);
-    const groupRolledBack =
-      run.group.mechanism === 'command-group' && (await closeGroup(run, 'rollback'));
-    if (!groupRolledBack && deleteIds.length > 0) await deleteExact(run, deleteIds);
+    const closed =
+      run.group.mechanism === 'command-group' ? await closeGroup(run, 'rollback') : 'failed';
+    if (closed === 'timeout') return rollbackTimedOut(run, checkIds);
+    if (closed !== 'ok' && deleteIds.length > 0) await deleteExact(run, deleteIds);
     const proof = await rollbackProof(run, checkIds);
     run.rollbackReadBack = proof;
     const restored =
@@ -596,10 +638,10 @@ export function createPcbPourOperations(
     if (!(await held(run))) return { outcome: stopUnknown(run, createError) };
     const ids = await readIds(run.classes.pour);
     if (timedOut && createError) return { outcome: createTimedOut(run, createError, ids) };
+    if (!ids) return { outcome: await undoUnreadable(run, returnedId) };
     const own = returnedId ? [returnedId] : [];
-    if (!ids) return { outcome: await undo(run, own, own, 'Pour ids unreadable after create.') };
     const newIds = [...ids].filter((id) => !run.baselineIds.has(id));
-    if (newIds.length === 0) return { outcome: await noPourCreated(run, createError) };
+    if (newIds.length === 0) return { outcome: await noPourCreated(run, createError, ids) };
     const [only] = newIds;
     if (newIds.length === 1 && only && !createError && (!returnedId || returnedId === only)) {
       // Without a returned id the single new id is only adopted from the inventory diff;
@@ -611,10 +653,41 @@ export function createPcbPourOperations(
     return { outcome: await undo(run, ours, newIds, why) };
   }
 
-  async function noPourCreated(run: PourRun, createError: string | undefined): Promise<Outcome> {
+  /**
+   * With the inventory unreadable, a returned id is ours only when it is absent from the
+   * baseline and reads back with this request's pourName nonce.
+   */
+  async function provenOwn(run: PourRun, id: string): Promise<boolean> {
+    if (run.baselineIds.has(id) || !(await held(run))) return false;
+    try {
+      const pour = await invoke(run.classes.pour, 'get', id);
+      return Boolean(pour) && readState(pour, 'PourName') === run.request.pourName;
+    } catch {
+      return false;
+    }
+  }
+
+  /** Post-create ids unreadable: delete only a returned id with proven ownership. */
+  async function undoUnreadable(run: PourRun, returnedId: string | undefined): Promise<Outcome> {
+    const own = returnedId && (await provenOwn(run, returnedId)) ? [returnedId] : [];
+    return undo(run, own, own, 'Pour ids unreadable after create.');
+  }
+
+  /** not_created only when the post-create pour ids equal the baseline exactly. */
+  async function noPourCreated(
+    run: PourRun,
+    createError: string | undefined,
+    ids: Set<string>,
+  ): Promise<Outcome> {
     run.errors.push(createError ?? 'Pour.create produced no new pour.');
+    const missing = [...run.baselineIds].filter((id) => !ids.has(id));
+    if (missing.length > 0) {
+      run.errors.push(
+        `Pre-existing pour ids missing after create (${missing.join(', ')}); no proof nothing changed.`,
+      );
+    }
     if (run.group.mechanism === 'command-group') await closeGroup(run, 'rollback');
-    return run.group.state === 'dangling' ? 'unknown' : 'not_created';
+    return run.group.state === 'dangling' || missing.length > 0 ? 'unknown' : 'not_created';
   }
 
   function compareOptional(
@@ -784,6 +857,9 @@ export function createPcbPourOperations(
       effective: run.effective ?? null,
       rollback: run.rollback,
       ...(run.rollbackReadBack ? { rollbackReadBack: run.rollbackReadBack } : {}),
+      ...(run.uncommittedOutcome
+        ? { commitTimedOut: true, uncommittedOutcome: run.uncommittedOutcome }
+        : {}),
       collateralPourIds: run.collateral,
       boardGeometry,
       warnings: run.warnings,

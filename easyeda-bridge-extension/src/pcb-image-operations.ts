@@ -288,19 +288,36 @@ export function createPcbImageOperations(
     return { outcome: 'unknown', rollback: ownGone && baselineMissing ? 'partial' : 'failed' };
   }
 
+  /** true / false acknowledgement, or 'timeout' when the delete may still complete. */
+  async function deleteImages(run: ImageRun, deleteIds: string[]): Promise<boolean | 'timeout'> {
+    try {
+      const deleted = (await invoke(run.runtime.image, 'delete', deleteIds)) === true;
+      if (!deleted) run.errors.push('Image.delete did not return true.');
+      return deleted;
+    } catch (error) {
+      run.errors.push(`Image.delete threw: ${message(error)}`);
+      return isNativeTimeout(error) ? 'timeout' : false;
+    }
+  }
+
+  /** A timed-out delete may still finish: no verdict, no further write, one diagnostic read. */
+  async function deleteTimedOut(run: ImageRun, deleteIds: string[]) {
+    run.errors.push(
+      'Image.delete timed out; outcome unknown. No retry or further write attempted.',
+    );
+    const after = (await run.guard()) ? await readIds(run.runtime.image) : undefined;
+    const remaining = after ? deleteIds.filter((id) => after.has(id)) : deleteIds;
+    return { outcome: 'unknown' as const, rollbackTimedOut: true, remainingIds: remaining };
+  }
+
   async function compensate(run: ImageRun, deleteIds: string[]) {
     const { errors } = run;
     if (!(await run.guard())) {
       errors.push(FOCUS_LOST);
       return { outcome: 'unknown' as const, rollback: 'failed' as const };
     }
-    try {
-      if ((await invoke(run.runtime.image, 'delete', deleteIds)) !== true) {
-        errors.push('Image.delete did not return true.');
-      }
-    } catch (error) {
-      errors.push(`Image.delete threw: ${message(error)}`);
-    }
+    const deleted = await deleteImages(run, deleteIds);
+    if (deleted === 'timeout') return deleteTimedOut(run, deleteIds);
     if (!(await run.guard())) {
       errors.push(FOCUS_LOST);
       return { outcome: 'unknown' as const, rollback: 'failed' as const };
@@ -378,6 +395,16 @@ export function createPcbImageOperations(
     return { ...(await compensate(run, [id])), candidateIds: newIds };
   }
 
+  /** not_created only when the post-create inventory equals the baseline exactly. */
+  function noNewImage(run: ImageRun, after: Set<string>) {
+    if (sameIds(after, run.before)) return { outcome: 'not_created' as const };
+    const missing = [...run.before].filter((id) => !after.has(id));
+    run.errors.push(
+      `Pre-existing image ids missing after create (${missing.join(', ')}); no proof nothing changed.`,
+    );
+    return { outcome: 'unknown' as const };
+  }
+
   async function settle(run: ImageRun, created: CreateReply) {
     const { returnedId } = created;
     const returned = returnedId ? { candidateIds: [returnedId] } : {};
@@ -395,7 +422,7 @@ export function createPcbImageOperations(
       run.errors.push('Image.create timed out; outcome unknown. No deletion or retry attempted.');
       return { outcome: 'unknown' as const, candidateIds: newIds };
     }
-    if (newIds.length === 0) return { outcome: 'not_created' as const };
+    if (newIds.length === 0) return noNewImage(run, after);
     if (returnedId && newIds.includes(returnedId)) return settleOwned(run, returnedId, newIds);
     run.errors.push(
       `Image.create returned no id of the new image(s) (${newIds.length}); not attributed or deleted.`,
