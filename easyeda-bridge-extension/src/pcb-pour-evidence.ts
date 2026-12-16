@@ -59,22 +59,68 @@ function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value : undefined;
 }
 
+/** A state value that observes nothing (see readPrimitiveState). */
+export const UNREADABLE = Symbol('unreadable');
+
+/** Inner copper layers 15..44: the only layers where ownerless (plane) copper is legitimate. */
+export function isInnerCopperLayer(layer: unknown): boolean {
+  return typeof layer === 'number' && Number.isInteger(layer) && layer >= 15 && layer <= 44;
+}
+
+function nativeGetter(item: unknown, key: string): unknown {
+  return item !== null && typeof item === 'object'
+    ? (item as Record<string, unknown>)[`getState_${key}`]
+    : undefined;
+}
+
+/**
+ * One primitive state value, read so a failed read stays distinguishable from a legitimate
+ * undefined (the dispatcher safeGetState swallows both). The native getState_<key> is called
+ * directly: a throw is UNREADABLE and a native timeout is rethrown typed. Without that getter
+ * only a defined fallback value counts. A bridge `ERROR: ...` getter serialization is UNREADABLE.
+ */
+export function readPrimitiveState(item: unknown, key: string, readState: StateReader): unknown {
+  const getter = nativeGetter(item, key);
+  let value: unknown;
+  if (typeof getter === 'function') {
+    try {
+      value = (getter as () => unknown).call(item);
+    } catch (error) {
+      if (isNativeTimeout(error)) throw error;
+      return UNREADABLE;
+    }
+  } else {
+    value = readState(item, key);
+    if (value === undefined) return UNREADABLE;
+  }
+  return typeof value === 'string' && value.startsWith('ERROR:') ? UNREADABLE : value;
+}
+
 const MALFORMED = Symbol('malformed');
 
-/** Owning Pour id: undefined/null only for plane copper; any other non-id is malformed. */
-function ownerId(value: unknown): string | undefined | typeof MALFORMED {
-  if (value === undefined || value === null) return undefined;
+/**
+ * Owning Pour id. Only the native getter's own undefined on an inner copper layer is ownerless
+ * plane copper (d.ts 0.4.33 getState_PourPrimitiveId); a failed read, null, a non-id or
+ * ownerless surface copper is malformed, never plane copper.
+ */
+function ownerId(value: unknown, layer: number): string | undefined | typeof MALFORMED {
+  if (value === undefined) return isInnerCopperLayer(layer) ? undefined : MALFORMED;
   return optionalString(value) ?? MALFORMED;
 }
 
-/** Snapshot one Poured primitive, or undefined when it cannot be read. */
-export function pouredRecord(item: unknown, readState: StateReader): PouredRecord | undefined {
+/** Snapshot one Poured primitive: undefined when it cannot be read, TIMED_OUT when a getter
+ * or the geometry reader timed out (it is then neither data nor absence). */
+export function pouredRecord(
+  item: unknown,
+  readState: StateReader,
+): PouredRecord | undefined | typeof TIMED_OUT {
   try {
-    const pouredId = optionalString(readState(item, 'PrimitiveId'));
-    const layer = readState(item, 'Layer');
-    const fills = readState(item, 'PourFills');
-    const pourId = ownerId(readState(item, 'PourPrimitiveId'));
+    const read = (key: string) => readPrimitiveState(item, key, readState);
+    const pouredId = optionalString(read('PrimitiveId'));
+    const layer = read('Layer');
+    const fills = read('PourFills');
     if (!pouredId || !Number.isInteger(layer) || !Array.isArray(fills)) return undefined;
+    const pourId = ownerId(read('PourPrimitiveId'), layer as number);
     if (pourId === MALFORMED) return undefined;
     const entries = fills.map(fillEntry);
     if (entries.some((entry) => entry === undefined)) return undefined;
@@ -86,23 +132,29 @@ export function pouredRecord(item: unknown, readState: StateReader): PouredRecor
       fillCount: entries.filter((entry) => entry?.[2] === true).length,
       signature: JSON.stringify([fills.length, entries]),
     };
-  } catch {
-    return undefined;
+  } catch (error) {
+    return isNativeTimeout(error) ? TIMED_OUT : undefined;
   }
 }
 
-/** Every record read and every Poured id unique: anything else is no inventory at all. */
+/** Every record read and every Poured id unique: anything else is no inventory at all. The
+ * first unreadable or timed-out record stops reading (no further getter call). */
 function completeRecords(
-  records: ReadonlyArray<PouredRecord | undefined>,
-): PouredRecord[] | undefined {
-  if (records.some((record) => record === undefined)) return undefined;
-  const complete = records as PouredRecord[];
-  const ids = new Set(complete.map((record) => record.pouredId));
-  return ids.size === complete.length ? complete : undefined;
+  items: readonly unknown[],
+  readState: StateReader,
+): PouredRecord[] | undefined | typeof TIMED_OUT {
+  const records: PouredRecord[] = [];
+  for (const item of items) {
+    const record = pouredRecord(item, readState);
+    if (record === undefined || record === TIMED_OUT) return record;
+    records.push(record);
+  }
+  const ids = new Set(records.map((record) => record.pouredId));
+  return ids.size === records.length ? records : undefined;
 }
 
 /** Snapshot every Poured primitive; undefined (never empty) when the inventory is unreadable,
- * incomplete or has duplicate ids, TIMED_OUT when the native read timed out. */
+ * incomplete or has duplicate ids, TIMED_OUT when the native read or a getter timed out. */
 export async function readPouredRecords(
   pouredClass: unknown,
   readState: StateReader,
@@ -112,7 +164,7 @@ export async function readPouredRecords(
   try {
     const items: unknown = await (getAll as () => Promise<unknown>).call(pouredClass);
     if (!Array.isArray(items)) return undefined;
-    return completeRecords(items.map((item) => pouredRecord(item, readState)));
+    return completeRecords(items, readState);
   } catch (error) {
     return isNativeTimeout(error) ? TIMED_OUT : undefined;
   }
@@ -122,12 +174,14 @@ function sourceKey(record: PouredRecord): string {
   return record.pourId ?? `plane:${record.pouredId}`;
 }
 
-/** Combined geometry signature per owning Pour (plane copper keyed by its Poured id). */
+/** Combined layer + geometry signature per owning Pour (plane copper keyed by Poured id). */
 export function signaturesBySource(records: readonly PouredRecord[]): Map<string, string> {
   const grouped = new Map<string, string[]>();
   for (const record of records) {
     const key = sourceKey(record);
-    grouped.set(key, [...(grouped.get(key) ?? []), `${record.pouredId}|${record.signature}`]);
+    // Layer is part of the identity: copper that moved layers with the same geometry changed.
+    const part = `${record.pouredId}|${record.layer}|${record.signature}`;
+    grouped.set(key, [...(grouped.get(key) ?? []), part]);
   }
   return new Map([...grouped].map(([key, parts]) => [key, JSON.stringify(parts.sort())]));
 }
@@ -169,14 +223,15 @@ export function attributeFill(records: readonly PouredRecord[], pourId: string):
  * rebuildCopperRegions / rebuildCopperRegionsByLayer return value grouped by owning Pour id
  * (getState_PourPrimitiveId). undefined when it is not an array, any record is unreadable or
  * a Poured id repeats: an unreadable return is never evidence that a pour was rebuilt.
+ * TIMED_OUT when a getter or geometry read of a returned record timed out.
  */
 export function returnedPouredByPour(
   returned: unknown,
   readState: StateReader,
-): Map<string, PouredRecord[]> | undefined {
+): Map<string, PouredRecord[]> | undefined | typeof TIMED_OUT {
   if (!Array.isArray(returned)) return undefined;
-  const records = completeRecords(returned.map((item) => pouredRecord(item, readState)));
-  if (!records) return undefined;
+  const records = completeRecords(returned, readState);
+  if (records === undefined || records === TIMED_OUT) return records;
   const grouped = new Map<string, PouredRecord[]>();
   for (const record of records) {
     if (record.pourId === undefined) continue;
@@ -187,16 +242,25 @@ export function returnedPouredByPour(
 
 /**
  * How a pour's returned Poured records compare with the readable pre/post inventories:
- * - matched: every returned record is filled copper owned by the pour and reads back with the
- *   same id, owner, layer, fill count and geometry signature; the post-state holds no other
- *   copper for the pour; and at least one record is not identical old (pre-state) copper.
+ * - matched: every returned record is filled copper owned by the pour on its expected layer
+ *   and reads back with the same id, owner, layer, fill count and geometry signature; the
+ *   post-state holds no other copper for the pour; and at least one record is new copper.
  * - missing: nothing returned for the pour. unfilled: a returned record has no fill === true
- *   entry. post-state-mismatch: the returned and post-state copper differ.
- *   unchanged-copper: every returned record is identical to pre-state copper, so the return
- *   is indistinguishable from stale objects and proves no rebuild.
+ *   entry. wrong-layer: the expected layer is unknown, or returned or post-state copper of the
+ *   pour lies on another layer. post-state-mismatch: the returned and post-state copper differ.
+ * - unchanged-copper: the pour's complete post-state record set equals its complete pre-state
+ *   set exactly, so the return is indistinguishable from stale objects and proves no rebuild.
+ * - stale-subset: every returned record is old copper but the record set changed (old copper
+ *   vanished): neither a proven rebuild nor unchanged.
  */
 export type ReturnedFillGrade =
-  'matched' | 'missing' | 'unfilled' | 'post-state-mismatch' | 'unchanged-copper';
+  | 'matched'
+  | 'missing'
+  | 'unfilled'
+  | 'wrong-layer'
+  | 'post-state-mismatch'
+  | 'unchanged-copper'
+  | 'stale-subset';
 
 function sameRecord(a: PouredRecord, b: PouredRecord): boolean {
   return (
@@ -208,8 +272,14 @@ function sameRecord(a: PouredRecord, b: PouredRecord): boolean {
   );
 }
 
+/** Ids are unique in each list, so equal length plus a match for each is set equality. */
+function sameRecordSet(a: readonly PouredRecord[], b: readonly PouredRecord[]): boolean {
+  return a.length === b.length && a.every((record) => b.some((item) => sameRecord(record, item)));
+}
+
 export function gradeReturnedFill(
   pourId: string,
+  layer: number | undefined,
   returned: readonly PouredRecord[] | undefined,
   post: readonly PouredRecord[],
   pre: readonly PouredRecord[],
@@ -218,12 +288,13 @@ export function gradeReturnedFill(
   if (returned.some((record) => record.pourId !== pourId || record.fillCount === 0)) {
     return 'unfilled';
   }
-  // Ids are unique in both lists, so equal length plus a match for each is set equality.
   const owned = post.filter((record) => record.pourId === pourId);
-  const exact =
-    owned.length === returned.length &&
-    returned.every((record) => owned.some((item) => sameRecord(record, item)));
-  if (!exact) return 'post-state-mismatch';
-  const stale = returned.every((record) => pre.some((item) => sameRecord(record, item)));
-  return stale ? 'unchanged-copper' : 'matched';
+  if (layer === undefined || [...returned, ...owned].some((record) => record.layer !== layer)) {
+    return 'wrong-layer';
+  }
+  if (!sameRecordSet(returned, owned)) return 'post-state-mismatch';
+  const previous = pre.filter((record) => record.pourId === pourId);
+  if (sameRecordSet(owned, previous)) return 'unchanged-copper';
+  const stale = returned.every((record) => previous.some((item) => sameRecord(record, item)));
+  return stale ? 'stale-subset' : 'matched';
 }

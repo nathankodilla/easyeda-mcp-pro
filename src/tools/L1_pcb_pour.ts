@@ -955,8 +955,58 @@ function unverifiedRebuildTargets(
   return { problems, unchanged };
 }
 
+/**
+ * The extension's documented empty-layer no-op (d.ts 0.4.33 rebuildCopperRegionsByLayer): a
+ * layer rebuild with zero pour targets on a completely read layer, either refused before any
+ * native call (surface layer without copper) or reconciled after native returned [] with the
+ * complete copper inventory unchanged. Every field must agree, or the reply is not a no-op.
+ */
+function emptyLayerNoOp(r: Record<string, unknown>, requested?: readonly string[]): boolean {
+  return (
+    r.noOp === true &&
+    r.reason === 'no-targets' &&
+    requested === undefined &&
+    r.strategy === 'layer' &&
+    emptyLayerEvidence(r)
+  );
+}
+
+/** Complete, unchanged and target-free: no native error, timeout or collateral change. */
+function emptyLayerEvidence(r: Record<string, unknown>): boolean {
+  const notCalled = r.nativeStatus === 'not-called' && r.nativeReturnedCount === null;
+  const reconciled = r.nativeStatus === 'ok' && r.nativeReturnedCount === 0;
+  return (
+    (notCalled || reconciled) &&
+    r.complete === true &&
+    r.copperChanged === false &&
+    Array.isArray(r.results) &&
+    r.results.length === 0 &&
+    Array.isArray(r.collateralPourIds) &&
+    r.collateralPourIds.length === 0 &&
+    r.error === undefined &&
+    !rebuildTimedOut(r)
+  );
+}
+
+function noOpRebuild(r: Record<string, unknown>): PcbRebuildPoursOutput {
+  return rebuildResult('not_applied', {
+    success: true,
+    strategy: 'layer',
+    complete: true,
+    results: [],
+    collateralPourIds: [],
+    ...(isRecord(r.capabilities)
+      ? { capabilities: r.capabilities as Record<string, boolean> }
+      : {}),
+    readBack: { reason: 'no-targets', copperChanged: false },
+    errors: [],
+  });
+}
+
 function mapRebuildReply(reply: unknown, requested?: readonly string[]): PcbRebuildPoursOutput {
   const r = isRecord(reply) ? reply : {};
+  // Zero targets on a completely read layer is the documented no-op, not an ambiguity.
+  if (emptyLayerNoOp(r, requested)) return noOpRebuild(r);
   const accepted = nativeRebuildAccepted(r);
   const raw = Array.isArray(r.results) ? r.results.filter(isRecord) : [];
   const results = accepted ? raw : raw.map((item) => ({ ...item, status: 'error' }));
