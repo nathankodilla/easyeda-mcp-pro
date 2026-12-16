@@ -44,8 +44,14 @@ describe('easyeda_schematic_verify_write component read-back', () => {
     });
   });
 
-  it('preserves the legacy bare-array component read-back contract', async () => {
-    bridgeCall.mockResolvedValueOnce([{ reference: 'R1' }, { reference: 'R2' }]);
+  it.each([
+    ['a bare array without a total', [{ reference: 'R1' }, { reference: 'R2' }]],
+    [
+      'an envelope total smaller than the returned page',
+      { total: 1, items: [{ reference: 'R1' }, { reference: 'R2' }] },
+    ],
+  ])('never proves a component delta from %s', async (_case, response) => {
+    bridgeCall.mockResolvedValueOnce(response).mockResolvedValueOnce({ valid: true });
 
     const result = await registry.get('easyeda_schematic_verify_write')?.handler(context, {
       projectId: 'proj-123',
@@ -54,17 +60,22 @@ describe('easyeda_schematic_verify_write component read-back', () => {
     });
 
     expect(result).toMatchObject({
-      components_available: true,
-      component_count: 2,
-      component_count_delta: 1,
-      component_delta_matches: true,
+      components_available: false,
+      component_count: undefined,
+      component_delta_matches: undefined,
     });
   });
 
-  it('falls back to the item count when an envelope total is smaller than the returned page', async () => {
-    bridgeCall.mockResolvedValueOnce({
-      total: 1,
-      items: [{ reference: 'R1' }, { reference: 'R2' }],
+  it('verifies only the focused page, never the native all-pages aggregate (Codex R8 #14)', async () => {
+    // A component added on page A must not satisfy a verification of page B.
+    const focusedPageB = [{ reference: 'R1' }];
+    const allPages = [{ reference: 'R1' }, { reference: 'R9' }];
+    bridgeCall.mockImplementation(async (method: string, params: any) => {
+      if (method === 'schematic.listComponents') {
+        const items = params.allPages === false ? focusedPageB : allPages;
+        return { total: items.length, items };
+      }
+      return { valid: true };
     });
 
     const result = await registry.get('easyeda_schematic_verify_write')?.handler(context, {
@@ -73,12 +84,23 @@ describe('easyeda_schematic_verify_write component read-back', () => {
       expectedComponentCountDelta: 1,
     });
 
-    expect(result).toMatchObject({
-      components_available: true,
-      component_count: 2,
-      component_count_delta: 1,
-      component_delta_matches: true,
+    expect(bridgeCall).toHaveBeenCalledWith(
+      'schematic.listComponents',
+      expect.objectContaining({ allPages: false }),
+    );
+    expect(result).toMatchObject({ component_count: 1, component_delta_matches: false });
+  });
+
+  it('keeps a component read-back timeout typed and sends no further native call', async () => {
+    const timeout = Object.assign(new Error('Bridge request timed out'), {
+      code: 'BRIDGE_TIMEOUT',
     });
+    bridgeCall.mockRejectedValueOnce(timeout);
+
+    await expect(
+      registry.get('easyeda_schematic_verify_write')?.handler(context, { projectId: 'proj-123' }),
+    ).rejects.toBe(timeout);
+    expect(bridgeCall).toHaveBeenCalledTimes(1);
   });
 
   it('treats an envelope without an items array as unavailable', async () => {
@@ -96,7 +118,9 @@ describe('easyeda_schematic_verify_write component read-back', () => {
       component_count_delta: undefined,
       component_delta_matches: undefined,
     });
-    expect(result?.warnings).toContain('Component read-back returned a non-array response.');
+    expect(result?.warnings).toContain(
+      'Component read-back returned an incomplete or non-envelope response.',
+    );
   });
 
   it('treats a null component read-back as unavailable', async () => {
@@ -110,6 +134,8 @@ describe('easyeda_schematic_verify_write component read-back', () => {
       components_available: false,
       component_count: undefined,
     });
-    expect(result?.warnings).toContain('Component read-back returned a non-array response.');
+    expect(result?.warnings).toContain(
+      'Component read-back returned an incomplete or non-envelope response.',
+    );
   });
 });

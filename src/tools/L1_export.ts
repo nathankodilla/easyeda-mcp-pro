@@ -278,8 +278,10 @@ async function pinnedExportCall(
     opts ? ctx.bridge.call(method, sent, opts) : ctx.bridge.call(method, sent);
   const pin = exportPin(input);
   if (!pin) return call(params);
+  if (pin.documentType === 'schematic') assertPageRestrictable(method, params);
   const result = await call({
     ...params,
+    ...(pin.documentType === 'schematic' && method === 'export.pdf' ? { pageScoped: true } : {}),
     [pin.key]: pin.uuid,
     expectedProjectUuid: params.projectId,
   });
@@ -288,7 +290,34 @@ async function pinnedExportCall(
       'TARGET_DOCUMENT_EVIDENCE_MISMATCH: the export was not verified as coming from the pinned document of the project; no file was written.',
     );
   }
+  // Focus evidence names the page, not the artifact's contents: a page-pinned schematic
+  // export is published only when the extension confirms it covers that page alone.
+  if (pin.documentType === 'schematic' && !isPageExclusive(result)) {
+    throw new Error(
+      'TARGET_PAGE_EXCLUSIVITY_UNVERIFIED: the extension did not confirm that the export covers only the pinned schematic page; no file was written.',
+    );
+  }
   return result;
+}
+
+/** Schematic image exports that the native API cannot restrict to one page (a multi-page
+ * schematic yields a ZIP of every page): refused before any native call under a page pin. */
+const PAGE_UNRESTRICTED_DESIGN_FILES = new Set(['schematic_svg', 'schematic_png']);
+
+function assertPageRestrictable(method: string, params: Record<string, unknown>): void {
+  if (method === 'export.designFile' && PAGE_UNRESTRICTED_DESIGN_FILES.has(String(params.kind))) {
+    throw new Error(
+      `TARGET_PAGE_EXPORT_UNSUPPORTED: ${String(params.kind)} cannot be restricted to one schematic page (a multi-page schematic exports every page); export it untargeted, or use easyeda_export_pdf with scope "schematic" for one page. Nothing was exported.`,
+    );
+  }
+}
+
+function isPageExclusive(result: unknown): boolean {
+  return (
+    !!result &&
+    typeof result === 'object' &&
+    (result as { pageExclusive?: unknown }).pageExclusive === true
+  );
 }
 
 type DesignFileDelivery = 'file' | 'inline';

@@ -1247,6 +1247,59 @@ describe('R7 review #20: nested relationships and the recomputed counterpart set
     expect(out.writeOutcome).toBe('unknown');
   });
 
+  describe('R8 review #19: typed reuse-module symbol ownership', () => {
+    const symbol = (extra: Record<string, unknown> = {}) => ({
+      uuid: 'sym1',
+      name: 'Module',
+      libraryUuid: 'L1',
+      cbbUuid: 'cbb1',
+      type: 2,
+      ...extra,
+    });
+    const withSymbol = (cbbSymbol: unknown) => schematic('s1', { cbbSymbol });
+
+    function rejectedWithSymbols(before: unknown, after: unknown) {
+      let deleted = false;
+      return setup({
+        ...common,
+        'DMT_Pcb.getAllPcbsInfo': () => [linkedPcb],
+        'DMT_Schematic.getAllSchematicsInfo': () => [withSymbol(deleted ? after : before)],
+        'DMT_Pcb.deletePcb': () => {
+          deleted = true;
+          return false;
+        },
+      });
+    }
+
+    it('is not_applied when the symbol and its typed ownership read back unchanged', async () => {
+      const { run } = rejectedWithSymbols(symbol(), symbol());
+      const out = await run(deleteP1);
+      expect(out).toMatchObject({ writeOutcome: 'not_applied' });
+      expect(out.readBack).toMatchObject({ affectedPreserved: true });
+    });
+
+    it.each([
+      ['library', { libraryUuid: 'L2' }],
+      ['reuse module', { cbbUuid: 'cbb2' }],
+      ['symbol type', { type: 4 }],
+    ])('is unknown when the symbol keeps its UUID and name but its %s changed', async (_c, x) => {
+      const { run } = rejectedWithSymbols(symbol(), symbol(x));
+      const out = await run(deleteP1);
+      expect(out.writeOutcome).toBe('unknown');
+      expect(out.readBack).toMatchObject({ present: true, affectedPreserved: false });
+    });
+
+    it.each([
+      ['libraryUuid', { libraryUuid: undefined }],
+      ['cbbUuid', { cbbUuid: undefined }],
+      ['type', { type: 'ERROR: getter threw' }],
+    ])('never proves preservation without %s ownership evidence', async (_c, x) => {
+      const { run } = rejectedWithSymbols(symbol(x), symbol(x));
+      const out = await run(deleteP1);
+      expect(out.writeOutcome).toBe('unknown');
+    });
+  });
+
   it('is unknown when board members swapped roles under a rejected board delete', async () => {
     const board = {
       name: 'B1',

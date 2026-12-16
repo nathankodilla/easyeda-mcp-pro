@@ -1121,10 +1121,64 @@ describe('Export Tools', () => {
           base64,
           fileName: 'x.bin',
           targetDocument: evidence('doc-a', type),
+          ...(type === 'schematic' ? { pageExclusive: true } : {}),
         });
         const result = await run(name, { ...extra, [key]: 'doc-a' });
         expect(result).toMatchObject({ exported: true });
         expect(artifacts()).toHaveLength(1);
+      },
+    );
+
+    it('requests a page-scoped PDF for a page-pinned schematic export (Codex R8 #15)', async () => {
+      bridgeCall.mockResolvedValueOnce({
+        base64: b64('%PDF-1.4'),
+        fileName: 'x.pdf',
+        targetDocument: evidence('doc-a', 'schematic'),
+        pageExclusive: true,
+      });
+      const result = await run('easyeda_export_pdf', {
+        scope: 'schematic',
+        expectedSchematicPageUuid: 'doc-a',
+      });
+      expect(result).toMatchObject({ exported: true });
+      expect(bridgeCall).toHaveBeenCalledWith(
+        'export.pdf',
+        expect.objectContaining({ what: 'schematic', pageScoped: true }),
+      );
+    });
+
+    it.each([
+      ['easyeda_export_pdf', { scope: 'schematic' }, b64('%PDF-1.4'), undefined],
+      ['easyeda_export_pdf', { scope: 'schematic' }, b64('%PDF-1.4'), false],
+      ['easyeda_export_netlist', {}, b64('netlist'), undefined],
+    ] as const)(
+      '%s %o refuses a page-pinned artifact the extension does not confirm page-exclusive (%s)',
+      async (name, extra, base64, pageExclusive) => {
+        // Matching focus evidence alone: a multi-page schematic artifact covers every page.
+        bridgeCall.mockResolvedValueOnce({
+          base64,
+          fileName: 'x.bin',
+          targetDocument: evidence('doc-a', 'schematic'),
+          ...(pageExclusive === undefined ? {} : { pageExclusive }),
+        });
+        const result = await run(name, { ...extra, expectedSchematicPageUuid: 'doc-a' });
+        expect(result).toMatchObject({ exported: false });
+        expect(String(result?.error)).toContain('TARGET_PAGE_EXCLUSIVITY_UNVERIFIED');
+        expect(artifacts()).toEqual([]);
+      },
+    );
+
+    it.each(['schematic_svg', 'schematic_png'])(
+      'refuses page targeting for %s before any native call',
+      async (kind) => {
+        const result = await run('easyeda_export_design_file', {
+          kind,
+          expectedSchematicPageUuid: 'doc-a',
+        });
+        expect(result).toMatchObject({ exported: false });
+        expect(String(result?.error)).toContain('TARGET_PAGE_EXPORT_UNSUPPORTED');
+        expect(bridgeCall).not.toHaveBeenCalled();
+        expect(artifacts()).toEqual([]);
       },
     );
 

@@ -36,7 +36,7 @@ import { buildSpiceDeck } from '../simulation/netlist.js';
 import { detectNgspice, runNgspiceDeck } from '../simulation/runner.js';
 import { parseOperatingPointOutput } from '../simulation/parser.js';
 import { verifyRailAgainstSpec } from '../simulation/verify.js';
-import { listPrimitiveIds } from '../transactions/index.js';
+import { isTransactionTimeout, listPrimitiveIds } from '../transactions/index.js';
 import type { SimCircuit } from '../simulation/types.js';
 
 const deviceItemSchema = z.object({
@@ -187,6 +187,8 @@ interface ApplyOutcome {
   failed: boolean;
   rolledBack: boolean;
   collisionIssues: WorkflowIssue[];
+  /** A native call timed out: the outcome is unknown and nothing further was sent. */
+  timedOut?: boolean;
 }
 
 /**
@@ -216,6 +218,8 @@ function extractResultPrimitiveId(result: unknown): string | undefined {
 // failure receipt actionable without reflecting untrusted exception messages.
 const WORKFLOW_OPERATION_FAILED_MESSAGE =
   'Native workflow operation failed. Review the editor state and operation receipt before retrying.';
+const WORKFLOW_OPERATION_TIMED_OUT_MESSAGE =
+  'Native workflow operation timed out; its outcome is unknown. No further operation, reconciliation or rollback was attempted.';
 
 const WORKFLOW_CREATE_RECONCILE_ATTEMPTS = 30;
 const WORKFLOW_CREATE_RECONCILE_FAILURE_ATTEMPTS = 10;
@@ -230,10 +234,6 @@ function reconciledPrimitiveKind(
   if (operation.kind === 'addRectangle') return 'rectangle';
   if (operation.kind === 'addText') return 'text';
   return undefined;
-}
-
-function looksLikeWorkflowTimeoutOrUnconfirmed(error: unknown): boolean {
-  return error instanceof Error && /timed out|timeout/i.test(error.message);
 }
 
 async function pollWorkflowAddedPrimitiveIds(
@@ -275,22 +275,100 @@ function assertNativeOperationSucceeded(op: WorkflowOperation, result: unknown):
   }
 }
 
+type SingleOperationResult = {
+  outcome: OperationOutcome;
+  newPrimitiveId?: string;
+  timedOut?: boolean;
+};
+
+/**
+ * A timed-out native call leaves its outcome unknown: at most one diagnostic inventory
+ * read (to name a possibly created primitive), then no further call of any kind.
+ */
+async function timedOutOperation(
+  ctx: ToolContext,
+  op: WorkflowOperation,
+  expectedKind: ReconciledWorkflowPrimitiveKind | undefined,
+  beforeIds: ReadonlySet<string> | undefined,
+): Promise<SingleOperationResult> {
+  let primitiveId: string | undefined;
+  if (expectedKind && beforeIds) {
+    try {
+      const added = (await listPrimitiveIds(ctx.bridge, expectedKind)).filter(
+        (id) => !beforeIds.has(id),
+      );
+      if (added.length === 1) primitiveId = added[0];
+    } catch {
+      // Diagnostic only: an unreadable inventory leaves the outcome unknown.
+    }
+  }
+  return {
+    outcome: {
+      method: op.method,
+      ref: operationRef(op),
+      success: false,
+      ...(primitiveId ? { primitiveId } : {}),
+      error: WORKFLOW_OPERATION_TIMED_OUT_MESSAGE,
+    },
+    timedOut: true,
+  };
+}
+
+/** Name the one primitive a failed (non-timeout) create may still have produced. */
+async function reconcileFailedCreate(
+  ctx: ToolContext,
+  expectedKind: ReconciledWorkflowPrimitiveKind | undefined,
+  beforeIds: ReadonlySet<string> | undefined,
+): Promise<{ primitiveId?: string; timedOut?: boolean }> {
+  if (!expectedKind || !beforeIds) return {};
+  try {
+    const added = await pollWorkflowAddedPrimitiveIds(
+      ctx,
+      expectedKind,
+      beforeIds,
+      WORKFLOW_CREATE_RECONCILE_FAILURE_ATTEMPTS,
+    );
+    return added.length === 1 ? { primitiveId: added[0] } : {};
+  } catch (error) {
+    // Preserve the original operation failure. Without one unambiguous expected-kind
+    // inventory delta there is no primitive that can be deleted safely.
+    return isTransactionTimeout(error) ? { timedOut: true } : {};
+  }
+}
+
+const PRIMITIVE_CREATING_KINDS = new Set<WorkflowOperation['kind']>([
+  'placeComponent',
+  'createNetPort',
+  'addWire',
+  'addRectangle',
+  'addText',
+  'connectPinToNet',
+]);
+
+function appliedOperation(
+  op: WorkflowOperation,
+  primitiveId: string | undefined,
+  refToPrimitiveId: Map<string, string>,
+): SingleOperationResult {
+  if (op.kind === 'placeComponent' && primitiveId) refToPrimitiveId.set(op.ref, primitiveId);
+  const createsNewPrimitive = PRIMITIVE_CREATING_KINDS.has(op.kind) && Boolean(primitiveId);
+  return {
+    outcome: { method: op.method, ref: operationRef(op), success: true, primitiveId },
+    newPrimitiveId: createsNewPrimitive ? primitiveId : undefined,
+  };
+}
+
 /** Apply one operation, resolving `$ref:` placeholders against already-applied refs. */
 async function applySingleOperation(
   ctx: ToolContext,
   op: WorkflowOperation,
   refToPrimitiveId: Map<string, string>,
-): Promise<{ outcome: OperationOutcome; newPrimitiveId?: string }> {
+): Promise<SingleOperationResult> {
   const expectedKind = reconciledPrimitiveKind(op);
   let beforeIds: ReadonlySet<string> | undefined;
   try {
-    if (expectedKind) {
-      try {
-        beforeIds = new Set(await listPrimitiveIds(ctx.bridge, expectedKind));
-      } catch (error) {
-        if (expectedKind !== 'component') throw error;
-      }
-    }
+    // A create needs a complete baseline inventory; without one it is refused before dispatch.
+    if (expectedKind) beforeIds = new Set(await listPrimitiveIds(ctx.bridge, expectedKind));
     const params = resolveOperationParams(op.params, refToPrimitiveId);
     const result = await ctx.bridge.call<Record<string, unknown>, unknown>(op.method, params);
     assertNativeOperationSucceeded(op, result);
@@ -307,56 +385,13 @@ async function applySingleOperation(
           )
         : extractResultPrimitiveId(result);
 
-    if (op.kind === 'placeComponent' && primitiveId) {
-      refToPrimitiveId.set(op.ref, primitiveId);
-    }
-    const createsNewPrimitive =
-      (op.kind === 'placeComponent' ||
-        op.kind === 'createNetPort' ||
-        op.kind === 'addWire' ||
-        op.kind === 'addRectangle' ||
-        op.kind === 'addText' ||
-        op.kind === 'connectPinToNet') &&
-      Boolean(primitiveId);
-
-    return {
-      outcome: { method: op.method, ref: operationRef(op), success: true, primitiveId },
-      newPrimitiveId: createsNewPrimitive ? primitiveId : undefined,
-    };
+    return appliedOperation(op, primitiveId, refToPrimitiveId);
   } catch (err) {
-    let reconciledPrimitiveId: string | undefined;
-    if (expectedKind && beforeIds) {
-      try {
-        const added = await pollWorkflowAddedPrimitiveIds(
-          ctx,
-          expectedKind,
-          beforeIds,
-          WORKFLOW_CREATE_RECONCILE_FAILURE_ATTEMPTS,
-        );
-        if (added.length === 1) reconciledPrimitiveId = added[0];
-      } catch {
-        // Preserve the original operation failure. Without one unambiguous expected-kind
-        // inventory delta there is no primitive that can be deleted safely.
-      }
-    }
-    if (
-      op.kind === 'placeComponent' &&
-      reconciledPrimitiveId &&
-      looksLikeWorkflowTimeoutOrUnconfirmed(err)
-    ) {
-      refToPrimitiveId.set(op.ref, reconciledPrimitiveId);
-      return {
-        outcome: {
-          method: op.method,
-          ref: operationRef(op),
-          success: true,
-          primitiveId: reconciledPrimitiveId,
-          reconciled: true,
-        },
-        newPrimitiveId: reconciledPrimitiveId,
-      };
-    }
-
+    if (isTransactionTimeout(err)) return timedOutOperation(ctx, op, expectedKind, beforeIds);
+    const reconciled = await reconcileFailedCreate(ctx, expectedKind, beforeIds);
+    // A reconciliation read that timed out leaves the outcome unknown: stop everything.
+    if (reconciled.timedOut) return timedOutOperation(ctx, op, undefined, undefined);
+    const reconciledPrimitiveId = reconciled.primitiveId;
     return {
       outcome: {
         method: op.method,
@@ -382,18 +417,23 @@ async function applyOperations(
   applyResults: ApplyOutcome['applyResults'];
   appliedNewPrimitiveIds: string[];
   failed: boolean;
+  timedOut: boolean;
 }> {
   const applyResults: ApplyOutcome['applyResults'] = [];
   const appliedNewPrimitiveIds: string[] = [];
-  let failed = false;
   for (const op of ops) {
-    if (failed) break;
-    const { outcome, newPrimitiveId } = await applySingleOperation(ctx, op, refToPrimitiveId);
+    const { outcome, newPrimitiveId, timedOut } = await applySingleOperation(
+      ctx,
+      op,
+      refToPrimitiveId,
+    );
     applyResults.push(outcome);
     if (newPrimitiveId) appliedNewPrimitiveIds.push(newPrimitiveId);
-    if (!outcome.success) failed = true;
+    if (timedOut) return { applyResults, appliedNewPrimitiveIds, failed: true, timedOut: true };
+    if (!outcome.success)
+      return { applyResults, appliedNewPrimitiveIds, failed: true, timedOut: false };
   }
-  return { applyResults, appliedNewPrimitiveIds, failed };
+  return { applyResults, appliedNewPrimitiveIds, failed: false, timedOut: false };
 }
 
 const workflowRollbackReceiptSchema = z.object({
@@ -476,6 +516,13 @@ function verifyWorkflowPlacement(
     });
 }
 
+function timedOutApply(
+  applyResults: ApplyOutcome['applyResults'],
+  collisionIssues: WorkflowIssue[],
+): ApplyOutcome {
+  return { applyResults, failed: true, rolledBack: false, collisionIssues, timedOut: true };
+}
+
 async function applyWorkflowPlan(ctx: ToolContext, plan: WorkflowPlan): Promise<ApplyOutcome> {
   const refToPrimitiveId = new Map<string, string>();
   const appliedNewPrimitiveIds: string[] = [];
@@ -488,6 +535,8 @@ async function applyWorkflowPlan(ctx: ToolContext, plan: WorkflowPlan): Promise<
   const placementPass = await applyOperations(ctx, placementOps, refToPrimitiveId);
   applyResults.push(...placementPass.applyResults);
   appliedNewPrimitiveIds.push(...placementPass.appliedNewPrimitiveIds);
+  // After a timeout nothing further is sent: no verification, operation or rollback.
+  if (placementPass.timedOut) return timedOutApply(applyResults, collisionIssues);
   let failed = placementPass.failed;
 
   // Verify placed components before connecting any wires.
@@ -504,6 +553,7 @@ async function applyWorkflowPlan(ctx: ToolContext, plan: WorkflowPlan): Promise<
     const remainingPass = await applyOperations(ctx, remainingOps, refToPrimitiveId);
     applyResults.push(...remainingPass.applyResults);
     appliedNewPrimitiveIds.push(...remainingPass.appliedNewPrimitiveIds);
+    if (remainingPass.timedOut) return timedOutApply(applyResults, collisionIssues);
     failed = remainingPass.failed;
   }
 
@@ -868,6 +918,18 @@ async function verifyPowerRail(spec: VerifyRailInput) {
   }
 }
 
+function applyResultSummary(outcome: ApplyOutcome): string {
+  if (outcome.timedOut) {
+    return 'Apply stopped after a native timeout; the outcome is unknown. No further operation, reconciliation or rollback was attempted; inspect the schematic before retrying.';
+  }
+  if (
+    outcome.collisionIssues.some((issue) => issue.code === 'WORKFLOW_COLLISION_SCAN_UNVERIFIED')
+  ) {
+    return 'Apply stopped after placement because verification failed. No automatic rollback was attempted; review the reported primitives before retrying.';
+  }
+  return applyOutcomeSummary(outcome.failed, outcome.rolledBack, outcome.applyResults.length);
+}
+
 function applyOutcomeSummary(failed: boolean, rolledBack: boolean, appliedCount: number): string {
   if (!failed) return `Applied ${appliedCount} operation(s).`;
   if (rolledBack) {
@@ -951,11 +1013,7 @@ async function runWorkflow(
     blocked: false,
     rolled_back: outcome.rolledBack,
     apply_results: outcome.applyResults,
-    summary: outcome.collisionIssues.some(
-      (issue) => issue.code === 'WORKFLOW_COLLISION_SCAN_UNVERIFIED',
-    )
-      ? 'Apply stopped after placement because verification failed. No automatic rollback was attempted; review the reported primitives before retrying.'
-      : applyOutcomeSummary(outcome.failed, outcome.rolledBack, outcome.applyResults.length),
+    summary: applyResultSummary(outcome),
     error: outcome.applyResults.find((entry) => !entry.success)?.error ?? collisionError,
   };
 }

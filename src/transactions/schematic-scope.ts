@@ -1,5 +1,6 @@
 import { TransactionError } from './manager.js';
 import type { NativeSchematicScope } from './model.js';
+import { isTransactionTimeout } from './timeout.js';
 
 type ScopeBridge = {
   call: <TParams, TResult>(method: string, params?: TParams) => Promise<TResult>;
@@ -43,7 +44,9 @@ export async function assertFocusedSchematicScope(
       throw new Error('Native schematic project/page identity mismatch');
     }
     return { projectId, documentId: document.uuid };
-  } catch {
+  } catch (error) {
+    // A timed-out identity read stays a typed timeout: the caller must stop, not retry.
+    if (isTransactionTimeout(error)) throw error;
     throw new TransactionError(
       'TRANSACTION_INVALID_STATE',
       'Focused native schematic project/page cannot be verified for this transactional operation',
