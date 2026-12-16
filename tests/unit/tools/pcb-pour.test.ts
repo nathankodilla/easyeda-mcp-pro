@@ -14,7 +14,10 @@ import {
 import {
   getOpenGroup,
   recordBegin,
+  reserveClose,
+  reserveGroup,
   resetPcbCommandGroupsForTests,
+  runInPcbCommandGroup,
 } from '../../../src/tools/pcb-command-group.js';
 import {
   MAX_IMAGE_BYTES,
@@ -425,6 +428,147 @@ describe('PCB pour and image tools', () => {
         writeOutcome: 'applied',
         outcome: 'created_unfilled',
         success: true,
+      });
+    });
+
+    describe('command-group reservation protocol (R3 #7)', () => {
+      const APPLY = { ...POUR_INPUT, mode: 'apply', confirmWrite: true };
+      const committed = {
+        outcome: 'created_filled',
+        pourId: 'p1',
+        commandGroup: { mechanism: 'command-group', groupId: 'g1', state: 'committed' },
+        errors: [],
+      };
+
+      it('refuses while an explicit begin or a close is in flight, without dispatching', async () => {
+        bridge(() => committed);
+        const begin = reserveGroup('pcb-1', 'explicit', 'external')!;
+        const inFlight = await pourTool().handler(context, APPLY);
+        expect(inFlight).toMatchObject({ writeOutcome: 'not_attempted' });
+        expect(inFlight.errors[0]).toContain('COMMAND_GROUP_BUSY');
+        begin.release();
+        recordBegin('pcb-1', 'g-user', 'user batch', 'external');
+        reserveClose('pcb-1', 'commit', 'g-user', { name: 'user batch', owner: 'external' });
+        const closing = await pourTool().handler(context, APPLY);
+        expect(closing.errors[0]).toContain('COMMAND_GROUP_BUSY');
+        expect(methods()).not.toContain('pcb.addPour');
+      });
+
+      it('reserves the PCB for the whole internally grouped RPC and releases on a settled reply', async () => {
+        let reply!: (value: unknown) => void;
+        bridge(
+          () =>
+            new Promise((resolve) => {
+              reply = resolve;
+            }),
+        );
+        const pour = pourTool().handler(context, APPLY);
+        for (let i = 0; i < 50 && !methods().includes('pcb.addPour'); i++) await Promise.resolve();
+        expect(getOpenGroup('pcb-1')).toMatchObject({ owner: 'internal', state: 'open' });
+        expect(reserveGroup('pcb-1', 'explicit', 'external')).toBeUndefined();
+        await expect(
+          runInPcbCommandGroup(context, 'writer', { pcbUuid: 'pcb-1' }, async () => 1),
+        ).rejects.toMatchObject({ code: 'COMMAND_GROUP_BUSY' });
+        reply(committed);
+        await expect(pour).resolves.toMatchObject({ writeOutcome: 'applied', verified: true });
+        expect(getOpenGroup('pcb-1')).toBeUndefined();
+      });
+
+      it('maps a timed-out group commit to unknown and keeps the reservation dangling', async () => {
+        for (const commandGroup of [
+          { mechanism: 'command-group', groupId: 'g1', state: 'dangling', timedOut: true },
+          {
+            mechanism: 'command-group',
+            groupId: 'g1',
+            state: 'committed',
+            nativeStatus: 'timeout',
+          },
+          { mechanism: 'command-group', groupId: 'g1', state: 'timeout' },
+        ]) {
+          resetPcbCommandGroupsForTests();
+          bridge(() => ({ ...committed, commandGroup }));
+          const result = await pourTool().handler(context, APPLY);
+          expect(result).toMatchObject({
+            writeOutcome: 'unknown',
+            verified: false,
+            outcome: 'created_filled',
+          });
+          expect(result.errors.join(' ')).toContain('timed out');
+          expect(getOpenGroup('pcb-1')).toMatchObject({ groupId: 'g1', state: 'dangling' });
+        }
+      });
+
+      it('never maps the uncommittedOutcome of a timed-out extension commit to applied (z4 shape)', async () => {
+        bridge(() => ({
+          outcome: 'unknown',
+          commitTimedOut: true,
+          uncommittedOutcome: 'created_filled',
+          pourId: 'p1',
+          commandGroup: {
+            mechanism: 'command-group',
+            groupId: 'g1',
+            state: 'dangling',
+            closeTimedOut: 'commit',
+          },
+          rollback: 'not_needed',
+          warnings: ['commitCommandGroup timed out and may still complete'],
+          errors: [],
+        }));
+        const result = await pourTool().handler(context, APPLY);
+        expect(pourTool().outputSchema.safeParse(result).success).toBe(true);
+        expect(result).toMatchObject({
+          success: false,
+          writeOutcome: 'unknown',
+          verified: false,
+          outcome: 'unknown',
+          commitTimedOut: true,
+          uncommittedOutcome: 'created_filled',
+        });
+        expect(result.errors.join(' ')).toContain('timed out');
+        expect(getOpenGroup('pcb-1')).toMatchObject({ groupId: 'g1', state: 'dangling' });
+      });
+
+      it('never reports applied when the extension could not close its group', async () => {
+        bridge(() => ({
+          ...committed,
+          commandGroup: { mechanism: 'command-group', groupId: 'g1', state: 'dangling' },
+        }));
+        const result = await pourTool().handler(context, APPLY);
+        expect(result).toMatchObject({ writeOutcome: 'unknown', verified: false });
+        expect(getOpenGroup('pcb-1')).toMatchObject({ groupId: 'g1', state: 'dangling' });
+      });
+
+      it('turns the reservation dangling after a timed-out RPC and releases it on a pre-write refusal', async () => {
+        bridge(
+          () => {
+            throw timeoutError();
+          },
+          { 'PCB_PrimitivePour.getAll': () => [] },
+        );
+        await pourTool().handler(context, APPLY);
+        expect(getOpenGroup('pcb-1')).toMatchObject({ owner: 'internal', state: 'dangling' });
+        resetPcbCommandGroupsForTests();
+        bridge(() => {
+          throw bridgeError('NET_NOT_FOUND');
+        });
+        await pourTool().handler(context, APPLY);
+        expect(getOpenGroup('pcb-1')).toBeUndefined();
+      });
+
+      it('a late timeout inside a joined user group never dangles a later group', async () => {
+        recordBegin('pcb-1', 'g-user', 'user batch', 'external');
+        bridge(
+          () => {
+            // The user's group is closed and a new one begun while the RPC runs.
+            recordBegin('pcb-1', 'g-next', 'next batch', 'external');
+            throw timeoutError();
+          },
+          { 'PCB_PrimitivePour.getAll': () => [] },
+        );
+        const result = await pourTool().handler(context, APPLY);
+        expect(calls.find((c) => c.method === 'pcb.addPour')?.params.commandGroup).toBe('external');
+        expect(result).toMatchObject({ writeOutcome: 'unknown' });
+        expect(getOpenGroup('pcb-1')).toMatchObject({ groupId: 'g-next', state: 'open' });
       });
     });
 

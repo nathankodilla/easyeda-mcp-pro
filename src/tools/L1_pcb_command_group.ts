@@ -27,7 +27,9 @@ import {
   markDangling,
   recordBegin,
   recordClosed,
+  reserveClose,
   reserveGroup,
+  type CloseReservation,
   type TrackedCommandGroup,
 } from './pcb-command-group.js';
 import { type ToolRegistry } from './registry.js';
@@ -79,6 +81,7 @@ const trackedGroupSchema = z.object({
   state: z.enum(['open', 'dangling']),
   openedAt: z.number(),
   danglingReason: z.string().optional(),
+  closing: z.enum(['commit', 'rollback']).optional(),
 });
 
 export const pcbCommandGroupOutputSchema = z.object({
@@ -186,6 +189,13 @@ function readGroupId(reply: unknown): string | undefined {
 const BEGIN_IN_FLIGHT =
   'COMMAND_GROUP_BUSY: a command-group begin is in flight on this PCB; retry after it settles.';
 
+function closingProblem(tracked: TrackedCommandGroup): string {
+  return (
+    `COMMAND_GROUP_BUSY: a ${tracked.closing ?? 'close'} of command group ` +
+    `${tracked.groupId ?? 'unknown'} is in flight on this PCB; retry after it settles.`
+  );
+}
+
 interface ActionPlan {
   step?: Step;
   problems: string[];
@@ -193,6 +203,7 @@ interface ActionPlan {
 
 function openGroupProblem(tracked: TrackedCommandGroup | undefined): string[] {
   if (!tracked) return [];
+  if (tracked.closing) return [closingProblem(tracked)];
   if (isBeginInFlight(tracked)) return [BEGIN_IN_FLIGHT];
   return [
     `COMMAND_GROUP_${tracked.state === 'dangling' ? 'DANGLING' : 'OPEN'}: a ${tracked.state} group ` +
@@ -208,6 +219,7 @@ function planBegin(input: CommandGroupInput, tracked?: TrackedCommandGroup): Act
 }
 
 function closeProblems(input: CommandGroupInput, tracked?: TrackedCommandGroup): string[] {
+  if (tracked?.closing) return [closingProblem(tracked)];
   if (tracked?.owner === 'internal' && tracked.state === 'open') {
     return ['COMMAND_GROUP_BUSY: a PCB write tool owns the open group; wait for it to finish.'];
   }
@@ -238,6 +250,7 @@ function planHistory(path: string) {
 
 function planForget(_input: CommandGroupInput, tracked?: TrackedCommandGroup): ActionPlan {
   if (!tracked) return { problems: ['NO_TRACKED_GROUP: nothing is tracked for this PCB.'] };
+  if (tracked.closing) return { problems: [closingProblem(tracked)] };
   if (tracked.owner === 'internal' && tracked.state === 'open') {
     return { problems: ['COMMAND_GROUP_BUSY: a PCB write tool owns the open group right now.'] };
   }
@@ -277,17 +290,48 @@ async function applyBegin(call: GroupCall, step: Step): Promise<CommandGroupOutp
   );
 }
 
+/** Close failed after send: only this close's own record is marked dangling. */
+function closeUnknown(
+  call: GroupCall,
+  step: Step,
+  message: string,
+  reservation: CloseReservation,
+): CommandGroupOutput {
+  reservation.dangling(message);
+  return output(
+    call.input.action,
+    { mode: 'apply', writeOutcome: 'unknown', errors: [message, DANGLING_GROUP_HINT] },
+    { pin: call.pin, step },
+  );
+}
+
 async function applyClose(call: GroupCall, step: Step): Promise<CommandGroupOutput> {
+  // Synchronous closing reservation (before the first await): joins, forgets, begins and other
+  // closes are refused until this reply settles, and every transition below applies only to
+  // this reservation, so a delayed reply can never close or dangle a later group.
+  const reservation = reserveClose(
+    call.pin.pinned.uuid,
+    call.input.action === 'rollback' ? 'rollback' : 'commit',
+    String(step.args[0]),
+    { name: call.tracked?.name ?? DEFAULT_GROUP_NAME, owner: 'external' },
+  );
+  if (!reservation) {
+    const problems = openGroupProblem(getOpenGroup(call.pin.pinned.uuid));
+    return refuse(call, problems.length > 0 ? problems : [BEGIN_IN_FLIGHT]);
+  }
   const result = await send(call, step);
-  if (result.kind === 'not_sent') return refuse(call, [describeEditError(result.error, step.path)]);
+  if (result.kind === 'not_sent') {
+    reservation.release();
+    return refuse(call, [describeEditError(result.error, step.path)]);
+  }
   if (result.kind === 'failed') {
-    return unknownAfterFailure(call, step, describeEditError(result.error, step.path), true);
+    return closeUnknown(call, step, describeEditError(result.error, step.path), reservation);
   }
   if (result.reply !== true) {
     const message = `NATIVE_REJECTED: ${step.path} returned ${JSON.stringify(result.reply) ?? 'undefined'}.`;
-    return unknownAfterFailure(call, step, message, true);
+    return closeUnknown(call, step, message, reservation);
   }
-  recordClosed(call.pin.pinned.uuid);
+  reservation.closed();
   const readHint =
     call.input.action === 'rollback'
       ? 'Read back the affected primitives to confirm the rollback.'
@@ -317,7 +361,8 @@ async function applyHistory(call: GroupCall, step: Step): Promise<CommandGroupOu
 }
 
 function applyForget(call: GroupCall): CommandGroupOutput {
-  const cleared = recordClosed(call.pin.pinned.uuid);
+  // Only the record that was planned against (same group id); planForget refused closing ones.
+  const cleared = recordClosed(call.pin.pinned.uuid, call.tracked?.groupId);
   return output(
     'forget',
     { mode: 'apply', writeOutcome: 'not_attempted', errors: [] },

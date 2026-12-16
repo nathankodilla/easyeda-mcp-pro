@@ -44,7 +44,14 @@ import {
   withPinnedTarget,
   type PinnedTargetDocument,
 } from './native-call-target.js';
-import { DANGLING_GROUP_HINT, getOpenGroup, markDangling } from './pcb-command-group.js';
+import {
+  DANGLING_GROUP_HINT,
+  getOpenGroup,
+  isBeginInFlight,
+  markDanglingIfCurrent,
+  reserveGroup,
+  type GroupReservation,
+} from './pcb-command-group.js';
 import { type ToolRegistry } from './registry.js';
 import { writeModeSchema } from './transaction.js';
 import { type ToolContext, type ToolDefinition } from './types.js';
@@ -237,6 +244,10 @@ export const pcbAddPourOutputSchema = z.object({
   success: z.boolean(),
   ...nativeWriteEnvelopeShape,
   outcome: pourOutcomeSchema.optional(),
+  /** The extension's commitCommandGroup timed out; the group is dangling. */
+  commitTimedOut: z.literal(true).optional(),
+  /** What the pour would have reported had the commit not timed out. Never an applied verdict. */
+  uncommittedOutcome: pourOutcomeSchema.optional(),
   pourId: z.string().optional(),
   pourName: z.string().optional(),
   nonce: z.string().optional(),
@@ -355,22 +366,38 @@ async function liveReadiness(
   }
 }
 
-type GroupMode = { external: boolean } | { refusal: string };
+type GroupMode =
+  | { external: true; groupId: string }
+  | { external: false; reservation: GroupReservation }
+  | { refusal: string };
 
-function commandGroupMode(pcbUuid: string): GroupMode {
+const POUR_GROUP_BUSY =
+  'COMMAND_GROUP_BUSY: another PCB write, command-group begin or close is in flight on this PCB.';
+
+/**
+ * Must run synchronously (no await) between the tracker read and the reservation. An
+ * established user group (open, with a native id, not closing) is joined; anything in flight
+ * is refused. Otherwise the PCB is reserved as an internal group for the whole pcb.addPour
+ * RPC (the extension may open its own command group), so no explicit begin or other grouped
+ * writer can interleave; the reservation is released or turned dangling on the reply.
+ */
+function commandGroupMode(pcbUuid: string, pourName: string): GroupMode {
   const tracked = getOpenGroup(pcbUuid);
-  if (!tracked) return { external: false };
+  if (!tracked) {
+    const reservation = reserveGroup(pcbUuid, pourName, 'internal');
+    return reservation ? { external: false, reservation } : { refusal: POUR_GROUP_BUSY };
+  }
   if (tracked.state === 'dangling') {
     return {
       refusal: `COMMAND_GROUP_DANGLING: ${tracked.danglingReason ?? 'unknown state'}. ${DANGLING_GROUP_HINT}`,
     };
   }
-  if (tracked.owner === 'internal') {
-    return {
-      refusal: 'COMMAND_GROUP_BUSY: another PCB write is running in its own command group.',
-    };
+  if (tracked.owner === 'internal' || tracked.closing || isBeginInFlight(tracked)) {
+    return { refusal: POUR_GROUP_BUSY };
   }
-  return { external: true };
+  return tracked.groupId !== undefined
+    ? { external: true, groupId: tracked.groupId }
+    : { refusal: POUR_GROUP_BUSY };
 }
 
 function pourBridgeParams(input: PourInput, pourName: string, external: boolean) {
@@ -435,27 +462,41 @@ interface PourAttempt {
   plan: PourPlan;
   nonce: string;
   pourName: string;
-  external: boolean;
+  group: Exclude<GroupMode, { refusal: string }>;
+}
+
+/**
+ * Feed the pcb.addPour verdict back into the shared tracker. reason undefined = the reply
+ * settled every command group: an internal reservation is released. Otherwise the
+ * reservation (or the joined user group, by its original id) becomes dangling.
+ */
+function settleGroup(attempt: PourAttempt, reason: string | undefined, groupId?: string): void {
+  const group = attempt.group;
+  if (!group.external) {
+    if (reason === undefined) group.reservation.release();
+    else group.reservation.dangling(reason, groupId);
+    return;
+  }
+  if (reason !== undefined) markDanglingIfCurrent(attempt.pinned.uuid, group.groupId, reason);
+}
+
+/** Tracker verdict for a thrown pcb.addPour: only a pre-write refusal settles the group. */
+function failureGroupReason(attempt: PourAttempt, err: unknown): string | undefined {
+  if (failedBeforeWrite(err)) {
+    return bridgeErrorCode(err) === 'COMMAND_GROUP_STATE_UNKNOWN' ? errorText(err) : undefined;
+  }
+  if (isBridgeTimeout(err)) return `pcb.addPour timed out: ${errorText(err)}`;
+  // An internal command group may still be open after an unacknowledged failure.
+  return attempt.group.external ? undefined : `pcb.addPour failed: ${errorText(err)}`;
 }
 
 async function pourFailure(attempt: PourAttempt, err: unknown): Promise<PourOutput> {
   const base = { plan: attempt.plan, nonce: attempt.nonce, pourName: attempt.pourName };
+  settleGroup(attempt, failureGroupReason(attempt, err));
   if (failedBeforeWrite(err)) {
-    if (bridgeErrorCode(err) === 'COMMAND_GROUP_STATE_UNKNOWN') {
-      markDangling(attempt.pinned.uuid, errorText(err), {
-        name: attempt.pourName,
-        owner: 'internal',
-      });
-    }
     return pourResult('apply', 'not_attempted', { ...base, errors: [prefixedError(err)] });
   }
   const timedOut = isBridgeTimeout(err);
-  if (timedOut && attempt.external) {
-    markDangling(
-      attempt.pinned.uuid,
-      `pcb.addPour timed out inside an external group: ${errorText(err)}`,
-    );
-  }
   const readBack = await reconcileByNonce(
     attempt.ctx,
     attempt.pinned,
@@ -477,31 +518,59 @@ const OUTCOME_WRITE: Record<PourOutcome, WriteOutcome> = {
   unknown: 'unknown',
 };
 
+/** Any timeout signal: the extension's own flags or a native/group status of 'timeout'. */
+function timedOutSignal(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  return (
+    value.timedOut === true ||
+    value.groupTimedOut === true ||
+    value.commitTimedOut === true ||
+    value.closeTimedOut === 'commit' ||
+    value.closeTimedOut === 'rollback' ||
+    value.nativeStatus === 'timeout' ||
+    value.state === 'timeout' ||
+    value.status === 'timeout'
+  );
+}
+
+/** Why the reply leaves a command group unsettled (dangling or timed out), if it does. */
+function unsettledGroupReason(
+  r: Record<string, unknown>,
+  group: Record<string, unknown> | undefined,
+): string | undefined {
+  if (timedOutSignal(group) || timedOutSignal(r)) {
+    return 'pcb.addPour command-group commit/rollback timed out; it may still complete';
+  }
+  if (group?.state === 'dangling') return 'pcb.addPour could not close its command group';
+  return undefined;
+}
+
 function mapPourReply(attempt: PourAttempt, reply: unknown): PourOutput {
   const r = isRecord(reply) ? reply : {};
   const outcome = pourOutcomeSchema.safeParse(r.outcome);
   const base = { plan: attempt.plan, nonce: attempt.nonce, pourName: attempt.pourName };
+  const group = isRecord(r.commandGroup) ? r.commandGroup : undefined;
+  const unsettled = outcome.success
+    ? unsettledGroupReason(r, group)
+    : 'pcb.addPour returned an unrecognised result';
+  settleGroup(attempt, unsettled, typeof group?.groupId === 'string' ? group.groupId : undefined);
   if (!outcome.success) {
     return pourResult('apply', 'unknown', {
       ...base,
-      errors: ['pcb.addPour returned an unrecognised result.'],
+      errors: ['pcb.addPour returned an unrecognised result.', DANGLING_GROUP_HINT],
     });
   }
-  const group = isRecord(r.commandGroup) ? r.commandGroup : undefined;
   const errors = stringList(r.errors);
-  if (group?.state === 'dangling') {
-    markDangling(attempt.pinned.uuid, 'pcb.addPour could not close its command group', {
-      name: attempt.pourName,
-      owner: 'internal',
-    });
-    errors.push(DANGLING_GROUP_HINT);
-  }
-  const writeOutcome = OUTCOME_WRITE[outcome.data];
+  if (unsettled !== undefined) errors.push(`${unsettled}.`, DANGLING_GROUP_HINT);
+  const rebuildTimedOut = Array.isArray(r.rebuild) && r.rebuild.some(timedOutSignal);
+  // A timed-out or unclosed group, or a timed-out native step, is never an applied verdict.
+  const writeOutcome =
+    unsettled !== undefined || rebuildTimedOut ? 'unknown' : OUTCOME_WRITE[outcome.data];
   return pourResult('apply', writeOutcome, {
     ...base,
     ...pourReplyDetails(r),
     outcome: outcome.data,
-    verified: writeOutcome === 'applied' && group?.state !== 'dangling',
+    verified: writeOutcome === 'applied',
     errors,
   });
 }
@@ -509,7 +578,10 @@ function mapPourReply(attempt: PourAttempt, reply: unknown): PourOutput {
 /** Optional extension reply fields, passed through only when well-formed. */
 function pourReplyDetails(r: Record<string, unknown>): PourExtra {
   const rollback = rollbackStatusSchema.safeParse(r.rollback);
+  const uncommitted = pourOutcomeSchema.safeParse(r.uncommittedOutcome);
   return {
+    ...(r.commitTimedOut === true ? { commitTimedOut: true as const } : {}),
+    ...(uncommitted.success ? { uncommittedOutcome: uncommitted.data } : {}),
     ...(typeof r.pourId === 'string' ? { pourId: r.pourId } : {}),
     ...(rollback.success ? { rollback: rollback.data } : {}),
     ...(r.rollbackReadBack !== undefined ? { readBack: r.rollbackReadBack } : {}),
@@ -538,20 +610,13 @@ async function applyPour(
   } catch (err) {
     return pourResult('apply', 'not_attempted', { plan, errors: [prefixedError(err)] });
   }
-  const group = commandGroupMode(pinned.uuid);
-  if ('refusal' in group)
-    return pourResult('apply', 'not_attempted', { plan, errors: [group.refusal] });
   const nonce = `mcp-${crypto.randomBytes(4).toString('hex')}`;
   const pourName = pourNameWithNonce(input.pourName, nonce);
-  const attempt: PourAttempt = {
-    ctx,
-    pinned,
-    input,
-    plan,
-    nonce,
-    pourName,
-    external: group.external,
-  };
+  // Synchronous from the tracker read to the reservation; held until the reply settles it.
+  const group = commandGroupMode(pinned.uuid, pourName);
+  if ('refusal' in group)
+    return pourResult('apply', 'not_attempted', { plan, errors: [group.refusal] });
+  const attempt: PourAttempt = { ctx, pinned, input, plan, nonce, pourName, group };
   let reply: unknown;
   try {
     reply = await ctx.bridge.call(
