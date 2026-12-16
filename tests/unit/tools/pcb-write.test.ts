@@ -448,7 +448,7 @@ describe('PCB Write Tools', () => {
   ])('%s accepts an explicit expectedPcbUuid pin', async (name, input) => {
     bridgeCall.mockResolvedValue(undefined);
     const tool = registry.get(name)!;
-    let message = '';
+    let message: string;
     try {
       message = JSON.stringify(
         await tool.handler(context, { ...input, expectedPcbUuid: FOCUSED_PCB }),
