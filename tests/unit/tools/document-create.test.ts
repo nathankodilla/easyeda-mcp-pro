@@ -472,3 +472,38 @@ describe('R3 review: create inventories need every identity', () => {
     expect(out).toMatchObject({ writeOutcome: 'unknown', readBack: { after: null } });
   });
 });
+
+describe('R4 review: create verifies only attributable fresh ids (#13)', () => {
+  const input = {
+    busName: 'DATA',
+    points: [
+      { x: 0, y: 0 },
+      { x: 100, y: 0 },
+    ],
+    mode: 'apply',
+  };
+  const bus = (id: string, name: string) => ({ state: { PrimitiveId: id, BusName: name } });
+
+  it('does not verify a bus id that was listed before the write', async () => {
+    const { run } = setup({
+      'SCH_PrimitiveBus.getAll': () => [bus('b0', 'DATA')],
+      'SCH_PrimitiveBus.create': () => bus('b0', 'DATA'),
+    });
+    const out = await run(BUS, input);
+    expect(out).toMatchObject({
+      success: false,
+      writeOutcome: 'unknown',
+      verified: false,
+      errorCode: 'CREATE_NOT_FRESH',
+    });
+  });
+
+  it('keeps an undefined create unknown when an existing bus was renamed', async () => {
+    let reads = 0;
+    const { run } = setup({
+      'SCH_PrimitiveBus.getAll': () => [bus('b0', reads++ === 0 ? 'X' : 'Y')],
+      'SCH_PrimitiveBus.create': () => undefined,
+    });
+    expect(await run(BUS, input)).toMatchObject({ writeOutcome: 'unknown' });
+  });
+});

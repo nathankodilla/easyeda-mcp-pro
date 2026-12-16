@@ -882,4 +882,160 @@ describe('PCB primitive tools', () => {
       expect(result).toMatchObject({ writeOutcome: 'not_attempted' });
     });
   });
+
+  describe('R4 review: fresh ids and complete inventory equality (#13, #14)', () => {
+    const apply = { mode: 'apply', confirmWrite: true };
+    const lengthInput = {
+      type: 'length',
+      coordinates: [0, 0, 0, -200, 2000, -200, 2000, 0],
+      layer: 3,
+      unit: 'mm',
+    };
+
+    it('does not verify an arc id that was listed before the write', async () => {
+      native({
+        'PCB_PrimitiveArc.getAllPrimitiveId': () => ['arc-1'],
+        'PCB_PrimitiveArc.create': () => ({ state: arcState }),
+        'PCB_PrimitiveArc.get': () => ({ state: arcState }),
+      });
+      const result = await registry
+        .get('easyeda_pcb_add_arc')
+        ?.handler(context, { ...arcInput, ...apply });
+      expect(result).toMatchObject({ success: false, writeOutcome: 'unknown', verified: false });
+      expect(result?.errors.join(' ')).toContain('CREATE_NOT_FRESH');
+      expect(nativePaths()).not.toContain('PCB_PrimitiveArc.get');
+    });
+
+    it('does not verify a dimension id that was listed before the write', async () => {
+      native({
+        'PCB_PrimitiveDimension.getAllPrimitiveId': () => ['dim-1'],
+        'PCB_PrimitiveDimension.create': () => ({ state: { PrimitiveId: 'dim-1' } }),
+        'PCB_PrimitiveDimension.get': () => ({
+          state: {
+            PrimitiveId: 'dim-1',
+            DimensionType: 'Length Dimension',
+            CoordinateSet: lengthInput.coordinates,
+            Layer: 3,
+            Unit: 'mm',
+          },
+        }),
+      });
+      const result = await registry
+        .get('easyeda_pcb_add_dimension')
+        ?.handler(context, { ...lengthInput, ...apply });
+      expect(result).toMatchObject({ writeOutcome: 'unknown', verified: false });
+    });
+
+    it('keeps an undefined arc create unknown when a pre-write arc vanished', async () => {
+      let reads = 0;
+      native({
+        'PCB_PrimitiveArc.getAllPrimitiveId': () => (reads++ === 0 ? ['old'] : []),
+        'PCB_PrimitiveArc.create': () => null,
+      });
+      const result = await registry
+        .get('easyeda_pcb_add_arc')
+        ?.handler(context, { ...arcInput, ...apply });
+      expect(result).toMatchObject({
+        writeOutcome: 'unknown',
+        readBack: { readable: true, candidatePrimitiveIds: [], removedPrimitiveIds: ['old'] },
+      });
+    });
+
+    it('treats a malformed post-inventory entry as unreadable, never as unchanged', async () => {
+      let reads = 0;
+      native({
+        'PCB_PrimitiveArc.getAllPrimitiveId': () => (reads++ === 0 ? ['old'] : ['old', null]),
+        'PCB_PrimitiveArc.create': () => null,
+      });
+      const result = await registry
+        .get('easyeda_pcb_add_arc')
+        ?.handler(context, { ...arcInput, ...apply });
+      expect(result).toMatchObject({ writeOutcome: 'unknown', readBack: { readable: false } });
+    });
+
+    it('refuses before writing when the pre-inventory has a duplicated id', async () => {
+      native({
+        'PCB_PrimitiveArc.getAllPrimitiveId': () => ['old', 'old'],
+        'PCB_PrimitiveArc.create': () => null,
+      });
+      const result = await registry
+        .get('easyeda_pcb_add_arc')
+        ?.handler(context, { ...arcInput, ...apply });
+      expect(result).toMatchObject({ writeOutcome: 'not_attempted' });
+      expect(nativePaths()).not.toContain('PCB_PrimitiveArc.create');
+    });
+
+    const device = { libraryUuid: 'lib-1', uuid: 'dev-1' };
+    const placeInput = { component: device, x: 1000, y: 2000, rotation: 90, layer: 1, ...apply };
+    const existing = { primitiveId: 'c-old', x: 0, y: 0, layer: 1, rotation: 0 };
+    const placed = { primitiveId: 'c-new', x: 1000, y: 2000, layer: 1, rotation: 90 };
+    function lists(...seq: unknown[][]) {
+      let index = 0;
+      return (call: Call) => {
+        if (call.method !== 'pcb.listComponents') throw new Error(`unexpected ${call.method}`);
+        const items = seq[Math.min(index++, seq.length - 1)];
+        return { total: items?.length ?? 0, items };
+      };
+    }
+
+    it('keeps an undefined placement unknown when a pre-write component vanished', async () => {
+      native(
+        {
+          'LIB_Device.get': () => ({ uuid: 'dev-1', libraryUuid: 'lib-1' }),
+          'PCB_PrimitiveComponent.create': () => null,
+        },
+        lists([existing], []),
+      );
+      const result = await registry
+        .get('easyeda_pcb_place_component')
+        ?.handler(context, placeInput);
+      expect(result).toMatchObject({
+        writeOutcome: 'unknown',
+        readBack: { readable: true, added: [], removed: ['c-old'] },
+      });
+    });
+
+    it('does not verify a placement when a pre-write component also vanished', async () => {
+      native(
+        {
+          'LIB_Device.get': () => ({ uuid: 'dev-1', libraryUuid: 'lib-1' }),
+          'PCB_PrimitiveComponent.create': () => ({ state: { PrimitiveId: 'c-new' } }),
+        },
+        lists([existing], [placed]),
+      );
+      const result = await registry
+        .get('easyeda_pcb_place_component')
+        ?.handler(context, placeInput);
+      expect(result).toMatchObject({ writeOutcome: 'applied', verified: false, success: false });
+    });
+
+    it('treats a blank or duplicated component id as an unreadable inventory', async () => {
+      native(
+        {
+          'LIB_Device.get': () => ({ uuid: 'dev-1', libraryUuid: 'lib-1' }),
+          'PCB_PrimitiveComponent.create': () => null,
+        },
+        lists([existing], [existing, { ...existing, primitiveId: '' }]),
+      );
+      const result = await registry
+        .get('easyeda_pcb_place_component')
+        ?.handler(context, placeInput);
+      expect(result).toMatchObject({ writeOutcome: 'unknown', readBack: { readable: false } });
+    });
+
+    it('flags a stale returned component id instead of verifying it', async () => {
+      native(
+        {
+          'LIB_Device.get': () => ({ uuid: 'dev-1', libraryUuid: 'lib-1' }),
+          'PCB_PrimitiveComponent.create': () => ({ state: { PrimitiveId: 'c-old' } }),
+        },
+        lists([existing], [existing]),
+      );
+      const result = await registry
+        .get('easyeda_pcb_place_component')
+        ?.handler(context, placeInput);
+      expect(result).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect(result?.error).toContain('CREATE_NOT_FRESH');
+    });
+  });
 });

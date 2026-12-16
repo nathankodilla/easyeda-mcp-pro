@@ -204,12 +204,32 @@ function planFor(spec: NativeCreateSpec): NativePlan {
   return { path: `${spec.className}.create`, args: trimTrailingUndefined(spec.args) };
 }
 
+/** Every entry must be a distinct non-empty id; anything else makes the inventory unreadable. */
+export function validIdInventory(ids: unknown): Set<string> | undefined {
+  if (!Array.isArray(ids)) return undefined;
+  if (!ids.every((id) => typeof id === 'string' && id !== '')) return undefined;
+  const set = new Set(ids as string[]);
+  return set.size === ids.length ? set : undefined;
+}
+
 async function readPrimitiveIds(ctx: ToolContext, spec: NativeCreateSpec): Promise<Set<string>> {
-  const ids = await callNative(ctx, `${spec.className}.getAllPrimitiveId`, [], spec.guard);
-  if (!Array.isArray(ids)) {
-    throw new Error(`${spec.className}.getAllPrimitiveId returned no id array.`);
+  const path = `${spec.className}.getAllPrimitiveId`;
+  const ids = validIdInventory(await callNative(ctx, path, [], spec.guard));
+  if (!ids) {
+    throw new Error(`${path} returned a missing, malformed or duplicated id list; unreadable.`);
   }
-  return new Set(ids.filter((id): id is string => typeof id === 'string'));
+  return ids;
+}
+
+/** Additions and removals between two complete id inventories. */
+export function inventoryDiff(
+  before: ReadonlySet<string>,
+  after: ReadonlySet<string>,
+): { added: string[]; removed: string[] } {
+  return {
+    added: [...after].filter((id) => !before.has(id)),
+    removed: [...before].filter((id) => !after.has(id)),
+  };
 }
 
 function notAttempted(mode: NativeWriteMode, err: unknown, plan?: NativePlan): CreateOutput {
@@ -233,12 +253,24 @@ async function reconcileCreate(
   const plan = planFor(spec);
   try {
     const after = await readPrimitiveIds(ctx, spec);
-    const candidatePrimitiveIds = [...after].filter((id) => !before.has(id));
-    const outcome = candidatePrimitiveIds.length === 0 && !timedOut ? 'not_applied' : 'unknown';
-    return createResult('apply', outcome, { errors, readBack: { candidatePrimitiveIds }, plan });
+    const { added, removed } = inventoryDiff(before, after);
+    // not_applied only when the complete post-inventory equals the pre-inventory.
+    const unchanged = added.length === 0 && removed.length === 0;
+    const readBack = {
+      readable: true,
+      beforeCount: before.size,
+      afterCount: after.size,
+      candidatePrimitiveIds: added,
+      removedPrimitiveIds: removed,
+    };
+    if (removed.length > 0)
+      errors.push(`Pre-write primitive(s) disappeared: ${removed.join(', ')}.`);
+    const outcome = unchanged && !timedOut ? 'not_applied' : 'unknown';
+    return createResult('apply', outcome, { errors, readBack, plan });
   } catch (err) {
     return createResult('apply', 'unknown', {
       errors: [...errors, `Read-back failed: ${errorText(err)}`],
+      readBack: { readable: false, beforeCount: before.size },
       plan,
     });
   }
@@ -305,6 +337,17 @@ async function runNativeCreate(ctx: ToolContext, spec: NativeCreateSpec): Promis
     return createFailure(ctx, spec, before, err);
   }
   const primitiveId = nativePrimitiveId(created);
+  if (primitiveId && before.has(primitiveId)) {
+    // Not attributable to this call: native may hand back an existing primitive.
+    return createResult('apply', 'unknown', {
+      primitiveId,
+      plan: planFor(spec),
+      readBack: { beforeCount: before.size, stalePrimitiveId: primitiveId },
+      errors: [
+        `CREATE_NOT_FRESH: ${spec.className}.create returned ${primitiveId}, which was listed before the write.`,
+      ],
+    });
+  }
   if (primitiveId) return verifyCreated(ctx, spec, primitiveId);
   return reconcileCreate(ctx, spec, before, false, [
     `${spec.className}.create returned no primitive; a native undefined result is never success.`,
@@ -657,6 +700,10 @@ async function listPlacedComponents(
     .array(placedComponentSchema)
     .safeParse(isRecord(result) ? result.items : undefined);
   if (!parsed.success) throw new Error('pcb.listComponents returned an unexpected shape.');
+  // A blank or repeated identity makes the inventory unreadable rather than shorter.
+  if (!validIdInventory(parsed.data.map((component) => component.primitiveId))) {
+    throw new Error('pcb.listComponents returned a blank or duplicated primitiveId; unreadable.');
+  }
   return parsed.data;
 }
 
@@ -698,20 +745,30 @@ interface PlacementContext {
   status: CreateStatus;
   returnedId?: string;
   errors: string[];
+  /** Complete pre-write identity set, when known. */
+  before?: ReadonlySet<string>;
 }
 
-function outcomeForSingleMatch(pc: PlacementContext, added: PlacedComponent): PlaceOutput {
+function outcomeForSingleMatch(
+  pc: PlacementContext,
+  added: PlacedComponent,
+  removed: string[],
+): PlaceOutput {
   const extra = { plan: pc.plan, libraryItem: pc.libraryItem, primitiveId: added.primitiveId };
+  const readBack = { added: [added], removed };
   if (pc.status === 'acknowledged') {
+    // A pre-write component that vanished means the post-state is not "pre + one new".
     return placeResult('apply', 'applied', {
       ...extra,
-      verified: true,
-      readBack: { added: [added] },
+      verified: removed.length === 0,
+      readBack,
+      errors:
+        removed.length === 0 ? [] : [`Pre-write component(s) disappeared: ${removed.join(', ')}.`],
     });
   }
   return placeResult('apply', 'applied_unacknowledged', {
     ...extra,
-    readBack: { added: [added] },
+    readBack,
     remediation: true,
     errors: [
       ...pc.errors,
@@ -720,23 +777,43 @@ function outcomeForSingleMatch(pc: PlacementContext, added: PlacedComponent): Pl
   });
 }
 
-/** Classify the single post-create read-back. Pure; never retries. */
-export function classifyPlacement(pc: PlacementContext, added: PlacedComponent[]): PlaceOutput {
+function placementErrors(pc: PlacementContext, added: PlacedComponent[], removed: string[]) {
+  const errors = [...pc.errors];
+  if (pc.returnedId !== undefined && pc.before?.has(pc.returnedId)) {
+    errors.push(
+      `CREATE_NOT_FRESH: native create returned ${pc.returnedId}, listed before the write.`,
+    );
+  }
+  errors.push(
+    added.length === 0
+      ? 'No new PCB component was found by read-back.'
+      : `Read-back found ${added.length} new component(s) without a unique match.`,
+  );
+  if (removed.length > 0) errors.push(`Pre-write component(s) disappeared: ${removed.join(', ')}.`);
+  return errors;
+}
+
+/**
+ * Classify the single post-create read-back from the complete additions and removals. Pure;
+ * never retries. not_applied needs the post-inventory to equal the pre-inventory exactly.
+ */
+export function classifyPlacement(
+  pc: PlacementContext,
+  added: PlacedComponent[],
+  removed: string[] = [],
+): PlaceOutput {
   const matching = added.filter((component) => placementMatches(component, pc.input));
   const single = added.length === 1 && matching.length === 1 ? matching[0] : undefined;
   if (single && (pc.returnedId === undefined || pc.returnedId === single.primitiveId)) {
-    return outcomeForSingleMatch(pc, single);
+    return outcomeForSingleMatch(pc, single, removed);
   }
-  const nothingNew = added.length === 0 && (pc.status === 'no_result' || pc.status === 'threw');
-  const errors =
-    added.length === 0
-      ? [...pc.errors, 'No new PCB component was found by read-back.']
-      : [...pc.errors, `Read-back found ${added.length} new component(s) without a unique match.`];
+  const unchanged = added.length === 0 && removed.length === 0;
+  const nothingNew = unchanged && (pc.status === 'no_result' || pc.status === 'threw');
   return placeResult('apply', nothingNew ? 'not_applied' : 'unknown', {
     plan: pc.plan,
     libraryItem: pc.libraryItem,
-    readBack: { added },
-    errors,
+    readBack: { readable: true, added, removed },
+    errors: placementErrors(pc, added, removed),
     remediation: true,
     ...(pc.returnedId !== undefined ? { primitiveId: pc.returnedId } : {}),
   });
@@ -750,14 +827,17 @@ async function readBackPlacement(
 ) {
   try {
     const after = await listPlacedComponents(ctx, scope.projectId, scope.pinned);
+    const afterIds = new Set(after.map((component) => component.primitiveId));
     return classifyPlacement(
-      pc,
-      after.filter((component) => component.primitiveId && !before.has(component.primitiveId)),
+      { ...pc, before },
+      after.filter((component) => !before.has(component.primitiveId)),
+      [...before].filter((id) => !afterIds.has(id)),
     );
   } catch (err) {
     return placeResult('apply', 'unknown', {
       plan: pc.plan,
       libraryItem: pc.libraryItem,
+      readBack: { readable: false, beforeCount: before.size },
       remediation: true,
       errors: [...pc.errors, `Read-back failed: ${errorText(err)}`],
     });

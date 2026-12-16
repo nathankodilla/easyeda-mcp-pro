@@ -548,7 +548,10 @@ function busUnknown(input: BusInput, errorCode: string, text: string, readBack?:
 }
 
 function sameBusIds(before: Map<string, unknown>, after: Map<string, unknown>): boolean {
-  return before.size === after.size && [...before.keys()].every((key) => after.has(key));
+  return (
+    before.size === after.size &&
+    [...before.entries()].every(([key, name]) => after.has(key) && after.get(key) === name)
+  );
 }
 
 /** No primitive returned: not_applied only when the post-list equals the pre-list exactly. */
@@ -595,6 +598,21 @@ function busVerdict(
           readBack,
         )
       : busWithoutId(input, before, after, readBack);
+  }
+  if (before.has(id)) {
+    // A returned id that was already listed before the write is not attributable to this
+    // call: native create may hand back an existing bus without creating anything.
+    return busResult(input, {
+      success: false,
+      status: 'unverified',
+      writeOutcome: 'unknown',
+      verified: false,
+      errorCode: 'CREATE_NOT_FRESH',
+      primitiveId: id,
+      readBack,
+      errors: [`SCH_PrimitiveBus.create returned ${id}, which was listed before the write.`],
+      hint: 'Read the schematic buses back before any retry; no automatic retry was made.',
+    });
   }
   const confirmed = after?.has(id) === true && after.get(id) === input.busName;
   return busResult(input, {

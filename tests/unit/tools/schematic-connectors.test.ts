@@ -305,4 +305,51 @@ describe('easyeda_schematic_add_connector', () => {
     });
     expect(port).toMatchObject({ writeOutcome: 'applied', verified: true, errors: [] });
   });
+
+  it('does not verify a returned id that was listed before the write (R4 #13)', async () => {
+    // Native hands back the existing connector without creating anything.
+    page.faults.set('SCH_PrimitiveComponent.createOffPageConnector', 'undefined');
+    const tool = registry.get('easyeda_schematic_add_connector')!;
+    const calls = ctx.bridge.call as unknown as ReturnType<typeof vi.fn>;
+    calls.mockImplementation(async (_m: string, params: Json) => {
+      const path = params.path as string;
+      page.calls.push({ path, args: (params.args as unknown[]) ?? [], params });
+      if (path === 'SCH_PrimitiveComponent.createOffPageConnector')
+        return { result: { state: page.components.existing } };
+      return { result: page.call(path, (params.args as unknown[]) ?? []) };
+    });
+    page.components.existing = {
+      ComponentType: 'offPageConnector',
+      Net: 'A',
+      X: 0,
+      Y: 0,
+      Rotation: 0,
+      PrimitiveId: 'existing',
+    };
+    const out = (await tool.handler(
+      ctx,
+      tool.inputSchema.parse({ kind: 'off_page', x: 0, y: 0, direction: 'IN', net: 'A', ...apply }),
+    )) as Json;
+    expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+    expect(String((out.errors as string[])[0])).toMatch(/CREATE_NOT_FRESH/);
+    expect(page.calls.some((c) => c.path === 'SCH_PrimitiveComponent.get')).toBe(false);
+  });
+
+  it('treats a repeated id in the inventory as unreadable (R4 #13)', async () => {
+    page.components.dup = { ComponentType: 'short_symbol', X: 0, Y: 0 };
+    const tool = registry.get('easyeda_schematic_add_connector')!;
+    const calls = ctx.bridge.call as unknown as ReturnType<typeof vi.fn>;
+    calls.mockImplementation(async (_m: string, params: Json) => {
+      const path = params.path as string;
+      page.calls.push({ path, args: (params.args as unknown[]) ?? [], params });
+      if (path === 'SCH_PrimitiveComponent.getAllPrimitiveId') return { result: ['dup', 'dup'] };
+      return { result: page.call(path, (params.args as unknown[]) ?? []) };
+    });
+    const out = (await tool.handler(
+      ctx,
+      tool.inputSchema.parse({ kind: 'short_circuit_flag', x: 0, y: 0, ...apply }),
+    )) as Json;
+    expect(out.writeOutcome).toBe('not_attempted');
+    expect(creates()).toHaveLength(0);
+  });
 });
