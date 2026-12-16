@@ -1266,6 +1266,64 @@ describe('PCB Write Tools', () => {
     });
   });
 
+  it('easyeda_pcb_add_track maps a stopped TRACK_PARTIAL (focus lost / timeout) to unknown', async () => {
+    const tool = registry.get('easyeda_pcb_add_track')!;
+    const points = [
+      { x: 0, y: 0 },
+      { x: 10, y: 0 },
+      { x: 20, y: 0 },
+    ];
+    for (const stopReason of ['focus_lost', 'timeout']) {
+      bridgeCall.mockRejectedValue(
+        Object.assign(new Error('Focused PCB changed'), {
+          code: 'TRACK_PARTIAL',
+          data: {
+            createdIds: ['seg-1'],
+            outcome: 'unknown',
+            stopReason,
+            rolledBack: false,
+            rollbackStatus: 'not_attempted',
+            deleteAck: false,
+            remainingIds: ['seg-1'],
+          },
+        }),
+      );
+      const result = await tool.handler(context, {
+        points,
+        layer: 1,
+        width: 10,
+        confirmWrite: true,
+      });
+      expect(tool.outputSchema.safeParse(result).success).toBe(true);
+      expect(result).toEqual({
+        success: false,
+        error: 'Focused PCB changed',
+        createdPrimitiveIds: ['seg-1'],
+        rolledBack: false,
+        rollbackStatus: 'not_attempted',
+        remainingPrimitiveIds: ['seg-1'],
+        writeOutcome: 'unknown',
+        outcome: 'unknown',
+        stopReason,
+      });
+    }
+    // Even a contradictory rolledBack/confirmed alongside outcome unknown is never rolled back.
+    bridgeCall.mockRejectedValue(
+      Object.assign(new Error('timed out'), {
+        code: 'TRACK_PARTIAL',
+        data: {
+          createdIds: ['seg-1'],
+          outcome: 'unknown',
+          rolledBack: true,
+          rollbackStatus: 'confirmed',
+        },
+      }),
+    );
+    const odd = await tool.handler(context, { points, layer: 1, width: 10, confirmWrite: true });
+    expect(odd).toMatchObject({ writeOutcome: 'unknown', rolledBack: false });
+    expect((odd as { rollbackStatus?: string }).rollbackStatus).toBeUndefined();
+  });
+
   it('easyeda_pcb_add_track surfaces an unconfirmed rollback and the remaining segments', async () => {
     const tool = registry.get('easyeda_pcb_add_track');
     bridgeCall.mockRejectedValue(
@@ -1506,7 +1564,7 @@ describe('PCB Write Tools', () => {
 
   it('easyeda_pcb_rebuild_copper omits confirmation from the bridge call and returns verified results', async () => {
     const tool = registry.get('easyeda_pcb_rebuild_copper');
-    bridgeCall.mockResolvedValue({
+    const reply = {
       success: true,
       matchedCount: 1,
       attemptedCount: 1,
@@ -1522,7 +1580,10 @@ describe('PCB Write Tools', () => {
           verified: true,
         },
       ],
-    });
+    };
+    bridgeCall.mockImplementation(async (method: string) =>
+      method === 'api.call' ? { result: { documentType: 3, uuid: 'pcb-1' } } : reply,
+    );
 
     const result = await tool?.handler(context, {
       pourIds: ['pour-1'],
@@ -1535,6 +1596,7 @@ describe('PCB Write Tools', () => {
       pourIds: ['pour-1'],
       net: 'GND',
       layer: 1,
+      expectedPcbUuid: 'pcb-1',
     });
     expect(result).toMatchObject({
       success: true,
@@ -1546,9 +1608,10 @@ describe('PCB Write Tools', () => {
 
   it('easyeda_pcb_rebuild_copper warns that timeout outcomes must be inspected before retry', async () => {
     const tool = registry.get('easyeda_pcb_rebuild_copper');
-    bridgeCall.mockRejectedValue(
-      new Error('Bridge method "pcb.rebuildCopper" timed out after 1000ms'),
-    );
+    bridgeCall.mockImplementation(async (method: string) => {
+      if (method === 'api.call') return { result: { documentType: 3, uuid: 'pcb-1' } };
+      throw new Error('Bridge method "pcb.rebuildCopper" timed out after 1000ms');
+    });
 
     const result = await tool?.handler(context, {
       net: 'GND',
@@ -1648,7 +1711,10 @@ describe('PCB Write Tools', () => {
         .get('easyeda_pcb_rebuild_copper')
         ?.handler(context, { pourIds: ['pour-1'], confirmWrite: true });
       expect(methods()).toEqual(['api.call', 'pcb.rebuildPours', 'pcb.rebuildCopper']);
-      expect(bridgeCall.mock.calls[2][1]).toEqual({ pourIds: ['pour-1'] });
+      expect(bridgeCall.mock.calls[2][1]).toEqual({
+        pourIds: ['pour-1'],
+        expectedPcbUuid: 'pcb-1',
+      });
       expect(result).toMatchObject({ success: true, rebuiltCount: 1, strategy: 'instance' });
       expect((result as { fallbackReason?: string }).fallbackReason).toContain(
         'NATIVE_API_UNAVAILABLE',
@@ -1720,7 +1786,7 @@ describe('PCB Write Tools', () => {
       const result = await registry
         .get('easyeda_pcb_rebuild_copper')
         ?.handler(context, { pourIds: ['pour-1'], net: 'GND', confirmWrite: true });
-      expect(methods()).toEqual(['pcb.rebuildCopper']);
+      expect(methods()).toEqual(['api.call', 'pcb.rebuildCopper']);
       expect(result).toMatchObject({ success: true, strategy: 'instance' });
     });
 
@@ -1729,8 +1795,76 @@ describe('PCB Write Tools', () => {
       await registry
         .get('easyeda_pcb_rebuild_copper')
         ?.handler(context, { pourIds: ['pour-1'], strategy: 'instance', confirmWrite: true });
-      expect(methods()).toEqual(['pcb.rebuildCopper']);
-      expect(bridgeCall.mock.calls[0][1]).toEqual({ pourIds: ['pour-1'] });
+      expect(methods()).toEqual(['api.call', 'pcb.rebuildCopper']);
+      expect(bridgeCall.mock.calls[1][1]).toEqual({
+        pourIds: ['pour-1'],
+        expectedPcbUuid: 'pcb-1',
+      });
+    });
+
+    it('carries the handler-boundary pin through the auto fallback even if focus moves (R3 #4)', async () => {
+      let focusReads = 0;
+      bridgeCall.mockImplementation(async (method: string, params: { path?: string }) => {
+        if (method === 'api.call' && params?.path === 'DMT_SelectControl.getCurrentDocumentInfo') {
+          focusReads += 1;
+          // The user switches to PCB B after the first read.
+          return { result: { documentType: 3, uuid: focusReads === 1 ? 'pcb-A' : 'pcb-B' } };
+        }
+        if (method === 'pcb.rebuildPours') {
+          throw Object.assign(new Error('Missing native API: pour.rebuildCopperRegions.'), {
+            code: 'NATIVE_API_UNAVAILABLE',
+          });
+        }
+        if (method === 'pcb.rebuildCopper') return instanceReply;
+        throw new Error(`unexpected ${method}`);
+      });
+      const result = await registry
+        .get('easyeda_pcb_rebuild_copper')
+        ?.handler(context, { pourIds: ['pour-1'], confirmWrite: true });
+      expect(focusReads).toBe(1);
+      expect(methods()).toEqual(['api.call', 'pcb.rebuildPours', 'pcb.rebuildCopper']);
+      expect(bridgeCall.mock.calls[1][1]).toMatchObject({ expectedPcbUuid: 'pcb-A' });
+      expect(bridgeCall.mock.calls[2][1]).toMatchObject({ expectedPcbUuid: 'pcb-A' });
+      expect(result).toMatchObject({ strategy: 'instance' });
+    });
+
+    it('refuses before any rebuild when no PCB can be pinned', async () => {
+      routeBridge({});
+      bridgeCall.mockImplementation(async (method: string) => {
+        if (method === 'api.call') return { result: { documentType: 1, uuid: 'page-1' } };
+        throw new Error(`unexpected ${method}`);
+      });
+      const result = await registry
+        .get('easyeda_pcb_rebuild_copper')
+        ?.handler(context, { pourIds: ['pour-1'], strategy: 'instance', confirmWrite: true });
+      expect(methods()).toEqual(['api.call']);
+      expect(result).toMatchObject({ success: false, attemptedCount: 0 });
+      expect((result as { error?: string }).error).toContain('TARGET_DOCUMENT_MISMATCH');
+    });
+
+    it('accepts registry target controls and pins the explicit PCB for every strategy (R3 #4)', async () => {
+      const tool = registry.get('easyeda_pcb_rebuild_copper')!;
+      bridgeCall.mockImplementation(async (method: string) => {
+        if (method === 'system.getStatus') return { documentTargetGuard: true };
+        if (method === 'pcb.rebuildPours') {
+          throw Object.assign(new Error('Missing native API: pour.rebuildCopperRegions.'), {
+            code: 'NATIVE_API_UNAVAILABLE',
+          });
+        }
+        if (method === 'pcb.rebuildCopper') return instanceReply;
+        throw new Error(`unexpected ${method}`);
+      });
+      const response = await handleRegisteredToolCall(
+        tool,
+        context,
+        { pourIds: ['pour-1'], confirmWrite: true, expectedPcbUuid: 'pcb-7' },
+        undefined,
+      );
+      expect(response.isError).toBeFalsy();
+      expect(response.structuredContent).toMatchObject({ success: true, strategy: 'instance' });
+      expect(methods()).toEqual(['system.getStatus', 'pcb.rebuildPours', 'pcb.rebuildCopper']);
+      expect(bridgeCall.mock.calls[1][1]).toMatchObject({ expectedPcbUuid: 'pcb-7' });
+      expect(bridgeCall.mock.calls[2][1]).toMatchObject({ expectedPcbUuid: 'pcb-7' });
     });
 
     it('layer strategy delegates to the class-level layer rebuild', async () => {

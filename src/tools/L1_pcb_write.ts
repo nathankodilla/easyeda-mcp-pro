@@ -13,7 +13,12 @@ import {
   type PcbComponentTransformState,
 } from '../pcb-layout/index.js';
 import { getGlobalTransactionManager, type TransactionManager } from '../transactions/manager.js';
-import { callNative, nativeState } from './native-call.js';
+import { callNative, isBridgeTimeout, nativeState, writeOutcomeSchema } from './native-call.js';
+import {
+  pinTargetDocument,
+  withPinnedTarget,
+  type PinnedTargetDocument,
+} from './native-call-target.js';
 import {
   handlePcbRebuildPours,
   pcbRebuildPoursOutputSchema,
@@ -191,12 +196,13 @@ function failedRebuildCopper(
 async function rebuildCopperByInstance(
   ctx: ToolContext,
   input: PcbRebuildCopperInput,
+  pinned: PinnedTargetDocument,
 ): Promise<PcbRebuildCopperOutput> {
   const { confirmWrite: _confirmWrite, strategy: _strategy, ...bridgeParams } = input;
   try {
     return await ctx.bridge.call<Record<string, unknown>, PcbRebuildCopperOutput>(
       'pcb.rebuildCopper',
-      bridgeParams,
+      withPinnedTarget(bridgeParams, pinned),
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -271,26 +277,60 @@ function classStrategyProblem(input: PcbRebuildCopperInput): string | undefined 
   return undefined;
 }
 
+/** Registry-added target controls; pinned separately, never part of the rebuild request. */
+const REBUILD_TARGET_CONTROLS = new Set([
+  'expectedPcbUuid',
+  'expectedSchematicPageUuid',
+  'expectedProjectUuid',
+]);
+
+function withoutTargetControls(params: unknown): unknown {
+  if (typeof params !== 'object' || params === null || Array.isArray(params)) return params;
+  return Object.fromEntries(
+    Object.entries(params).filter(([key]) => !REBUILD_TARGET_CONTROLS.has(key)),
+  );
+}
+
+/** Class-level rebuild on the already pinned PCB (handlePcbRebuildPours re-pins from input). */
+function classRebuildOnPin(
+  ctx: ToolContext,
+  request: { strategy: 'ids'; pourIds?: string[] } | { strategy: 'layer'; layer?: number },
+  pinned: PinnedTargetDocument,
+): Promise<PcbRebuildPoursOutput> {
+  return handlePcbRebuildPours(ctx, withPinnedTarget(request, pinned));
+}
+
+/**
+ * The PCB is pinned once here and every strategy, including the auto fallback to the
+ * legacy per-instance rebuild, carries that same pinned identity: a focus switch between
+ * the class-level attempt and the fallback is refused by the extension guard.
+ */
 export async function handlePcbRebuildCopper(
   ctx: ToolContext,
   params: unknown,
 ): Promise<PcbRebuildCopperOutput> {
-  const parsed = pcbRebuildCopperInputSchema.safeParse(params);
+  const parsed = pcbRebuildCopperInputSchema.safeParse(withoutTargetControls(params));
   if (!parsed.success) return failedRebuildCopper(parsed.error.message);
   const input = parsed.data;
   const problem = classStrategyProblem(input);
   if (problem) return failedRebuildCopper(`INVALID_INPUT: ${problem}`);
+  let pinned: PinnedTargetDocument;
+  try {
+    pinned = await pinTargetDocument(ctx, params, 'pcb');
+  } catch (error) {
+    return failedRebuildCopper(error instanceof Error ? error.message : String(error));
+  }
   if (input.strategy === 'layer') {
-    const out = await handlePcbRebuildPours(ctx, { strategy: 'layer', layer: input.layer });
+    const out = await classRebuildOnPin(ctx, { strategy: 'layer', layer: input.layer }, pinned);
     return fromClassRebuild(out, 'layer');
   }
   const idsOnly = input.pourIds && input.layer === undefined && input.net === undefined;
   if (input.strategy === 'instance' || !idsOnly) {
-    return { ...(await rebuildCopperByInstance(ctx, input)), strategy: 'instance' };
+    return { ...(await rebuildCopperByInstance(ctx, input, pinned)), strategy: 'instance' };
   }
-  const out = await handlePcbRebuildPours(ctx, { strategy: 'ids', pourIds: input.pourIds });
+  const out = await classRebuildOnPin(ctx, { strategy: 'ids', pourIds: input.pourIds }, pinned);
   if (input.strategy === 'auto' && classRebuildUnavailable(out)) {
-    const fallback = await rebuildCopperByInstance(ctx, input);
+    const fallback = await rebuildCopperByInstance(ctx, input, pinned);
     return { ...fallback, strategy: 'instance', fallbackReason: out.errors.join(' ') };
   }
   return fromClassRebuild(out, 'ids');
@@ -1340,6 +1380,19 @@ const pcbAddTrackInputSchema = z.object({
   confirmWrite: writeConfirmField,
 });
 
+const TRACK_ROLLBACK_STATUSES = [
+  'confirmed',
+  'partial',
+  'failed',
+  'unconfirmed',
+  'not_attempted',
+] as const;
+type TrackRollbackStatus = (typeof TRACK_ROLLBACK_STATUSES)[number];
+
+function trackRollbackStatus(value: unknown): TrackRollbackStatus | undefined {
+  return TRACK_ROLLBACK_STATUSES.find((status) => status === value);
+}
+
 const pcbAddTrackOutputSchema = z.object({
   success: z.boolean(),
   primitiveId: z.string().optional(),
@@ -1349,30 +1402,46 @@ const pcbAddTrackOutputSchema = z.object({
     .boolean()
     .optional()
     .describe('True only when a read-back after the delete no longer lists any created segment.'),
-  rollbackStatus: z.enum(['confirmed', 'partial', 'failed', 'unconfirmed']).optional(),
+  rollbackStatus: z.enum(TRACK_ROLLBACK_STATUSES).optional(),
   remainingPrimitiveIds: z.array(z.string()).optional(),
+  /** 'unknown' when the extension stopped mid-track (focus lost / timeout) or the call timed out. */
+  writeOutcome: writeOutcomeSchema.optional(),
+  outcome: z.string().optional(),
+  stopReason: z.string().optional(),
   error: z.string().optional(),
 });
 
-const TRACK_ROLLBACK_STATUSES = new Set(['confirmed', 'partial', 'failed', 'unconfirmed']);
-
-/** Partial-path failure: the extension reports the segments it created and its rollback. */
+/**
+ * Partial-path failure: the extension reports the segments it created and its rollback.
+ * outcome 'unknown' (focus lost or a native timeout mid-track, no compensation) or a bridge
+ * timeout is writeOutcome 'unknown': never applied and never rolled back.
+ */
 function trackFailure(err: unknown) {
   const data = isPlainRecord(err) && isPlainRecord(err.data) ? err.data : {};
   const created = Array.isArray(data.createdIds) ? data.createdIds.filter(nonEmptyString) : [];
   const remaining = Array.isArray(data.remainingIds)
     ? data.remainingIds.filter(nonEmptyString)
     : undefined;
-  const status = typeof data.rollbackStatus === 'string' ? data.rollbackStatus : undefined;
+  const unknown = data.outcome === 'unknown' || isBridgeTimeout(err);
   return {
     success: false,
     error: errorMessage(err),
     ...(created.length > 0 ? { createdPrimitiveIds: created } : {}),
-    ...(typeof data.rolledBack === 'boolean' ? { rolledBack: data.rolledBack } : {}),
-    ...(status !== undefined && TRACK_ROLLBACK_STATUSES.has(status)
-      ? { rollbackStatus: status as 'confirmed' | 'partial' | 'failed' | 'unconfirmed' }
-      : {}),
+    ...trackRollbackFields(data, unknown),
     ...(remaining !== undefined ? { remainingPrimitiveIds: remaining } : {}),
+    ...(unknown ? { writeOutcome: 'unknown' as const } : {}),
+    ...(nonEmptyString(data.outcome) ? { outcome: data.outcome } : {}),
+    ...(nonEmptyString(data.stopReason) ? { stopReason: data.stopReason } : {}),
+  };
+}
+
+/** Rollback evidence; with an unknown outcome it never reads as rolled back or confirmed. */
+function trackRollbackFields(data: Record<string, unknown>, unknown: boolean) {
+  const status = trackRollbackStatus(data.rollbackStatus);
+  const keepStatus = status !== undefined && !(unknown && status === 'confirmed');
+  return {
+    ...(typeof data.rolledBack === 'boolean' ? { rolledBack: data.rolledBack && !unknown } : {}),
+    ...(keepStatus ? { rollbackStatus: status } : {}),
   };
 }
 

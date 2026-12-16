@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ToolContext } from '../../../src/tools/types.js';
+import { ToolRegistry } from '../../../src/tools/registry.js';
+import { registerPcbCommandGroupTools } from '../../../src/tools/L1_pcb_command_group.js';
 import {
   PCB_COMMAND_GROUP_PATHS,
   PcbCommandGroupError,
@@ -8,6 +10,7 @@ import {
   markDangling,
   recordBegin,
   recordClosed,
+  reserveClose,
   resetPcbCommandGroupsForTests,
   runInPcbCommandGroup,
 } from '../../../src/tools/pcb-command-group.js';
@@ -373,5 +376,106 @@ describe('runInPcbCommandGroup', () => {
     const busy = await caught(runInPcbCommandGroup(ctx, 'x', OPTS, vi.fn()));
     expect(busy.code).toBe('COMMAND_GROUP_BUSY');
     expect(call).not.toHaveBeenCalled();
+  });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+async function until(check: () => boolean): Promise<void> {
+  for (let i = 0; i < 100 && !check(); i++) await Promise.resolve();
+  expect(check()).toBe(true);
+}
+
+describe('closing reservation (R3 #10)', () => {
+  it('conditions every completion on the original reservation, never a later group', () => {
+    recordBegin(PCB, 'g1', 'batch', 'external');
+    const first = reserveClose(PCB, 'commit', 'g1', { name: 'batch', owner: 'external' })!;
+    expect(getOpenGroup(PCB)).toMatchObject({ groupId: 'g1', closing: 'commit' });
+    expect(reserveClose(PCB, 'rollback', 'g1', { name: 'batch', owner: 'external' })).toBe(
+      undefined,
+    );
+    // Something replaced the record (e.g. a later group G2): stale transitions are no-ops.
+    recordBegin(PCB, 'g2', 'later', 'external');
+    expect(first.closed()).toBe(false);
+    expect(first.dangling('late failure')).toBe(false);
+    first.release();
+    expect(getOpenGroup(PCB)).toMatchObject({ groupId: 'g2', state: 'open' });
+    expect(getOpenGroup(PCB)?.closing).toBeUndefined();
+  });
+
+  it('refuses a close for a different open group or while a begin is in flight', () => {
+    recordBegin(PCB, 'g1', 'batch', 'external');
+    expect(reserveClose(PCB, 'commit', 'g9', { name: 'x', owner: 'external' })).toBeUndefined();
+    recordClosed(PCB);
+    markDangling(PCB, 'x');
+    recordClosed(PCB);
+    const untracked = reserveClose(PCB, 'rollback', 'g5', { name: 'x', owner: 'external' })!;
+    expect(getOpenGroup(PCB)).toMatchObject({ groupId: 'g5', closing: 'rollback' });
+    untracked.release();
+    expect(getOpenGroup(PCB)).toBeUndefined();
+  });
+
+  describe('easyeda_pcb_command_group commit in flight', () => {
+    const APPLY = { mode: 'apply', confirmWrite: true };
+
+    function setup(commitReply: Promise<unknown>) {
+      const registry = new ToolRegistry();
+      registerPcbCommandGroupTools(registry);
+      const tool = registry.get('easyeda_pcb_command_group')!;
+      const harness = fakeContext({
+        'DMT_SelectControl.getCurrentDocumentInfo': () => ({ uuid: PCB, documentType: 3 }),
+        [PCB_COMMAND_GROUP_PATHS.begin]: () => ({ groupId: 'g2' }),
+        [PCB_COMMAND_GROUP_PATHS.commit]: () => commitReply,
+      });
+      const run = async (input: Record<string, unknown>) =>
+        (await tool.handler(harness.ctx, tool.inputSchema.parse(input))) as Record<string, unknown>;
+      return { ...harness, run };
+    }
+
+    it('blocks forget, begin and joins until the reply, then clears only G1', async () => {
+      recordBegin(PCB, 'g1', 'batch', 'external');
+      const reply = deferred<unknown>();
+      const { run, paths, ctx } = setup(reply.promise);
+      const commit = run({ ...APPLY, action: 'commit' });
+      await until(() => paths().includes(PCB_COMMAND_GROUP_PATHS.commit));
+      expect(getOpenGroup(PCB)).toMatchObject({ groupId: 'g1', closing: 'commit' });
+
+      const forget = await run({ ...APPLY, action: 'forget' });
+      expect(forget).toMatchObject({ writeOutcome: 'not_attempted' });
+      expect(String((forget.errors as string[])[0])).toContain('COMMAND_GROUP_BUSY');
+      const begin = await run({ ...APPLY, action: 'begin' });
+      expect(String((begin.errors as string[])[0])).toContain('COMMAND_GROUP_BUSY');
+      const rollback = await run({ ...APPLY, action: 'rollback' });
+      expect(String((rollback.errors as string[])[0])).toContain('COMMAND_GROUP_BUSY');
+      const join = await caught(runInPcbCommandGroup(ctx, 'writer', OPTS, vi.fn()));
+      expect(join.code).toBe('COMMAND_GROUP_BUSY');
+      expect(paths().filter((p) => p.includes('CommandGroup'))).toEqual([
+        PCB_COMMAND_GROUP_PATHS.commit,
+      ]);
+
+      reply.resolve(true);
+      await expect(commit).resolves.toMatchObject({ writeOutcome: 'applied', trackedGroup: null });
+      expect(getOpenGroup(PCB)).toBeUndefined();
+    });
+
+    it('a delayed failure marks only the original group dangling', async () => {
+      recordBegin(PCB, 'g1', 'batch', 'external');
+      const reply = deferred<unknown>();
+      const { run, paths } = setup(reply.promise);
+      const commit = run({ ...APPLY, action: 'commit' });
+      await until(() => paths().includes(PCB_COMMAND_GROUP_PATHS.commit));
+      reply.resolve(false);
+      await expect(commit).resolves.toMatchObject({
+        writeOutcome: 'unknown',
+        trackedGroup: { groupId: 'g1', state: 'dangling' },
+      });
+      expect(getOpenGroup(PCB)?.closing).toBeUndefined();
+    });
   });
 });

@@ -41,6 +41,8 @@ export interface TrackedCommandGroup {
   state: 'open' | 'dangling';
   openedAt: number;
   danglingReason?: string;
+  /** Set while a commit/rollback of this group is awaiting its native reply. */
+  closing?: 'commit' | 'rollback';
 }
 
 const groups = new Map<string, TrackedCommandGroup>();
@@ -96,6 +98,68 @@ export function markDangling(
       };
   groups.set(pcbUuid, group);
   return { ...group };
+}
+
+/**
+ * Mark the tracked group dangling only while it is still the group with this native id;
+ * a later group on the same PCB is never touched by a stale completion.
+ */
+export function markDanglingIfCurrent(pcbUuid: string, groupId: string, reason: string): boolean {
+  const group = groups.get(pcbUuid);
+  if (group?.groupId !== groupId) return false;
+  const { closing: _closing, ...rest } = group;
+  groups.set(pcbUuid, { ...rest, state: 'dangling', danglingReason: reason });
+  return true;
+}
+
+export interface CloseReservation {
+  /** The native close returned true: forget the group, only if this reservation still holds. */
+  closed(): boolean;
+  /** The close failed or its outcome is unknown: mark dangling, only if still held. */
+  dangling(reason: string): boolean;
+  /** Nothing was sent: restore the previous record, only if still held. */
+  release(): void;
+}
+
+/**
+ * Atomically (no await) reserve a commit/rollback of groupId. While held, the record carries
+ * `closing`; joins, forgets, begins and other closes on this PCB are refused. Every completion
+ * transition is conditional on this reservation (record identity) and so on the original group
+ * id. Returns undefined when a begin or another close is in flight, or when a different open
+ * group is tracked. With no record, a placeholder is tracked for the duration of the close.
+ */
+export function reserveClose(
+  pcbUuid: string,
+  action: 'commit' | 'rollback',
+  groupId: string,
+  fallback: { name: string; owner: TrackedCommandGroup['owner'] },
+): CloseReservation | undefined {
+  const existing = groups.get(pcbUuid);
+  if (existing?.closing || isBeginInFlight(existing)) return undefined;
+  if (existing?.state === 'open' && existing.groupId !== groupId) return undefined;
+  const record: TrackedCommandGroup = existing
+    ? { ...existing, groupId: existing.groupId ?? groupId, closing: action }
+    : { pcbUuid, groupId, ...fallback, state: 'open', openedAt: Date.now(), closing: action };
+  groups.set(pcbUuid, record);
+  const held = () => groups.get(pcbUuid) === record;
+  return {
+    closed() {
+      if (!held()) return false;
+      groups.delete(pcbUuid);
+      return true;
+    },
+    dangling(reason) {
+      if (!held()) return false;
+      const { closing: _closing, ...rest } = record;
+      groups.set(pcbUuid, { ...rest, state: 'dangling', danglingReason: reason });
+      return true;
+    },
+    release() {
+      if (!held()) return;
+      if (existing) groups.set(pcbUuid, existing);
+      else groups.delete(pcbUuid);
+    },
+  };
 }
 
 /** Test-only: clear all tracked groups. */
@@ -222,6 +286,9 @@ async function beginGroup(
 export interface GroupReservation {
   /** Drop the reservation, unless something already replaced it. */
   release(): void;
+  /** Replace the reservation with a dangling record (optionally with the native group id),
+   * unless something already replaced it. */
+  dangling(reason: string, groupId?: string): boolean;
 }
 
 /**
@@ -246,9 +313,20 @@ export function reserveGroup(
     openedAt: Date.now(),
   };
   groups.set(pcbUuid, reservation);
+  const held = () => groups.get(pcbUuid) === reservation;
   return {
     release: () => {
-      if (groups.get(pcbUuid) === reservation) groups.delete(pcbUuid);
+      if (held()) groups.delete(pcbUuid);
+    },
+    dangling: (reason, groupId) => {
+      if (!held()) return false;
+      groups.set(pcbUuid, {
+        ...reservation,
+        ...(groupId !== undefined ? { groupId } : {}),
+        state: 'dangling',
+        danglingReason: reason,
+      });
+      return true;
     },
   };
 }
@@ -329,22 +407,39 @@ async function closeGroup(
   }
 }
 
+/** Native commit/rollback of an internal group under a closing reservation (see reserveClose). */
+async function closeInternal(
+  ctx: ToolContext,
+  action: 'commit' | 'rollback',
+  groupId: string,
+  opts: PcbCommandGroupOptions,
+): Promise<{ outcome: CloseOutcome; error?: unknown; detail: string }> {
+  const reservation = reserveClose(opts.pcbUuid, action, groupId, {
+    name: 'internal',
+    owner: 'internal',
+  });
+  const closed = await closeGroup(ctx, PCB_COMMAND_GROUP_PATHS[action], groupId, opts);
+  const name = `${action}CommandGroup`;
+  if (closed.outcome === 'ok') {
+    reservation?.closed();
+    return { ...closed, detail: `${name} returned true` };
+  }
+  const detail =
+    closed.outcome === 'false'
+      ? `${name} returned false`
+      : `${name} ${closed.outcome}: ${errorText(closed.error)}`;
+  if (reservation) reservation.dangling(detail);
+  else markDanglingIfCurrent(opts.pcbUuid, groupId, detail);
+  return { ...closed, detail };
+}
+
 async function rollbackInternal(
   ctx: ToolContext,
   groupId: string,
   opts: PcbCommandGroupOptions,
 ): Promise<{ status: RollbackStatus; detail: string }> {
-  const closed = await closeGroup(ctx, PCB_COMMAND_GROUP_PATHS.rollback, groupId, opts);
-  if (closed.outcome === 'ok') {
-    recordClosed(opts.pcbUuid, groupId);
-    return { status: 'compensated', detail: 'rollbackCommandGroup returned true' };
-  }
-  const detail =
-    closed.outcome === 'false'
-      ? 'rollbackCommandGroup returned false'
-      : `rollbackCommandGroup ${closed.outcome}: ${errorText(closed.error)}`;
-  markDangling(opts.pcbUuid, detail);
-  return { status: 'failed', detail };
+  const closed = await closeInternal(ctx, 'rollback', groupId, opts);
+  return { status: closed.outcome === 'ok' ? 'compensated' : 'failed', detail: closed.detail };
 }
 
 function makeHandle(begin: { mechanism: CommandGroupMechanism; groupId?: string }) {
@@ -372,8 +467,12 @@ async function runInExternalGroup<T>(
     const result = await fn(handle);
     return { result, mechanism: 'external-group', rollback: 'not_needed', groupId: group.groupId };
   } catch (err) {
-    if (isBridgeTimeout(err))
-      markDangling(pcbUuid, `timeout inside external group: ${errorText(err)}`);
+    if (isBridgeTimeout(err) && group.groupId !== undefined)
+      markDanglingIfCurrent(
+        pcbUuid,
+        group.groupId,
+        `timeout inside external group: ${errorText(err)}`,
+      );
     throw err;
   }
 }
@@ -400,7 +499,7 @@ function danglingAfterRefusal(
   err: unknown,
 ): PcbCommandGroupError {
   const reason = 'focus changed or request not sent; group still open';
-  markDangling(opts.pcbUuid, reason);
+  markDanglingIfCurrent(opts.pcbUuid, groupId, reason);
   return new PcbCommandGroupError(
     'COMMAND_GROUP_DANGLING',
     `${errorText(err)} (${reason}; rollback not attempted for command group ${groupId}). ${DANGLING_GROUP_HINT}`,
@@ -423,7 +522,7 @@ async function failInsideGroup(
 ): Promise<never> {
   if (isPreNativeRefusal(err)) throw danglingAfterRefusal(groupId, opts, err);
   if (isBridgeTimeout(err)) {
-    markDangling(opts.pcbUuid, `timeout inside command group: ${errorText(err)}`);
+    markDanglingIfCurrent(opts.pcbUuid, groupId, `timeout inside command group: ${errorText(err)}`);
     throw new PcbCommandGroupError(
       'COMMAND_GROUP_DANGLING',
       `A native call timed out inside command group ${groupId}; outcome unknown. ${DANGLING_GROUP_HINT}`,
@@ -464,16 +563,11 @@ async function finishGroup<T>(
     const rolled = await rollbackInternal(ctx, groupId, opts);
     return { result, mechanism: 'command-group', rollback: rolled.status, groupId, rollbackReason };
   }
-  const committed = await closeGroup(ctx, PCB_COMMAND_GROUP_PATHS.commit, groupId, opts);
+  const committed = await closeInternal(ctx, 'commit', groupId, opts);
   if (committed.outcome === 'ok') {
-    recordClosed(opts.pcbUuid, groupId);
     return { result, mechanism: 'command-group', rollback: 'not_needed', groupId };
   }
-  const detail =
-    committed.outcome === 'false'
-      ? 'commitCommandGroup returned false'
-      : `commitCommandGroup ${committed.outcome}: ${errorText(committed.error)}`;
-  markDangling(opts.pcbUuid, detail);
+  const detail = committed.detail;
   throw new PcbCommandGroupError(
     'COMMAND_GROUP_COMMIT_FAILED',
     `${detail}; the writes ran but command group ${groupId} may still be open. ${DANGLING_GROUP_HINT}`,
@@ -517,7 +611,8 @@ export async function runInPcbCommandGroup<T>(
       },
     );
   }
-  if (tracked?.owner === 'internal' || isBeginInFlight(tracked)) throw busyError(tracked?.groupId);
+  if (tracked?.owner === 'internal' || tracked?.closing || isBeginInFlight(tracked))
+    throw busyError(tracked?.groupId);
   if (tracked) return runInExternalGroup(opts.pcbUuid, tracked, fn);
   const begin = await beginReserved(ctx, name, opts);
   if (begin.mechanism === 'none') return runUngrouped(fn);
