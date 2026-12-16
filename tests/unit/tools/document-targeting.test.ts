@@ -135,13 +135,18 @@ describe('registry document targeting', () => {
     expect(guarded?.[1]).toMatchObject({ expectedPcbUuid: 'pcb-2' });
   });
 
-  it('keeps focus on the target when restoreFocus is false', async () => {
+  it('keeps focus on the target when a write-authorized call sets restoreFocus false', async () => {
+    // Read-only tools refuse restoreFocus:false (document-scope-locking.test.ts).
     const result = content(
-      await call(SCH_READ, { targetDocumentUuid: 'page-2', restoreFocus: false }),
+      await call(PCB_WRITE, {
+        confirmWrite: true,
+        targetDocumentUuid: 'pcb-2',
+        restoreFocus: false,
+      }),
     );
-    expect(result.focused).toBe('page-2');
+    expect(result.focused).toBe('pcb-2');
     expect(result.documentSwitch).toMatchObject({ switched: true, restored: false });
-    expect(editor.focusedUuid).toBe('page-2');
+    expect(editor.focusedUuid).toBe('pcb-2');
   });
 
   const failures: Array<[string, (ed: FakeEditor) => void, string]> = [
@@ -394,11 +399,13 @@ describe('document-scope classification (built-in tools)', () => {
       'easyeda_canvas_capture',
       'easyeda_canvas_capture_region',
       'easyeda_canvas_locate',
+      'easyeda_export_design_file',
+      'easyeda_export_netlist',
       'easyeda_export_pdf',
       'easyeda_get_selection',
       'easyeda_select',
     ]);
-    expect(byDomain('pcb')).toHaveLength(69);
+    expect(byDomain('pcb')).toHaveLength(70);
     expect(byDomain('schematic')).toHaveLength(51);
     expect(byDomain('pcb')).toEqual(
       expect.arrayContaining([
@@ -428,7 +435,6 @@ describe('document-scope classification (built-in tools)', () => {
       'easyeda_pcb_preview_dxf_outline',
       'easyeda_library_footprint_add_primitives',
       'easyeda_library_editor_state',
-      'easyeda_export_netlist',
       'easyeda_export_source_file',
       'easyeda_api_call',
       'easyeda_bom_generate',

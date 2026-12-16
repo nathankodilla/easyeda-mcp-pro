@@ -1270,17 +1270,19 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter     | Type                                                                                                                                                                                                                                                            | Required | Description                                                                                                                                                                                                     |
-| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `projectId`   | `string`                                                                                                                                                                                                                                                        | Yes      |                                                                                                                                                                                                                 |
-| `kind`        | `'ipc2581'` \| `'ipc_d356'` \| `'pcb_info'` \| `'test_points'` \| `'pads_layout'` \| `'schematic_svg'` \| `'dxf'` \| `'pcb_png'` \| `'schematic_png'` \| `'altium'` \| `'flying_probe'` \| `'idx'` \| `'shell_3d'` \| `'autoroute_json'` \| `'autolayout_json'` | Yes      |                                                                                                                                                                                                                 |
-| `filePath`    | `string (optional)`                                                                                                                                                                                                                                             | No       | File delivery only: destination inside the MCP server ARTIFACT_DIR.                                                                                                                                             |
-| `delivery`    | `'file'` \| `'inline' (optional)`                                                                                                                                                                                                                               | No       | file writes on the MCP server host (local default); inline returns base64 content in the response (hosted Cloud default and only option there). Inline content is not saved automatically on the client device. |
-| `unit`        | `'mm'` \| `'inch'`                                                                                                                                                                                                                                              | Yes      | IPC-2581 only: output unit.                                                                                                                                                                                     |
-| `oemNumber`   | `'Device'` \| `'Manufacturer Part'` \| `'Supplier Part'` \| `'Comment'`                                                                                                                                                                                         | Yes      | IPC-2581 only: component attribute used as the OEM part number.                                                                                                                                                 |
-| `width`       | `number (optional)`                                                                                                                                                                                                                                             | No       | pcb_png / schematic_png only: image width in pixels (native default).                                                                                                                                           |
-| `height`      | `number (optional)`                                                                                                                                                                                                                                             | No       | pcb_png / schematic_png only: image height in pixels (native default).                                                                                                                                          |
-| `shellFormat` | `'step'` \| `'stl'` \| `'obj' (optional)`                                                                                                                                                                                                                       | No       | shell_3d only: 3D shell file type (default step).                                                                                                                                                               |
+| Parameter            | Type                                                                                                                                                                                                                                                            | Required | Description                                                                                                                                                                                                     |
+| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `projectId`          | `string`                                                                                                                                                                                                                                                        | Yes      |                                                                                                                                                                                                                 |
+| `kind`               | `'ipc2581'` \| `'ipc_d356'` \| `'pcb_info'` \| `'test_points'` \| `'pads_layout'` \| `'schematic_svg'` \| `'dxf'` \| `'pcb_png'` \| `'schematic_png'` \| `'altium'` \| `'flying_probe'` \| `'idx'` \| `'shell_3d'` \| `'autoroute_json'` \| `'autolayout_json'` | Yes      |                                                                                                                                                                                                                 |
+| `filePath`           | `string (optional)`                                                                                                                                                                                                                                             | No       | File delivery only: destination inside the MCP server ARTIFACT_DIR.                                                                                                                                             |
+| `delivery`           | `'file'` \| `'inline' (optional)`                                                                                                                                                                                                                               | No       | file writes on the MCP server host (local default); inline returns base64 content in the response (hosted Cloud default and only option there). Inline content is not saved automatically on the client device. |
+| `unit`               | `'mm'` \| `'inch'`                                                                                                                                                                                                                                              | Yes      | IPC-2581 only: output unit.                                                                                                                                                                                     |
+| `oemNumber`          | `'Device'` \| `'Manufacturer Part'` \| `'Supplier Part'` \| `'Comment'`                                                                                                                                                                                         | Yes      | IPC-2581 only: component attribute used as the OEM part number.                                                                                                                                                 |
+| `width`              | `number (optional)`                                                                                                                                                                                                                                             | No       | pcb_png / schematic_png only: image width in pixels (native default).                                                                                                                                           |
+| `height`             | `number (optional)`                                                                                                                                                                                                                                             | No       | pcb_png / schematic_png only: image height in pixels (native default).                                                                                                                                          |
+| `shellFormat`        | `'step'` \| `'stl'` \| `'obj' (optional)`                                                                                                                                                                                                                       | No       | shell_3d only: 3D shell file type (default step).                                                                                                                                                               |
+| `targetDocumentUuid` | `string (optional)`                                                                                                                                                                                                                                             | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated.                                                          |
+| `restoreFocus`       | `boolean (optional)`                                                                                                                                                                                                                                            | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                                                                                      |
 
 ### Output Format
 
@@ -1300,6 +1302,8 @@ Returns a JSON object matching the schema:
   exported: boolean;
   not_available: boolean(optional);
   error: string(optional);
+  targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -1404,11 +1408,13 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type                                  | Required | Description |
-| ----------- | ------------------------------------- | -------- | ----------- |
-| `projectId` | `string`                              | Yes      |             |
-| `format`    | `'pads'` \| `'allegro'` \| `'altium'` | Yes      |             |
-| `filePath`  | `string (optional)`                   | No       |             |
+| Parameter            | Type                                  | Required | Description                                                                                                                                            |
+| -------------------- | ------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                              | Yes      |                                                                                                                                                        |
+| `format`             | `'pads'` \| `'allegro'` \| `'altium'` | Yes      |                                                                                                                                                        |
+| `filePath`           | `string (optional)`                   | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`                   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`                  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -1424,6 +1430,8 @@ Returns a JSON object matching the schema:
   exported: boolean;
   not_available: boolean(optional);
   error: string(optional);
+  targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -1437,12 +1445,14 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter        | Type                | Required | Description |
-| ---------------- | ------------------- | -------- | ----------- |
-| `projectId`      | `string`            | Yes      |             |
-| `filePath`       | `string (optional)` | No       |             |
-| `platedHoles`    | `boolean`           | Yes      |             |
-| `nonPlatedHoles` | `boolean`           | Yes      |             |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      |                                                                                                                                                        |
+| `filePath`           | `string (optional)`  | No       |                                                                                                                                                        |
+| `platedHoles`        | `boolean`            | Yes      |                                                                                                                                                        |
+| `nonPlatedHoles`     | `boolean`            | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -1457,6 +1467,8 @@ Returns a JSON object matching the schema:
   exported: boolean;
   not_available: boolean(optional);
   error: string(optional);
+  targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 

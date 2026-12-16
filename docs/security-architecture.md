@@ -218,6 +218,23 @@ risk: a read-only tool stays `read`, and remote approval of a write binds the in
 includes the target. A per-bridge-session readers/writer lock keeps untargeted document calls
 (shared) from running while a targeted call or a focus-changing tool (exclusive) holds the focus.
 
+Lock participation is separate from targeting eligibility: every tool that may act on the focused
+document takes the lock, including non-targetable ones (focused-document save, raw
+API/probe tools); only reviewed server-side tools are exempt. `easyeda_api_call` is classified per
+native path after canonicalizing the class spelling (`pcb_X` = `PCB_X`, which also governs PCB
+writer admission and command-group denial): non-getter `DMT_` and `open*`/`*InEditor` methods are
+exclusive. `restoreFocus: false` is a persistent focus change equivalent to
+`easyeda_document_activate` (a local-state write), so read-only and export tools refuse it rather than let
+read authorization cover it.
+
+Over the Remote Relay the registry resolves and binds every invocation, reads included, to one
+paired session (`RemoteGateway.resolveRoutableSession`, side-effect free) before taking the focus
+lock; all RPCs of the call, and its lock scope, use that session. Because the relay stamps each
+request with the session's advertised document and the extension refuses a changed focus, a
+targeted call (or a cross-document read) naming any other document is refused before switching
+(`relay_document_bound`, `not_attempted`). Cross-document targeting over the relay needs an
+authorized, project-bound document transition that does not exist yet.
+
 ### 3.4 Tool Registration Uniqueness
 
 The `ToolRegistry` enforces unique tool names at registration time — duplicate registration throws an error, preventing tool shadowing or override attacks.

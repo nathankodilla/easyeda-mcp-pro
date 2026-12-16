@@ -1,4 +1,5 @@
 import type { ToolDefinition } from './types.js';
+import { normalizeApiClassName } from '../bridge/api-path-policy.js';
 
 /**
  * Which focused EasyEDA document a tool acts on. `either` tools follow whichever schematic
@@ -25,6 +26,9 @@ const DOCUMENT_TOOL_DOMAINS: Readonly<Record<string, DocumentDomain>> = {
   easyeda_export_pick_place: 'pcb',
   easyeda_export_fabrication_package: 'pcb',
   easyeda_export_3d: 'pcb',
+  easyeda_export_odb: 'pcb',
+  easyeda_export_netlist: 'either',
+  easyeda_export_design_file: 'either',
   easyeda_pcb_3d_preview: 'pcb',
   easyeda_pcb_export_route_context: 'pcb',
   easyeda_erc_run: 'schematic',
@@ -40,8 +44,9 @@ const DOCUMENT_TOOL_DOMAINS: Readonly<Record<string, DocumentDomain>> = {
 };
 
 /**
- * Tools that match a group/name rule but do not act on the focused document: library
- * lookups, a project-wide save and a file-only DXF preview.
+ * Tools that match a group/name rule but are not eligible for targetDocumentUuid: library
+ * lookups, the focused-document save (it still takes the shared focus lock, see
+ * focusLockModeFor) and a file-only DXF preview.
  */
 const NOT_DOCUMENT_SCOPED = new Set([
   'easyeda_schematic_search_device',
@@ -78,19 +83,81 @@ const FOCUS_CHANGING_TOOLS = new Set([
   'easyeda_project_create_document',
   'easyeda_project_manage_document',
   'easyeda_library_open_in_editor',
+  // Arbitrary code or another extension's service: either may move focus, so never
+  // interleave with a targeted switch.
+  'easyeda_execute',
+  'easyeda_dev_hot_swap',
+  'easyeda_extension_call',
+  // Imports into a new or existing project (may open it).
+  'easyeda_project_import',
 ]);
 
 /**
- * Focus-lock mode for one call: exclusive for calls that switch focus, shared for every
- * other document-scoped call, none for tools that never depend on the focused document.
+ * Tools that provably never read or act on the focused editor document: server-side
+ * configuration/introspection and bridge-status reads. Every other tool (including tools
+ * that are not eligible for targetDocumentUuid, such as easyeda_project_save, ODB++ export
+ * and the raw API tools) takes the focus lock, so a temporary targeted switch can never
+ * make it act on the temporarily focused document. Being absent here is the safe default.
+ */
+const FOCUS_INDEPENDENT_TOOLS = new Set([
+  'easyeda_get_capabilities',
+  'easyeda_get_feature_flags',
+  'easyeda_get_server_config',
+  'easyeda_get_tool_profiles',
+  'easyeda_observability_report',
+  'easyeda_bridge_status',
+  'easyeda_health_check',
+  'easyeda_run_self_test',
+  'easyeda_bridge_probe_methods',
+  'easyeda_api_inventory',
+  'easyeda_design_rules_lookup',
+  'easyeda_catalog_list',
+  'easyeda_project_get_transaction_status',
+]);
+
+/** The raw native-path tool whose focus behavior depends on the requested path. */
+const RAW_API_CALL_TOOL = 'easyeda_api_call';
+
+const NATIVE_READ_METHOD = /^(get|is|has|list|search|query|check|find|wait)/;
+
+/**
+ * A native `Class.method` path that may move editor focus or change the open document set:
+ * every non-getter DMT_ method (open/activate/close tabs, create/delete/copy documents,
+ * open/toggle projects and workspaces) and any `open*` / `*InEditor` method (library editor
+ * tabs). The class is canonicalized first: `dmt_EditorControl` is the same native class.
+ */
+export function isFocusChangingNativePath(path: string): boolean {
+  const [rawClass = '', method = ''] = path.split('.');
+  const className = normalizeApiClassName(rawClass);
+  if (/^open|InEditor$/.test(method)) return true;
+  return className.startsWith('DMT_') && !NATIVE_READ_METHOD.test(method);
+}
+
+function rawApiPath(input: unknown): string | undefined {
+  if (typeof input !== 'object' || input === null) return undefined;
+  const path = (input as { path?: unknown }).path;
+  return typeof path === 'string' ? path : undefined;
+}
+
+/**
+ * Focus-lock mode for one call. Targeting eligibility (documentDomainForTool) and lock
+ * participation are separate: exclusive for calls that switch focus (targeted calls,
+ * focus-changing tools, focus-changing raw native paths), none for tools that provably
+ * never touch the focused document, shared for everything else.
  */
 export function focusLockModeFor(
   tool: Pick<ToolDefinition, 'name' | 'group'>,
   targeted: boolean,
+  input?: unknown,
 ): 'shared' | 'exclusive' | undefined {
   if (FOCUS_CHANGING_TOOLS.has(tool.name)) return 'exclusive';
-  if (documentDomainForTool(tool) === undefined) return undefined;
-  return targeted ? 'exclusive' : 'shared';
+  if (targeted && documentDomainForTool(tool) !== undefined) return 'exclusive';
+  if (tool.name === RAW_API_CALL_TOOL) {
+    const path = rawApiPath(input);
+    // An unreadable path is refused by the handler; locking exclusively costs nothing.
+    return path === undefined || isFocusChangingNativePath(path) ? 'exclusive' : 'shared';
+  }
+  return FOCUS_INDEPENDENT_TOOLS.has(tool.name) ? undefined : 'shared';
 }
 
 /** EasyEDA DMT document types: 1 schematic page, 3 PCB. */

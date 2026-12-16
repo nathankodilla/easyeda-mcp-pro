@@ -124,6 +124,12 @@ const REQUIRED_TOOL_KEYS: (keyof ToolDefinition)[] = [
 
 // ── Tests ─────────────────────────────────────────────────────────────────
 
+/** Gateway double for RemoteGateway.resolveRoutableSession: binds the requested session. */
+const boundSession = (_identity: unknown, _risk: unknown, sessionId?: string) => ({
+  ok: true as const,
+  sessionId: sessionId ?? 'sess_bound',
+});
+
 describe('ToolRegistry', () => {
   let registry: ToolRegistry;
 
@@ -1842,7 +1848,7 @@ describe('ToolRegistry remote relay backend', () => {
           bridgePort: 49620,
           MCP_BRIDGE_BACKEND: 'remote_relay',
         },
-        remote: { gateway: { routeToolRequest } as any },
+        remote: { gateway: { routeToolRequest, resolveRoutableSession: boundSession } as any },
       }),
     );
 
@@ -1910,7 +1916,7 @@ describe('ToolRegistry remote relay backend', () => {
           bridgePort: 49620,
           MCP_BRIDGE_BACKEND: 'remote_relay',
         },
-        remote: { gateway: {} as any },
+        remote: { gateway: { resolveRoutableSession: boundSession } as any },
       }),
     );
 
@@ -1987,7 +1993,7 @@ describe('ToolRegistry remote relay backend', () => {
           bridgePort: 49620,
           MCP_BRIDGE_BACKEND: 'remote_relay',
         },
-        remote: { gateway: { routeToolRequest } as any },
+        remote: { gateway: { routeToolRequest, resolveRoutableSession: boundSession } as any },
       }),
     );
 
@@ -2043,7 +2049,11 @@ describe('ToolRegistry remote relay backend', () => {
           MCP_BRIDGE_BACKEND: 'remote_relay',
         },
         remote: {
-          gateway: { authorizeToolInvocation, revokeInvocationGrant } as any,
+          gateway: {
+            authorizeToolInvocation,
+            revokeInvocationGrant,
+            resolveRoutableSession: boundSession,
+          } as any,
         },
       }),
     );
@@ -2119,6 +2129,7 @@ describe('ToolRegistry remote relay backend', () => {
             authorizeToolInvocation,
             routeToolRequest,
             revokeInvocationGrant,
+            resolveRoutableSession: boundSession,
           } as any,
         },
       }),
@@ -2201,7 +2212,7 @@ describe('ToolRegistry remote relay backend', () => {
           MCP_BRIDGE_BACKEND: 'remote_relay',
           MCP_REMOTE_SESSION_ID: 'sess_configured',
         },
-        remote: { gateway: { routeToolRequest } as any },
+        remote: { gateway: { routeToolRequest, resolveRoutableSession: boundSession } as any },
       }),
     );
 
@@ -2238,7 +2249,7 @@ describe('ToolRegistry remote relay backend', () => {
           bridgePort: 49620,
           MCP_BRIDGE_BACKEND: 'remote_relay',
         },
-        remote: { gateway: { routeToolRequest } as any },
+        remote: { gateway: { routeToolRequest, resolveRoutableSession: boundSession } as any },
       }),
     );
 
@@ -2309,7 +2320,7 @@ describe('ToolRegistry remote relay backend', () => {
           MCP_BRIDGE_BACKEND: 'remote_relay',
           MCP_REMOTE_SESSION_ID: 'sess_client',
         },
-        remote: { gateway: { routeToolRequest } as any },
+        remote: { gateway: { routeToolRequest, resolveRoutableSession: boundSession } as any },
       }),
     );
 
@@ -2352,7 +2363,7 @@ describe('ToolRegistry remote relay backend', () => {
           MCP_BRIDGE_BACKEND: 'remote_relay',
           MCP_REMOTE_SESSION_ID: 'sess_headers',
         },
-        remote: { gateway: { routeToolRequest } as any },
+        remote: { gateway: { routeToolRequest, resolveRoutableSession: boundSession } as any },
       }),
     );
 

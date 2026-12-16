@@ -109,6 +109,15 @@ export type RemoteGatewayAuthorizationResult =
     }
   | RemoteGatewayFailure;
 
+/** Routable session (and its advertised document) for one invocation; see resolveRoutableSession. */
+export type RemoteGatewaySessionResolution =
+  | {
+      ok: true;
+      sessionId: string;
+      activeProject?: ExtensionSession['activeProject'];
+    }
+  | RemoteGatewayFailure;
+
 export type RemoteToolDispatcher = (request: ToolRequestMessage) => Promise<ToolResponseMessage>;
 export type RemoteApprovalRequester = (request: ApprovalRequestMessage) => Promise<void> | void;
 
@@ -1077,6 +1086,45 @@ export class RemoteGateway {
       sessionId: selected.sessionId,
     });
     return route.ok && this.connections.has(route.session.sessionId);
+  }
+
+  /**
+   * The session an invocation of this identity would be routed to right now, with the
+   * document it advertises, so the registry can bind every RPC of one MCP call (reads
+   * included) to that session. Pure resolution: no approval, grant, audit record, router
+   * update or disconnect; authorization and dispatch still re-check everything.
+   */
+  resolveRoutableSession(
+    identity: RemoteIdentity | undefined,
+    riskLevel: RemoteRiskLevel,
+    sessionId?: string,
+  ): RemoteGatewaySessionResolution {
+    const scope = checkRemoteScope(identity, riskLevel, this.now());
+    if (!scope.ok) {
+      return gatewayError(scope.code === 'SCOPE_MISSING' ? 403 : 401, scope.code, scope.message);
+    }
+    if (!identity) return gatewayError(401, 'IDENTITY_MISSING', 'Remote identity is required.');
+    const selected = this.resolveOwnerSelection(identity, sessionId);
+    if (!selected.ok) return selected;
+    const route = this.router.resolve({
+      userId: identity.userId,
+      riskLevel,
+      sessionId: selected.sessionId,
+    });
+    if (!route.ok) {
+      const status =
+        route.code === 'SESSION_AMBIGUOUS' ? 409 : route.code === 'SESSION_EXPIRED' ? 410 : 404;
+      return gatewayError(status, route.code, route.message);
+    }
+    if (!this.connections.has(route.session.sessionId)) {
+      return gatewayError(424, 'SESSION_DISCONNECTED', 'Paired EasyEDA extension is disconnected.');
+    }
+    const activeProject = route.session.activeProject;
+    return {
+      ok: true,
+      sessionId: route.session.sessionId,
+      ...(activeProject ? { activeProject: { ...activeProject } } : {}),
+    };
   }
 
   /**
