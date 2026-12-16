@@ -128,9 +128,9 @@ Counts below are generated from the active registry, not copied from a release c
 | -------------- | ---------------: |
 | `core`         |               84 |
 | `pro`          |              119 |
-| `full`         |              192 |
-| `dev`          |              197 |
-| `experimental` |              199 |
+| `full`         |              193 |
+| `dev`          |              198 |
+| `experimental` |              200 |
 
 <!-- capability-counts:end -->
 

@@ -115,6 +115,7 @@ These tools are profile-gated. Set the `TOOL_PROFILE` environment variable to en
 | `easyeda_pcb_modify_primitive`                     | `full`         | `medium` | Preview or modify typed properties of one PCB line, arc, via, string, region, pour, fill, dimension, pad, polyline or component (pro-api-types@0.4.33). Apply needs confirmWrite, runs in a command group, compares read-back and rolls back a mismatch.                                                                     |
 | `easyeda_pcb_panelize`                             | `full`         | `medium` | Preview or apply PCB panelization through an alpha native API: create a rows by columns panel with V-cut or stamp-hole joins, rails, tooling holes and fiducials, or modify a panel. Lengths in mil. Apply needs confirmWrite. onlyOutline false copies the board contents.                                                  |
 | `easyeda_pcb_place_batch`                          | `full`         | `high`   | Compact placement results for up to 64 existing PCB components. Each apply executes the existing transactional component transform and checks native read-back. Stops at the first failure; previous successful placements are NOT rolled back as a group. Use smaller batches as needed.                                    |
+| `easyeda_pcb_place_cbb`                            | `full`         | `medium` | Place a CBB PCB layout on the pinned PCB inside the shared PCB command-group admission; preview resolves the inner PCB UUID without writing. Sends reimportWhenNameRepeated false and only reports candidate ids.                                                                                                            |
 | `easyeda_pcb_place_component`                      | `full`         | `high`   | Preview or place a library device or footprint on the active PCB (native mil, beta create API). Apply needs confirmWrite, lists parts before and after, and succeeds only for one new part at the requested x, y and layer. Create has hung on earlier runtimes: a timeout gets one read-back and an honest outcome.         |
 | `easyeda_pcb_place_component_group`                | `full`         | `high`   | Create a high-level, constraint-checked placement plan for a group of components and optionally apply it after explicit confirmation.                                                                                                                                                                                        |
 | `easyeda_pcb_placement_context`                    | `pro`          | `low`    | Read what a component placer needs from the focused PCB in one call: components with body box and pads (position, net), nets, board outline position and optional native ratlines. Native mil, Y up, counter-clockwise rotation, as the move tools write. Read-only; requires expectedPcbUuid; no partial context.           |
@@ -132,7 +133,6 @@ These tools are profile-gated. Set the `TOOL_PROFILE` environment variable to en
 | `easyeda_pcb_vias`                                 | `core`         | `low`    | List native PCB vias, nets and dimensions. Requires exact active project UUID and focused PCB; mismatched or missing focus returns not_available, not a successful empty list. Units follow native PCB coordinate scale.                                                                                                     |
 | `easyeda_pcb_view`                                 | `full`         | `low`    | Change PCB editor view state on the focused PCB: layer visibility, active layer, colour scheme, inactive-layer look, net highlight or selection, 3D preview and its camera (camera actions also accept a focused PCB 3D preview tab). View state only; reads back where a getter exists, otherwise reports verified=false.   |
 | `easyeda_pcb_zone_preflight`                       | `full`         | `low`    | Verify the live EasyEDA Pro version, focused PCB, exact net membership, supported copper layer and native zone capabilities. This is a read-only diagnostic of supported rectangular or simple closed-polyline outlines, never proof of copper continuity or permission for zone writes.                                     |
-| `easyeda_place_cbb`                                | `full`         | `medium` | Place a CBB symbol, schematic page (recommended schematic target), PCB or circuit on the pinned page or PCB; preview resolves inner UUIDs without writing. Circuit is a stub until EasyEDA implements it. Page and PCB send reimportWhenNameRepeated false and only report candidate ids.                                    |
 | `easyeda_post_write_qa`                            | `core`         | `medium` | Run and classify post-write schematic QA after generated edits. Combines native DRC/ERC results with policy-aware classification so duplicate net names, free networks, and unconnected pins are reported as pass/fail/inconclusive instead of raw warning counts.                                                           |
 | `easyeda_power_tree_analyze`                       | `core`         | `medium` | Analyze supply sources, regulators, loads, protection, bulk capacitance, current budget, dropout, and regulator thermal risk. Returns machine-readable issues and a human-readable summary.                                                                                                                                  |
 | `easyeda_production_qa_artifacts`                  | `pro`          | `low`    | Generate testpoint, assembly and bring-up QA handoff artifacts; explicit human review is required and generated files never certify fabrication approval.                                                                                                                                                                    |
@@ -179,6 +179,7 @@ These tools are profile-gated. Set the `TOOL_PROFILE` environment variable to en
 | `easyeda_schematic_modify_primitive`               | `core`         | `medium` | Modify a schematic primitive while preserving omitted fields. With transactionId and projectId, snapshot and restore after failed writes/read-back. Connected or unverified component moves fail closed before mutation.                                                                                                     |
 | `easyeda_schematic_net_detail`                     | `core`         | `low`    | Get full details for a specific net in the current schematic context including connected pins and components. Explicit focused scope is supported; page/all_pages scopes fail closed on EasyEDA Pro 3.2.149.                                                                                                                 |
 | `easyeda_schematic_nets`                           | `core`         | `low`    | List nets from the current schematic context. Explicit focused scope is supported; page/all_pages scopes fail closed on EasyEDA Pro 3.2.149.                                                                                                                                                                                 |
+| `easyeda_schematic_place_cbb`                      | `full`         | `medium` | Place a CBB schematic page (recommended), symbol or circuit on the pinned schematic page; preview resolves inner UUIDs without writing. Circuit is a stub until EasyEDA implements it. Page placement sends reimportWhenNameRepeated false and only reports candidate ids.                                                   |
 | `easyeda_schematic_place_component`                | `core`         | `medium` | Place device from schematic_search_device (project-local IDs invalid). For multi-unit parts provide exact subPartName + shared designator and uniqueId; native readback checks linkage. On timeout inspect before retry. projectId + transactionId enables rollback; without transactionId the write is standalone.          |
 | `easyeda_schematic_plan_layout`                    | `pro`          | `low`    | Plan functional blocks from verified native A4 frame and rendered component bounds. Returns reservations, coordinates, occupancy, score and optional hypothetical A3 fallback. Unverified frames or missing component bounds are refused. Caller supplies roles/blockId/parentId. No writes.                                 |
 | `easyeda_schematic_plan_safe_region`               | `core`         | `low`    | Compute a safe schematic drawing region before placing components. Uses live sheet info when available, assumes EasyEDA bottom-left coordinates, reserves the default lower-right title-block keep-out, and returns an anchor/bounds plan that avoids title-block overlap.                                                   |
@@ -4531,6 +4532,68 @@ Returns a JSON object matching the schema:
 
 ---
 
+## `easyeda_pcb_place_cbb`
+
+**Profile:** `full` | **Risk Level:** `medium`
+
+> Place a CBB PCB layout on the pinned PCB inside the shared PCB command-group admission; preview resolves the inner PCB UUID without writing. Sends reimportWhenNameRepeated false and only reports candidate ids.
+
+### Input Parameters
+
+| Parameter                   | Type                     | Required | Description                                                                           |
+| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------- |
+| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview resolves the CBB and reads state only; apply writes and needs confirmWrite.   |
+| `cbbUuid`                   | `string`                 | Yes      | CBB (reuse module) UUID, e.g. from easyeda_library_search kind cbb.                   |
+| `libraryUuid`               | `string`                 | Yes      | Library holding the CBB.                                                              |
+| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true to allow mode=apply.                                 |
+| `expectedProjectUuid`       | `string (optional)`      | No       | Optional owning project UUID checked together with the pinned document.               |
+| `innerUuid`                 | `string (optional)`      | No       | Optional CBB PCB UUID; resolved from LIB_Cbb.get when omitted.                        |
+| `x`                         | `number`                 | Yes      | X in mil.                                                                             |
+| `y`                         | `number`                 | Yes      | Y in mil.                                                                             |
+| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB; refused if another PCB is focused.                              |
+| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  target: 'schematic_symbol' | 'schematic_page' | 'schematic_circuit' | 'pcb';
+  plan: object[];
+  preflight: object;
+  cbb: object (optional);
+  innerUuid: string (optional);
+  pinnedDocument: object (optional);
+  primitiveId: string (optional);
+  placement: object (optional);
+  candidateIds: string[] (optional);
+  commandGroup: object (optional);
+  sourceError: object (optional);
+  warnings: string[];
+  targetDocument: object (optional);
+}
+```
+
+**Output field semantics:**
+
+- `plan`: Native or bridge calls the request maps to.
+- `cbb`: CBB as resolved by LIB_Cbb.get.
+- `innerUuid`: Resolved inner symbol / schematic / PCB UUID.
+- `primitiveId`: schematic_symbol: created primitive id.
+- `placement`: schematic_circuit: ids and group returned by the source API (group unverified).
+- `candidateIds`: New ids seen by inventory delta: unowned candidates, never deleted.
+- `commandGroup`: pcb: the PCB command group the placement ran in.
+
+---
+
 ## `easyeda_pcb_place_component`
 
 **Profile:** `full` | **Risk Level:** `high`
@@ -5233,69 +5296,6 @@ Returns a JSON object matching the schema:
 **Output field semantics:**
 
 - `boardGeometry`: Null when no rectangle is supplied or there is no active PCB; otherwise status is intersection-confirmed/outside-board for a single native rectangle; observed for one explicitly closed, simple native L polyline with a verified inside/partial/outside intersection field. unsupported-outline means ambiguous geometry; unavailable means native identity/inspection was not verified. intersectionVerified denotes contact, whereas containmentVerified requires a strictly interior candidate without boundary contact or overhang. Neither is proof of copper fill, keepout clearance, plane continuity, DRC, or apply approval. outline is the native rectangle only; null for polygons to avoid suggesting that their bounding box is a board outline. readyToApply always stays false.
-
----
-
-## `easyeda_place_cbb`
-
-**Profile:** `full` | **Risk Level:** `medium`
-
-> Place a CBB symbol, schematic page (recommended schematic target), PCB or circuit on the pinned page or PCB; preview resolves inner UUIDs without writing. Circuit is a stub until EasyEDA implements it. Page and PCB send reimportWhenNameRepeated false and only report candidate ids.
-
-### Input Parameters
-
-| Parameter                   | Type                                                                           | Required | Description                                                                                                                                             |
-| --------------------------- | ------------------------------------------------------------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                                       | Yes      | preview resolves the CBB and reads state only; apply writes and needs confirmWrite.                                                                     |
-| `target`                    | `'schematic_symbol'` \| `'schematic_page'` \| `'schematic_circuit'` \| `'pcb'` | Yes      | schematic_page (recommended): module page; schematic_symbol: module symbol; schematic_circuit: not implemented natively in API 0.4.33; pcb: module PCB. |
-| `cbbUuid`                   | `string`                                                                       | Yes      | CBB (reuse module) UUID, e.g. from easyeda_library_search kind cbb.                                                                                     |
-| `libraryUuid`               | `string`                                                                       | Yes      | Library holding the CBB.                                                                                                                                |
-| `innerUuid`                 | `string (optional)`                                                            | No       | Optional CBB symbol / schematic / PCB UUID; resolved from LIB_Cbb.get when omitted.                                                                     |
-| `x`                         | `number`                                                                       | Yes      | X: schematic 10 mil units, PCB mil. Circuit: content top-left.                                                                                          |
-| `y`                         | `number`                                                                       | Yes      | Y: schematic 10 mil units (Y up), PCB mil.                                                                                                              |
-| `rotation`                  | `'0'` \| `'90'` \| `'180'` \| `'270' (optional)`                               | No       | schematic_symbol only.                                                                                                                                  |
-| `mirror`                    | `boolean (optional)`                                                           | No       | schematic_symbol only.                                                                                                                                  |
-| `nameConflict`              | `'reject'` \| `'rename' (optional)`                                            | No       | schematic_circuit only; default reject. rename creates module_N (next free number).                                                                     |
-| `confirmWrite`              | `'true' (optional)`                                                            | No       | Must be the literal boolean true to allow mode=apply.                                                                                                   |
-| `expectedSchematicPageUuid` | `string (optional)`                                                            | No       | Schematic targets: expected focused page; refused if another page is focused.                                                                           |
-| `expectedPcbUuid`           | `string (optional)`                                                            | No       | pcb target: expected focused PCB; refused if another PCB is focused.                                                                                    |
-| `expectedProjectUuid`       | `string (optional)`                                                            | No       | Optional owning project UUID checked together with the pinned document.                                                                                 |
-
-### Output Format
-
-Returns a JSON object matching the schema:
-
-```ts
-{
-  mode: 'preview' | 'apply';
-  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
-  verified: boolean;
-  readBack: any (optional);
-  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
-  evidence: object;
-  errors: string[];
-  target: 'schematic_symbol' | 'schematic_page' | 'schematic_circuit' | 'pcb';
-  plan: object[];
-  preflight: object;
-  cbb: object (optional);
-  innerUuid: string (optional);
-  pinnedDocument: object (optional);
-  primitiveId: string (optional);
-  placement: object (optional);
-  candidateIds: string[] (optional);
-  sourceError: object (optional);
-  warnings: string[];
-}
-```
-
-**Output field semantics:**
-
-- `plan`: Native or bridge calls the request maps to.
-- `cbb`: CBB as resolved by LIB_Cbb.get.
-- `innerUuid`: Resolved inner symbol / schematic / PCB UUID.
-- `primitiveId`: schematic_symbol: created primitive id.
-- `placement`: schematic_circuit: ids and group returned by the source API.
-- `candidateIds`: New ids seen by inventory delta: unowned candidates, never deleted.
 
 ---
 
@@ -7010,6 +7010,72 @@ Returns a JSON object matching the schema:
   error: string (optional);
 }
 ```
+
+---
+
+## `easyeda_schematic_place_cbb`
+
+**Profile:** `full` | **Risk Level:** `medium`
+
+> Place a CBB schematic page (recommended), symbol or circuit on the pinned schematic page; preview resolves inner UUIDs without writing. Circuit is a stub until EasyEDA implements it. Page placement sends reimportWhenNameRepeated false and only reports candidate ids.
+
+### Input Parameters
+
+| Parameter                   | Type                                                                | Required | Description                                                                                                                            |
+| --------------------------- | ------------------------------------------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| `mode`                      | `'preview'` \| `'apply'`                                            | Yes      | preview resolves the CBB and reads state only; apply writes and needs confirmWrite.                                                    |
+| `cbbUuid`                   | `string`                                                            | Yes      | CBB (reuse module) UUID, e.g. from easyeda_library_search kind cbb.                                                                    |
+| `libraryUuid`               | `string`                                                            | Yes      | Library holding the CBB.                                                                                                               |
+| `confirmWrite`              | `'true' (optional)`                                                 | No       | Must be the literal boolean true to allow mode=apply.                                                                                  |
+| `expectedProjectUuid`       | `string (optional)`                                                 | No       | Optional owning project UUID checked together with the pinned document.                                                                |
+| `target`                    | `'schematic_page'` \| `'schematic_symbol'` \| `'schematic_circuit'` | Yes      | schematic_page (recommended): module page; schematic_symbol: module symbol; schematic_circuit: not implemented natively in API 0.4.33. |
+| `innerUuid`                 | `string (optional)`                                                 | No       | Optional CBB symbol / page UUID; resolved from LIB_Cbb.get when omitted.                                                               |
+| `x`                         | `number`                                                            | Yes      | X in schematic 10 mil units. Circuit: content top-left.                                                                                |
+| `y`                         | `number`                                                            | Yes      | Y in schematic 10 mil units (Y up).                                                                                                    |
+| `rotation`                  | `'0'` \| `'90'` \| `'180'` \| `'270' (optional)`                    | No       | schematic_symbol only.                                                                                                                 |
+| `mirror`                    | `boolean (optional)`                                                | No       | schematic_symbol only.                                                                                                                 |
+| `nameConflict`              | `'reject'` \| `'rename' (optional)`                                 | No       | schematic_circuit only; default reject. rename creates module_N (next free number).                                                    |
+| `expectedSchematicPageUuid` | `string (optional)`                                                 | No       | Expected focused page; refused if another page is focused.                                                                             |
+| `expectedPcbUuid`           | `string (optional)`                                                 | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                     |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  target: 'schematic_symbol' | 'schematic_page' | 'schematic_circuit' | 'pcb';
+  plan: object[];
+  preflight: object;
+  cbb: object (optional);
+  innerUuid: string (optional);
+  pinnedDocument: object (optional);
+  primitiveId: string (optional);
+  placement: object (optional);
+  candidateIds: string[] (optional);
+  commandGroup: object (optional);
+  sourceError: object (optional);
+  warnings: string[];
+  targetDocument: object (optional);
+}
+```
+
+**Output field semantics:**
+
+- `plan`: Native or bridge calls the request maps to.
+- `cbb`: CBB as resolved by LIB_Cbb.get.
+- `innerUuid`: Resolved inner symbol / schematic / PCB UUID.
+- `primitiveId`: schematic_symbol: created primitive id.
+- `placement`: schematic_circuit: ids and group returned by the source API (group unverified).
+- `candidateIds`: New ids seen by inventory delta: unowned candidates, never deleted.
+- `commandGroup`: pcb: the PCB command group the placement ran in.
 
 ---
 

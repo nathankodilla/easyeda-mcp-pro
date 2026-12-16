@@ -1,11 +1,11 @@
 import type { ApiRuntime, BridgeErrorFactory } from './api-runtime.js';
-import { isBlobLike } from './binary-result.js';
 
 /**
  * schematic.placeCbbCircuit: fetch a CBB archive with SYS_FileManager.getCbbFileByCbbUuid and
  * place its circuit with SCH_SourcePrimitiveComponent.addCbbCircuitFromFile (pro-api-types
  * 0.4.33). SYS_* is out of api.call's reach, so both run here; the File never leaves the
- * extension. The focused-document guard runs again right before the native write.
+ * extension. Right before the native write the focused-document guard runs again and the
+ * name-based source identity (project, schematic, page) is re-resolved against the pinned page.
  */
 export interface SchematicCbbOperationDependencies {
   callFirst: ApiRuntime['callFirst'];
@@ -27,7 +27,12 @@ const METHOD = 'schematic.placeCbbCircuit';
 const ID_RE = /^[^\s\0]{1,128}$/;
 const NAME_CONFLICT = new Set(['reject', 'rename']);
 const DEFAULT_FILE_TIMEOUT_MS = 90_000;
-const PLACED_TEXT_FIELDS = ['groupId', 'groupName', 'moduleName', 'cbbUuid', 'landingLibraryUuid'];
+/** ISCH_SourcePrimitiveComponentCbbCircuitResult (d.ts ~52454): every field is required. */
+const PLACED_ID_FIELDS = ['groupId', 'cbbUuid', 'landingLibraryUuid'];
+const PLACED_NAME_FIELDS = ['groupName', 'moduleName'];
+const MAX_NAME_LENGTH = 256;
+/** ISCH_SourcePrimitiveComponentCbbFromFileOptions.source: a File holding an .epro/.epro2. */
+const ARCHIVE_NAME_RE = /\.epro2?$/i;
 
 interface SourceIdentity {
   projectId: string;
@@ -65,8 +70,10 @@ export function createSchematicCbbOperations(
     if (typeof nameConflict !== 'string' || !NAME_CONFLICT.has(nameConflict)) {
       throw invalid('nameConflict must be reject or rename.');
     }
+    const project = params.expectedProjectUuid;
     return {
       pageUuid: id(params.expectedSchematicPageUuid, 'expectedSchematicPageUuid'),
+      projectUuid: project === undefined ? undefined : id(project, 'expectedProjectUuid'),
       cbbUuid: id(params.cbbUuid, 'cbbUuid'),
       libraryUuid: id(params.libraryUuid, 'libraryUuid'),
       x: coordinate(params.x, 'x'),
@@ -94,8 +101,14 @@ export function createSchematicCbbOperations(
   }
 
   /** ISCH_SourceIdentity: the source API addresses a page by project, schematic and page name. */
-  async function sourceIdentity(pageUuid: string): Promise<SourceIdentity> {
+  async function sourceIdentity(
+    pageUuid: string,
+    projectUuid: string | undefined,
+  ): Promise<SourceIdentity> {
     const project = await readName(['DMT_Project.getCurrentProjectInfo'], undefined, 'project');
+    if (projectUuid !== undefined && project.uuid !== projectUuid) {
+      throw identityError('The current project is not the pinned project.');
+    }
     const page = await readName(['DMT_Schematic.getSchematicPageInfo'], pageUuid, 'page');
     if (page.uuid !== pageUuid || !text(page.name) || !text(page.parentSchematicUuid)) {
       throw identityError('The pinned page identity could not be verified.');
@@ -137,7 +150,33 @@ export function createSchematicCbbOperations(
     }
   }
 
-  async function fetchArchive(cbbUuid: string, libraryUuid: string): Promise<Blob> {
+  /** The source names are re-read just before the write: a rename must never retarget it. */
+  async function confirmIdentity(
+    first: SourceIdentity,
+    pageUuid: string,
+    projectUuid: string | undefined,
+  ): Promise<SourceIdentity> {
+    const now = await sourceIdentity(pageUuid, projectUuid);
+    if (
+      now.projectId !== first.projectId ||
+      now.schematicName !== first.schematicName ||
+      now.pageName !== first.pageName
+    ) {
+      throw identityError('The pinned page identity changed while the archive downloaded.');
+    }
+    return now;
+  }
+
+  function isArchiveFile(value: unknown): value is File {
+    return (
+      typeof File === 'function' &&
+      value instanceof File &&
+      ARCHIVE_NAME_RE.test(value.name) &&
+      value.size > 0
+    );
+  }
+
+  async function fetchArchive(cbbUuid: string, libraryUuid: string): Promise<File> {
     let file: unknown;
     try {
       file = await withDeadline(
@@ -148,19 +187,38 @@ export function createSchematicCbbOperations(
       if ((error as { code?: unknown }).code === 'CBB_FILE_UNAVAILABLE') throw error;
       throw fileError(`getCbbFileByCbbUuid failed: ${(error as Error)?.message ?? String(error)}.`);
     }
-    if (!isBlobLike(file) || file.size === 0) {
-      throw fileError('getCbbFileByCbbUuid returned no archive.');
+    if (!isArchiveFile(file)) {
+      throw fileError('getCbbFileByCbbUuid returned no non-empty .epro/.epro2 File.');
     }
     return file;
   }
 
+  const resultInvalid = (message: string): Error =>
+    createBridgeError(
+      'NATIVE_RESULT_INVALID',
+      `addCbbCircuitFromFile ${message}; the outcome is unknown.`,
+      'Read the schematic page back before any retry.',
+    );
+
+  function primitiveIds(value: unknown): string[] {
+    const ids = Array.isArray(value) ? value : [];
+    const valid = ids.every((item) => typeof item === 'string' && ID_RE.test(item));
+    if (ids.length === 0 || !valid || new Set(ids).size !== ids.length) {
+      throw resultInvalid('returned missing, malformed or duplicate primitive ids');
+    }
+    return ids as string[];
+  }
+
+  /** The whole circuit result, validated: a malformed id or field rejects it, never filtered. */
   function placedValue(value: Params): Params {
-    const ids = Array.isArray(value.primitiveIds)
-      ? value.primitiveIds.filter((item): item is string => typeof item === 'string')
-      : [];
-    const out: Params = { primitiveIds: ids };
-    for (const key of PLACED_TEXT_FIELDS) {
-      if (typeof value[key] === 'string') out[key] = value[key];
+    const out: Params = { primitiveIds: primitiveIds(value.primitiveIds) };
+    for (const key of [...PLACED_ID_FIELDS, ...PLACED_NAME_FIELDS]) {
+      const field = value[key];
+      const valid = PLACED_ID_FIELDS.includes(key)
+        ? typeof field === 'string' && ID_RE.test(field)
+        : text(field) !== undefined && (field as string).length <= MAX_NAME_LENGTH;
+      if (!valid) throw resultInvalid(`returned no valid ${key}`);
+      out[key] = field;
     }
     return out;
   }
@@ -190,10 +248,12 @@ export function createSchematicCbbOperations(
   return {
     async placeCbbCircuit(params) {
       const request = parse(params);
-      const identity = await sourceIdentity(request.pageUuid);
+      const first = await sourceIdentity(request.pageUuid, request.projectUuid);
       const file = await fetchArchive(request.cbbUuid, request.libraryUuid);
-      // Focus may have moved while the archive downloaded: guard again just before the write.
+      // Focus may have moved while the archive downloaded: guard again just before the write,
+      // then re-resolve the names the source API addresses the page by.
       await dependencies.assertTarget(METHOD, params);
+      const identity = await confirmIdentity(first, request.pageUuid, request.projectUuid);
       const raw = await callFirst(['SCH_SourcePrimitiveComponent.addCbbCircuitFromFile'], {
         ...identity,
         source: file,

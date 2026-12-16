@@ -1065,6 +1065,8 @@ describe('ToolRegistry', () => {
         'easyeda_pcb_add_arc',
         'easyeda_pcb_add_dimension',
         'easyeda_pcb_manage_net_class',
+        'easyeda_schematic_place_cbb',
+        'easyeda_pcb_place_cbb',
       ])
         expect(eligible(name), name).toBe(false);
 
@@ -2504,5 +2506,26 @@ describe('round-2 editor selection/view scopes', () => {
     expect(getRequiredToolScopes(tool)).toEqual(['pcb:read', 'schematic:read']);
     expect(isToolScopeAllowedByServer(tool, 'easyeda:read')).toBe(true);
     expect(isToolScopeAllowedByServer(tool, 'schematic:read')).toBe(true);
+  });
+});
+
+describe('CBB placement scopes', () => {
+  it('splits CBB placement by design domain so project:write alone never places', () => {
+    const registry = new ToolRegistry();
+    registerBuiltinTools(registry, TEST_CONFIG);
+    expect(registry.get('easyeda_place_cbb')).toBeUndefined();
+    const schematic = registry.get('easyeda_schematic_place_cbb')!;
+    const pcb = registry.get('easyeda_pcb_place_cbb')!;
+    expect(getRequiredToolScopes(schematic)).toEqual(['schematic:write']);
+    expect(getRequiredToolScopes(pcb)).toEqual(['pcb:write']);
+    for (const tool of [schematic, pcb]) {
+      expect(isToolScopeAllowedByServer(tool, 'project:write')).toBe(false);
+      expect(isToolScopeAllowedByServer(tool, 'easyeda:read')).toBe(false);
+      expect(isToolScopeAllowedByServer(tool, 'easyeda:write')).toBe(true);
+    }
+    expect(isToolScopeAllowedByServer(schematic, 'schematic:write')).toBe(true);
+    expect(isToolScopeAllowedByServer(schematic, 'pcb:write')).toBe(false);
+    expect(isToolScopeAllowedByServer(pcb, 'pcb:write')).toBe(true);
+    expect(isToolScopeAllowedByServer(pcb, 'schematic:write')).toBe(false);
   });
 });

@@ -103,12 +103,52 @@ describe('schematic.placeCbbCircuit', () => {
       'cbb-1',
       'lib-1',
     ]);
-    // The guard runs after the archive fetch and immediately before the write.
-    expect(order.slice(-3)).toEqual([
+    // After the archive fetch: the guard, then the source identity re-resolved, then the write.
+    expect(order.slice(-6)).toEqual([
       'SYS_FileManager.getCbbFileByCbbUuid',
       'guard:schematic.placeCbbCircuit',
+      'DMT_Project.getCurrentProjectInfo',
+      'DMT_Schematic.getSchematicPageInfo',
+      'DMT_Schematic.getSchematicInfo',
       'SCH_SourcePrimitiveComponent.addCbbCircuitFromFile',
     ]);
+  });
+
+  it.each([
+    ['the page', 'DMT_Schematic.getSchematicPageInfo', { name: 'Renamed' }],
+    ['the schematic', 'DMT_Schematic.getSchematicInfo', { name: 'Renamed' }],
+    ['the project', 'DMT_Project.getCurrentProjectInfo', { uuid: 'proj-2' }],
+  ])('refuses when %s changes while the archive downloads', async (_label, path, patch) => {
+    let fetched = false;
+    const original = {
+      'DMT_Project.getCurrentProjectInfo': () => ({ uuid: 'proj-1' }),
+      'DMT_Schematic.getSchematicPageInfo': (uuid: unknown) => ({
+        uuid,
+        name: 'Power',
+        parentSchematicUuid: 'sch-1',
+      }),
+      'DMT_Schematic.getSchematicInfo': (uuid: unknown) => ({ uuid, name: 'Main' }),
+    } as Native;
+    const { ops, callFirst } = setup({
+      [path]: (...args: unknown[]) => ({
+        ...(original[path]!(...args) as object),
+        ...(fetched ? patch : {}),
+      }),
+      'SYS_FileManager.getCbbFileByCbbUuid': () => {
+        fetched = true;
+        return archive();
+      },
+    });
+    expect(await codeOf(ops.placeCbbCircuit(PARAMS))).toBe('CBB_SOURCE_IDENTITY_UNAVAILABLE');
+    expect(addCalls(callFirst)).toHaveLength(0);
+  });
+
+  it('refuses a current project that is not the pinned project', async () => {
+    const { ops, callFirst } = setup();
+    expect(
+      await codeOf(ops.placeCbbCircuit({ ...PARAMS, expectedProjectUuid: 'proj-other' })),
+    ).toBe('CBB_SOURCE_IDENTITY_UNAVAILABLE');
+    expect(callFirst.mock.calls.some(([p]) => /getCbbFile/.test(String(p)))).toBe(false);
   });
 
   it('defaults nameConflict to reject', async () => {
@@ -140,6 +180,8 @@ describe('schematic.placeCbbCircuit', () => {
   it.each([
     ['no archive', () => undefined],
     ['an empty archive', () => new File([], 'x.epro2')],
+    ['a plain Blob', () => new Blob([new Uint8Array([80, 75, 3, 4])])],
+    ['a File that is not an .epro archive', () => new File([new Uint8Array([1])], 'x.zip')],
     [
       'a permission error',
       () => {
@@ -196,6 +238,34 @@ describe('schematic.placeCbbCircuit', () => {
       });
     },
   );
+
+  it('accepts an .epro archive', async () => {
+    const { ops, callFirst } = setup({
+      'SYS_FileManager.getCbbFileByCbbUuid': () => new File([new Uint8Array([1])], 'Buck.EPRO'),
+    });
+    await expect(ops.placeCbbCircuit(PARAMS)).resolves.toMatchObject({ placed: true });
+    expect(addCalls(callFirst)).toHaveLength(1);
+  });
+
+  it.each([
+    ['a non-string id', { primitiveIds: ['new', 7] }],
+    ['a blank id', { primitiveIds: ['new', ''] }],
+    ['a duplicate id', { primitiveIds: ['new', 'new'] }],
+    ['no ids', { primitiveIds: [] }],
+    ['a missing groupName', { groupName: undefined }],
+    ['a missing moduleName', { moduleName: 7 }],
+    ['a missing cbbUuid', { cbbUuid: undefined }],
+    ['a missing landingLibraryUuid', { landingLibraryUuid: '' }],
+    ['a missing groupId', { groupId: undefined }],
+  ])('rejects a success result with %s instead of filtering it', async (_label, patch) => {
+    const { ops } = setup({
+      'SCH_SourcePrimitiveComponent.addCbbCircuitFromFile': () => ({
+        ok: true,
+        value: { ...PLACED.value, ...patch },
+      }),
+    });
+    expect(await codeOf(ops.placeCbbCircuit(PARAMS))).toBe('NATIVE_RESULT_INVALID');
+  });
 
   it.each([[undefined], [true], [{ ok: true }], [{ ok: false, error: {} }]])(
     'throws NATIVE_RESULT_INVALID for a non-envelope result %j',

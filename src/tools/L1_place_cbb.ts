@@ -1,21 +1,29 @@
 import { z } from 'zod';
 import { type EnvConfig } from '../config/env.js';
 import {
+  checkCbbSymbolIdentity,
   checkReturnedIds,
   classifyCbbItem,
   classifySourceError,
-  inventoriesEqual,
   inventoryAdded,
   inventoryAddedByClass,
+  inventoryRemoved,
+  parseCircuitPlacement,
   resolveInnerUuid,
-  type ClassInventory,
+  snapshotComplete,
+  snapshotsUnchanged,
+  validateIdList,
+  type CircuitPlacement,
+  type IdentityCheck,
+  type InventorySnapshot,
   type ResolvedCbb,
 } from '../library-authoring/cbb-placement.js';
 import {
   bridgeErrorCode,
   callNative,
+  isBridgeNotSent,
   isBridgeTimeout,
-  isNativeUnavailable,
+  isTargetGuardRefusal,
   nativePrimitiveId,
   nativeState,
   nativeWriteEnvelope,
@@ -25,13 +33,20 @@ import {
   type RollbackStatus,
 } from './native-call.js';
 import {
+  isTargetDocumentError,
   pinTargetDocument,
   pinnedNativeOptions,
   withPinnedTarget,
   type PinnedTargetDocument,
 } from './native-call-target.js';
 import { applyGate, describeError, refusedBeforeNative } from './native-op-runner.js';
-import { getOpenGroup } from './pcb-command-group.js';
+import {
+  getOpenGroup,
+  isBeginInFlight,
+  isPcbCommandGroupError,
+  runInPcbCommandGroup,
+  type PcbCommandGroupRun,
+} from './pcb-command-group.js';
 import { type ToolRegistry } from './registry.js';
 import { type ToolContext, type ToolDefinition } from './types.js';
 
@@ -48,12 +63,18 @@ const CBB_SYMBOL_TYPE = 'block_symbol';
 const CIRCUIT_METHOD = 'schematic.placeCbbCircuit';
 const SYMBOL_CLASS = 'SCH_PrimitiveComponent';
 const PCB_CLASS = 'PCB_PrimitiveComponent';
+const PCB_GROUP_NAME = 'easyeda-mcp place CBB PCB';
+/** ESCH_SourceErrorCode / native persistence timeout: as ambiguous as a bridge timeout. */
+const PERSIST_TIMEOUT = 'PERSIST_TIMEOUT';
 
 /** Source writes refresh the editor snapshot asynchronously (d.ts TSCH_SourceResult). */
 export const circuitSettle = { reads: 4, delayMs: 300 };
 
-/** Schematic page classes whose ids a placed circuit can own (d.ts getAllPrimitiveId). */
-const CIRCUIT_CLASSES = [
+/**
+ * Schematic page classes a placed module page or circuit can add (d.ts getAllPrimitiveId);
+ * attributes carry net labels.
+ */
+const SCHEMATIC_CLASSES = [
   'SCH_PrimitiveComponent',
   'SCH_PrimitiveWire',
   'SCH_PrimitiveBus',
@@ -63,10 +84,33 @@ const CIRCUIT_CLASSES = [
   'SCH_PrimitiveArc',
   'SCH_PrimitivePolygon',
   'SCH_PrimitiveGenericPort',
+  'SCH_PrimitiveAttribute',
+  'SCH_PrimitiveObject',
 ] as const;
 
-/** Classes a placed CBB page can add to the pinned page; attributes carry net labels. */
-const PAGE_CLASSES = [...CIRCUIT_CLASSES, 'SCH_PrimitiveAttribute'] as const;
+/** Classes with a public delete (SCH_PrimitiveAttribute.delete is internal in 0.4.33). */
+const SCHEMATIC_DELETABLE = new Set<string>(
+  SCHEMATIC_CLASSES.filter((cls) => cls !== 'SCH_PrimitiveAttribute'),
+);
+
+/** PCB classes a placed module layout can add: parts, routing, copper, text and graphics. */
+const PCB_CLASSES = [
+  PCB_CLASS,
+  'PCB_PrimitiveLine',
+  'PCB_PrimitiveArc',
+  'PCB_PrimitivePolyline',
+  'PCB_PrimitiveVia',
+  'PCB_PrimitivePad',
+  'PCB_PrimitiveFill',
+  'PCB_PrimitiveRegion',
+  'PCB_PrimitivePour',
+  'PCB_PrimitivePoured',
+  'PCB_PrimitiveString',
+  'PCB_PrimitiveAttribute',
+  'PCB_PrimitiveDimension',
+  'PCB_PrimitiveImage',
+  'PCB_PrimitiveObject',
+] as const;
 
 /** Extension refusals raised before addCbbCircuitFromFile runs. */
 const CIRCUIT_PRE_WRITE_CODES = new Set([
@@ -76,57 +120,91 @@ const CIRCUIT_PRE_WRITE_CODES = new Set([
 
 // ── schemas ─────────────────────────────────────────────────────────────────
 
+type CbbTarget = 'schematic_symbol' | 'schematic_page' | 'schematic_circuit' | 'pcb';
+
 const uuidField = z.string().trim().min(1).max(128);
 const targetSchema = z.enum(['schematic_symbol', 'schematic_page', 'schematic_circuit', 'pcb']);
+const schematicTargetSchema = z.enum(['schematic_page', 'schematic_symbol', 'schematic_circuit']);
 
-const placeCbbInput = z.object({
+const commonInputShape = {
   mode: z
     .enum(['preview', 'apply'])
     .default('preview')
     .describe(
       'preview resolves the CBB and reads state only; apply writes and needs confirmWrite.',
     ),
-  target: targetSchema.describe(
-    'schematic_page (recommended): module page; schematic_symbol: module symbol; schematic_circuit: not implemented natively in API 0.4.33; pcb: module PCB.',
-  ),
   cbbUuid: uuidField.describe(
     'CBB (reuse module) UUID, e.g. from easyeda_library_search kind cbb.',
   ),
   libraryUuid: uuidField.describe('Library holding the CBB.'),
-  innerUuid: uuidField
-    .optional()
-    .describe(
-      'Optional CBB symbol / schematic / PCB UUID; resolved from LIB_Cbb.get when omitted.',
-    ),
-  x: z.number().finite().describe('X: schematic 10 mil units, PCB mil. Circuit: content top-left.'),
-  y: z.number().finite().describe('Y: schematic 10 mil units (Y up), PCB mil.'),
-  rotation: z
-    .union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)])
-    .optional()
-    .describe('schematic_symbol only.'),
-  mirror: z.boolean().optional().describe('schematic_symbol only.'),
-  nameConflict: z
-    .enum(['reject', 'rename'])
-    .optional()
-    .describe(
-      'schematic_circuit only; default reject. rename creates module_N (next free number).',
-    ),
   confirmWrite: z
     .literal(true)
     .optional()
     .describe('Must be the literal boolean true to allow mode=apply.'),
-  expectedSchematicPageUuid: uuidField
-    .optional()
-    .describe('Schematic targets: expected focused page; refused if another page is focused.'),
-  expectedPcbUuid: uuidField
-    .optional()
-    .describe('pcb target: expected focused PCB; refused if another PCB is focused.'),
   expectedProjectUuid: uuidField
     .optional()
     .describe('Optional owning project UUID checked together with the pinned document.'),
-});
-type PlaceCbbInput = z.infer<typeof placeCbbInput>;
-type CbbTarget = z.infer<typeof targetSchema>;
+};
+
+const schematicPlaceCbbInput = z
+  .object({
+    ...commonInputShape,
+    target: schematicTargetSchema.describe(
+      'schematic_page (recommended): module page; schematic_symbol: module symbol; schematic_circuit: not implemented natively in API 0.4.33.',
+    ),
+    innerUuid: uuidField
+      .optional()
+      .describe('Optional CBB symbol / page UUID; resolved from LIB_Cbb.get when omitted.'),
+    x: z.number().finite().describe('X in schematic 10 mil units. Circuit: content top-left.'),
+    y: z.number().finite().describe('Y in schematic 10 mil units (Y up).'),
+    rotation: z
+      .union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)])
+      .optional()
+      .describe('schematic_symbol only.'),
+    mirror: z.boolean().optional().describe('schematic_symbol only.'),
+    nameConflict: z
+      .enum(['reject', 'rename'])
+      .optional()
+      .describe(
+        'schematic_circuit only; default reject. rename creates module_N (next free number).',
+      ),
+    expectedSchematicPageUuid: uuidField
+      .optional()
+      .describe('Expected focused page; refused if another page is focused.'),
+  })
+  .strict();
+
+const pcbPlaceCbbInput = z
+  .object({
+    ...commonInputShape,
+    innerUuid: uuidField
+      .optional()
+      .describe('Optional CBB PCB UUID; resolved from LIB_Cbb.get when omitted.'),
+    x: z.number().finite().describe('X in mil.'),
+    y: z.number().finite().describe('Y in mil.'),
+    expectedPcbUuid: uuidField
+      .optional()
+      .describe('Expected focused PCB; refused if another PCB is focused.'),
+  })
+  .strict();
+
+/** The shared request both tools map to. */
+interface PlaceCbbInput {
+  mode: 'preview' | 'apply';
+  target: CbbTarget;
+  cbbUuid: string;
+  libraryUuid: string;
+  innerUuid?: string | undefined;
+  x: number;
+  y: number;
+  rotation?: 0 | 90 | 180 | 270 | undefined;
+  mirror?: boolean | undefined;
+  nameConflict?: 'reject' | 'rename' | undefined;
+  confirmWrite?: true | undefined;
+  expectedSchematicPageUuid?: string | undefined;
+  expectedPcbUuid?: string | undefined;
+  expectedProjectUuid?: string | undefined;
+}
 
 const planStepSchema = z.object({ path: z.string(), args: z.array(z.unknown()) });
 
@@ -161,17 +239,24 @@ const placeCbbOutput = z.object({
     .object({
       primitiveIds: z.array(z.string()),
       groupId: z.string(),
-      groupName: z.string().optional(),
-      moduleName: z.string().optional(),
-      cbbUuid: z.string().optional(),
-      landingLibraryUuid: z.string().optional(),
+      groupName: z.string(),
+      moduleName: z.string(),
+      cbbUuid: z.string(),
+      landingLibraryUuid: z.string(),
     })
     .optional()
-    .describe('schematic_circuit: ids and group returned by the source API.'),
+    .describe('schematic_circuit: ids and group returned by the source API (group unverified).'),
   candidateIds: z
     .array(z.string())
     .optional()
     .describe('New ids seen by inventory delta: unowned candidates, never deleted.'),
+  commandGroup: z
+    .object({
+      mechanism: z.enum(['command-group', 'external-group', 'none']),
+      groupId: z.string().optional(),
+    })
+    .optional()
+    .describe('pcb: the PCB command group the placement ran in.'),
   sourceError: z.object({ code: z.string(), message: z.string(), meaning: z.string() }).optional(),
   warnings: z.array(z.string()),
 });
@@ -190,7 +275,10 @@ interface Frame {
 }
 
 type Extras = Partial<
-  Pick<PlaceCbbOutput, 'primitiveId' | 'placement' | 'candidateIds' | 'sourceError'>
+  Pick<
+    PlaceCbbOutput,
+    'primitiveId' | 'placement' | 'candidateIds' | 'sourceError' | 'commandGroup'
+  >
 > & { problems?: string[] };
 
 function output(
@@ -234,10 +322,10 @@ function unsupported(input: PlaceCbbInput, keys: Array<keyof PlaceCbbInput>): st
 }
 
 const TARGET_ONLY_FIELDS: Record<CbbTarget, Array<keyof PlaceCbbInput>> = {
-  schematic_symbol: ['nameConflict', 'expectedPcbUuid'],
-  schematic_page: ['rotation', 'mirror', 'nameConflict', 'expectedPcbUuid'],
-  schematic_circuit: ['rotation', 'mirror', 'expectedPcbUuid'],
-  pcb: ['rotation', 'mirror', 'nameConflict', 'expectedSchematicPageUuid'],
+  schematic_symbol: ['nameConflict'],
+  schematic_page: ['rotation', 'mirror', 'nameConflict'],
+  schematic_circuit: ['rotation', 'mirror'],
+  pcb: [],
 };
 
 function staticProblems(input: PlaceCbbInput): string[] {
@@ -247,6 +335,72 @@ function staticProblems(input: PlaceCbbInput): string[] {
   ];
 }
 
+// ── typed timeouts ──────────────────────────────────────────────────────────
+
+/**
+ * A bridge timeout or a native PERSIST_TIMEOUT result. It stays typed end to end: no further
+ * native call, compensation, commit or retry follows it, and the outcome is unknown.
+ */
+class CbbTimeoutError extends Error {
+  readonly code = 'BRIDGE_TIMEOUT';
+  /** What had already happened when the call timed out (reported before the timeout). */
+  readonly context: string[] = [];
+  extras: Extras = {};
+
+  constructor(where: string, cause: unknown) {
+    super(
+      `BRIDGE_TIMEOUT: ${where} timed out; the native outcome is unknown. No further native call, compensation or retry was attempted.`,
+      { cause },
+    );
+    this.name = 'CbbTimeoutError';
+  }
+}
+
+function isCbbTimeout(error: unknown): error is CbbTimeoutError {
+  return error instanceof CbbTimeoutError;
+}
+
+function isTimeout(error: unknown): boolean {
+  return isBridgeTimeout(error) || bridgeErrorCode(error) === PERSIST_TIMEOUT;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** A native reply carrying a structured persistence timeout (bare, error or sourceError). */
+function structuredTimeout(reply: unknown): boolean {
+  if (!isRecord(reply)) return false;
+  return [reply, reply.error, reply.sourceError].some(
+    (value) => isRecord(value) && value.code === PERSIST_TIMEOUT,
+  );
+}
+
+/** Attach what already happened to a timeout escaping fn, then rethrow it. */
+async function annotate<T>(
+  context: readonly string[],
+  extras: Extras,
+  fn: () => Promise<T>,
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (error) {
+    if (isCbbTimeout(error)) {
+      error.context.unshift(...context);
+      error.extras = { ...extras, ...error.extras };
+    }
+    throw error;
+  }
+}
+
+function timeoutOutput(frame: Frame, error: CbbTimeoutError): PlaceCbbOutput {
+  return output(
+    frame,
+    { writeOutcome: 'unknown', errors: [...error.context, error.message] },
+    error.extras,
+  );
+}
+
 // ── shared reads ────────────────────────────────────────────────────────────
 
 interface Run {
@@ -254,12 +408,27 @@ interface Run {
   frame: Frame;
   pin: PinnedTargetDocument;
   opts: NativeCallOptions;
+  project?: string;
 }
 
-function invalidShape(path: string): Error {
-  return Object.assign(new Error(`${path} returned an unexpected shape.`), {
-    code: 'NATIVE_RESULT_INVALID',
-  });
+/** callNative with typed timeouts: a bridge timeout or a native PERSIST_TIMEOUT throws. */
+async function guardedCall(
+  run: Run,
+  path: string,
+  args: readonly unknown[],
+  opts: NativeCallOptions,
+): Promise<unknown> {
+  let reply: unknown;
+  try {
+    reply = await callNative(run.ctx, path, args, opts);
+  } catch (error) {
+    if (isTimeout(error)) throw new CbbTimeoutError(path, error);
+    throw error;
+  }
+  if (structuredTimeout(reply)) {
+    throw new CbbTimeoutError(`${path} (native ${PERSIST_TIMEOUT})`, reply);
+  }
+  return reply;
 }
 
 async function resolveCbb(ctx: ToolContext, frame: Frame): Promise<string[]> {
@@ -286,83 +455,195 @@ async function resolveCbb(ctx: ToolContext, frame: Frame): Promise<string[]> {
   return inner.problems;
 }
 
-async function readIds(run: Run, cls: string): Promise<string[]> {
+type ClassRead = { ok: true; ids: string[] } | { ok: false; problem: string; stop: boolean };
+
+/** Focus moved or the bridge is gone: no later read on this document can succeed. */
+function stopsReads(error: unknown): boolean {
+  return isTargetGuardRefusal(error) || isBridgeNotSent(error) || isTargetDocumentError(error);
+}
+
+/** One class id list. A timeout throws; any other failure or a malformed list is a gap. */
+async function readClass(run: Run, cls: string): Promise<ClassRead> {
   const path = `${cls}.getAllPrimitiveId`;
-  const ids = await callNative(run.ctx, path, [], {
-    ...run.opts,
-    maxDepth: ID_DEPTH,
-    timeoutMs: READ_TIMEOUT_MS,
-  });
-  if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) throw invalidShape(path);
-  return ids as string[];
-}
-
-async function tryReadIds(run: Run, cls: string): Promise<{ ids?: string[]; error?: string }> {
+  let reply: unknown;
   try {
-    return { ids: await readIds(run, cls) };
+    reply = await guardedCall(run, path, [], {
+      ...run.opts,
+      maxDepth: ID_DEPTH,
+      timeoutMs: READ_TIMEOUT_MS,
+    });
   } catch (error) {
-    return { error: describeError(error, `${cls}.getAllPrimitiveId`) };
+    if (isCbbTimeout(error)) throw error;
+    return { ok: false, problem: describeError(error, path), stop: stopsReads(error) };
   }
+  const check = validateIdList(reply);
+  return check.ok ? check : { ok: false, problem: `${path} ${check.problem}.`, stop: false };
 }
 
-interface Delta {
-  candidates: string[];
-  missing: string[];
-  unchanged: boolean;
+/** Every class's ids, with completeness tracked separately from the ids. */
+async function readSnapshot(run: Run, classes: readonly string[]): Promise<InventorySnapshot> {
+  const snapshot: InventorySnapshot = { inventory: {}, gaps: [] };
+  for (const [index, cls] of classes.entries()) {
+    const read = await readClass(run, cls);
+    if (read.ok) {
+      snapshot.inventory[cls] = read.ids;
+      continue;
+    }
+    snapshot.gaps.push(read.problem);
+    if (read.stop) {
+      snapshot.stopped = true;
+      snapshot.gaps.push(...classes.slice(index + 1).map((rest) => `${rest} was not read.`));
+      break;
+    }
+  }
+  return snapshot;
 }
 
-function delta(before: readonly string[], after: readonly string[]): Delta {
-  const known = new Set(before);
-  const now = new Set(after);
-  const candidates = [...now].filter((id) => !known.has(id));
-  const missing = [...known].filter((id) => !now.has(id));
-  return { candidates, missing, unchanged: candidates.length === 0 && missing.length === 0 };
+function inventoryEvidence(
+  before: InventorySnapshot,
+  after: InventorySnapshot,
+): Record<string, unknown> {
+  const gaps = [...before.gaps, ...after.gaps];
+  return {
+    complete: gaps.length === 0,
+    ...(gaps.length > 0 ? { gaps } : {}),
+    candidatesByClass: inventoryAddedByClass(before.inventory, after.inventory),
+  };
 }
 
-function baselineWarnings(d: Delta): string[] {
-  return d.missing.length > 0
-    ? [`BASELINE_CHANGED: ${d.missing.join(', ')} vanished from the inventory during the call.`]
+function vanishedWarnings(before: InventorySnapshot, after: InventorySnapshot): string[] {
+  const missing = inventoryRemoved(before.inventory, after.inventory);
+  return missing.length > 0
+    ? [`BASELINE_CHANGED: ${missing.join(', ')} vanished from the inventory during the call.`]
     : [];
 }
 
-/** One single-list read after a failed or unacknowledged single-class write. */
-async function probeSingle(
+/**
+ * Full inventory read after an unacknowledged or rejected write. not_applied only when both
+ * inventories are complete and equal; otherwise unknown with the candidates.
+ */
+async function probeAll(
   run: Run,
-  cls: string,
-  before: readonly string[],
-  message: string,
+  base: InventorySnapshot,
+  errors: string[],
   mayClaimNotApplied: boolean,
+  extras: Extras = {},
 ): Promise<PlaceCbbOutput> {
-  const read = await tryReadIds(run, cls);
-  if (!read.ids) {
-    return output(run.frame, {
-      writeOutcome: 'unknown',
-      errors: [message, read.error ?? 'READ_BACK_FAILED: inventory unreadable.'],
-    });
-  }
-  const d = delta(before, read.ids);
-  run.frame.warnings.push(...baselineWarnings(d));
+  const after = await annotate(errors, extras, () =>
+    readSnapshot(run, Object.keys(base.inventory)),
+  );
+  run.frame.warnings.push(...vanishedWarnings(base, after));
+  const unchanged = snapshotsUnchanged(base, after);
+  const incomplete =
+    mayClaimNotApplied && !(snapshotComplete(base) && snapshotComplete(after))
+      ? [
+          'INVENTORY_INCOMPLETE: not every class read back valid, so an unchanged page is not proven.',
+        ]
+      : [];
   return output(
     run.frame,
     {
-      writeOutcome: mayClaimNotApplied && d.unchanged ? 'not_applied' : 'unknown',
-      readBack: { beforeCount: before.length, afterCount: read.ids.length },
-      errors: [message],
+      writeOutcome: mayClaimNotApplied && unchanged ? 'not_applied' : 'unknown',
+      readBack: inventoryEvidence(base, after),
+      errors: [...errors, ...incomplete],
     },
-    { candidateIds: d.candidates },
+    { ...extras, candidateIds: inventoryAdded(base.inventory, after.inventory) },
   );
 }
 
-function thrownWrite(
+/**
+ * After a write timeout: the one diagnostic read, the component list, then stop. It can
+ * never prove not_applied.
+ */
+async function writeTimedOut(
   run: Run,
-  error: unknown,
-  where: string,
-  probe: () => Promise<PlaceCbbOutput>,
+  base: InventorySnapshot,
+  message: string,
+  extras: Extras = {},
 ): Promise<PlaceCbbOutput> {
-  if (refusedBeforeNative(error)) {
-    return Promise.resolve(refuse(run.frame, [describeError(error, where)]));
+  const cls = run.frame.input.target === 'pcb' ? PCB_CLASS : SYMBOL_CLASS;
+  const before = base.inventory[cls];
+  if (before === undefined) {
+    return output(run.frame, { writeOutcome: 'unknown', errors: [message] }, extras);
   }
-  return probe();
+  let read: ClassRead;
+  try {
+    read = await readClass(run, cls);
+  } catch (error) {
+    if (!isCbbTimeout(error)) throw error;
+    return output(run.frame, { writeOutcome: 'unknown', errors: [message, error.message] }, extras);
+  }
+  if (!read.ok) {
+    return output(
+      run.frame,
+      { writeOutcome: 'unknown', errors: [message, `READ_BACK_FAILED: ${read.problem}`] },
+      extras,
+    );
+  }
+  const known = new Set(before);
+  return output(
+    run.frame,
+    {
+      writeOutcome: 'unknown',
+      readBack: { beforeCount: before.length, afterCount: read.ids.length },
+      errors: [message],
+    },
+    { ...extras, candidateIds: read.ids.filter((id) => !known.has(id)) },
+  );
+}
+
+/** A write that threw: refused before native, timed out, or failed after dispatch. */
+function writeThrown(
+  run: Run,
+  base: InventorySnapshot,
+  error: unknown,
+  path: string,
+): Promise<PlaceCbbOutput> {
+  const message = describeError(error, path);
+  if (refusedBeforeNative(error)) return Promise.resolve(refuse(run.frame, [message]));
+  if (isTimeout(error)) return writeTimedOut(run, base, message);
+  return probeAll(run, base, [message], false);
+}
+
+function planStep(run: Run): PlanStep {
+  const [step] = run.frame.plan;
+  if (!step) throw new Error('PLAN_MISSING: no native step was planned.');
+  return step;
+}
+
+/** Native true: candidates are the new ids in the post-write inventory, never deleted. */
+async function acknowledged(
+  run: Run,
+  base: InventorySnapshot,
+  label: string,
+  unowned: string,
+): Promise<PlaceCbbOutput> {
+  const after = await annotate([`${label} returned true.`], {}, () =>
+    readSnapshot(run, Object.keys(base.inventory)),
+  );
+  run.frame.warnings.push(...vanishedWarnings(base, after));
+  const readBack = inventoryEvidence(base, after);
+  const candidateIds = inventoryAdded(base.inventory, after.inventory);
+  if (candidateIds.length === 0) {
+    return output(run.frame, {
+      writeOutcome: 'unknown',
+      readBack,
+      errors: [
+        `NATIVE_TRUE_NO_NEW_PRIMITIVE: ${label} returned true but no new primitive id appeared.`,
+      ],
+    });
+  }
+  run.frame.warnings.push(unowned);
+  if (!snapshotComplete(base) || !snapshotComplete(after)) {
+    run.frame.warnings.push(
+      'INVENTORY_INCOMPLETE: some classes did not read back valid; candidateIds may be partial.',
+    );
+  }
+  return output(
+    run.frame,
+    { writeOutcome: 'applied', verified: false, readBack, errors: [] },
+    { candidateIds },
+  );
 }
 
 // ── schematic_symbol ────────────────────────────────────────────────────────
@@ -411,38 +692,83 @@ function checkSymbolState(input: PlaceCbbInput, state: Record<string, unknown>):
   return check;
 }
 
+interface Compensation {
+  rollback: RollbackStatus;
+  errors: string[];
+  unchanged: boolean;
+}
+
+const failedUndo = (errors: string[]): Compensation => ({
+  rollback: 'failed',
+  unchanged: false,
+  errors,
+});
+
 async function compensateSymbol(
   run: Run,
   before: readonly string[],
   id: string,
-): Promise<{ rollback: RollbackStatus; errors: string[]; unchanged: boolean }> {
+): Promise<Compensation> {
   try {
-    const reply = await callNative(run.ctx, `${SYMBOL_CLASS}.delete`, [[id]], run.opts);
+    const reply = await guardedCall(run, `${SYMBOL_CLASS}.delete`, [[id]], run.opts);
     if (reply !== true) {
-      return {
-        rollback: 'failed',
-        unchanged: false,
-        errors: [
-          `COMPENSATION_REJECTED: delete(${id}) returned ${JSON.stringify(reply) ?? 'undefined'}.`,
-        ],
-      };
+      return failedUndo([
+        `COMPENSATION_REJECTED: delete(${id}) returned ${JSON.stringify(reply) ?? 'undefined'}.`,
+      ]);
     }
   } catch (error) {
-    return {
-      rollback: 'failed',
-      unchanged: false,
-      errors: [describeError(error, 'compensating delete')],
-    };
+    return failedUndo([
+      isCbbTimeout(error) ? error.message : describeError(error, 'compensating delete'),
+    ]);
   }
-  const read = await tryReadIds(run, SYMBOL_CLASS);
-  if (read.ids && !read.ids.includes(id)) {
-    return { rollback: 'compensated', unchanged: delta(before, read.ids).unchanged, errors: [] };
+  let read: ClassRead;
+  try {
+    read = await readClass(run, SYMBOL_CLASS);
+  } catch (error) {
+    if (!isCbbTimeout(error)) throw error;
+    return failedUndo([`COMPENSATION_UNVERIFIED: ${error.message}`]);
   }
-  return {
-    rollback: 'failed',
-    unchanged: false,
-    errors: [`COMPENSATION_UNVERIFIED: ${read.error ?? `${id} is still listed.`}`],
-  };
+  if (!read.ok) return failedUndo([`COMPENSATION_UNVERIFIED: ${read.problem}`]);
+  if (read.ids.includes(id)) return failedUndo([`COMPENSATION_UNVERIFIED: ${id} is still listed.`]);
+  const unchanged = snapshotsUnchanged(
+    { inventory: { [SYMBOL_CLASS]: before }, gaps: [] },
+    { inventory: { [SYMBOL_CLASS]: read.ids }, gaps: [] },
+  );
+  return { rollback: 'compensated', unchanged, errors: [] };
+}
+
+/** get(id) read-back: a timeout throws (unknown); any other failure is unverified. */
+async function readSymbol(
+  run: Run,
+  id: string,
+): Promise<{ state?: Record<string, unknown>; error?: string }> {
+  try {
+    const state = nativeState(await guardedCall(run, `${SYMBOL_CLASS}.get`, [id], run.opts));
+    return state ? { state } : { error: `${id} did not read back.` };
+  } catch (error) {
+    if (isCbbTimeout(error)) throw error;
+    return { error: describeError(error, `${SYMBOL_CLASS}.get`) };
+  }
+}
+
+function identityText(identity: IdentityCheck): string {
+  return [...identity.contradictions, ...identity.unavailable].join('; ');
+}
+
+function symbolMatched(
+  run: Run,
+  id: string,
+  readBack: unknown,
+  identity: IdentityCheck,
+  check: SymbolCheck,
+): PlaceCbbOutput {
+  const unverified = [...identity.unavailable, ...check.unverified];
+  run.frame.warnings.push(...unverified.map((u) => `READ_BACK_UNVERIFIED: ${u}.`));
+  return output(
+    run.frame,
+    { writeOutcome: 'applied', verified: unverified.length === 0, readBack, errors: [] },
+    { primitiveId: id },
+  );
 }
 
 async function verifySymbol(
@@ -450,36 +776,61 @@ async function verifySymbol(
   before: readonly string[],
   id: string,
 ): Promise<PlaceCbbOutput> {
-  let state: Record<string, unknown> | undefined;
-  let readError: string | undefined;
-  try {
-    state = nativeState(await callNative(run.ctx, `${SYMBOL_CLASS}.get`, [id], run.opts));
-  } catch (error) {
-    readError = describeError(error, `${SYMBOL_CLASS}.get`);
-  }
-  if (!state) {
+  const extras: Extras = { primitiveId: id };
+  const read = await annotate([`createCbbSymbol returned fresh id ${id}.`], extras, () =>
+    readSymbol(run, id),
+  );
+  if (!read.state) {
     return output(
       run.frame,
       {
         writeOutcome: 'applied',
         verified: false,
         readBack: { primitiveId: id },
-        errors: [`READ_BACK_FAILED: ${readError ?? `${id} did not read back.`}`],
+        errors: [`READ_BACK_FAILED: ${read.error ?? `${id} did not read back.`}`],
       },
-      { primitiveId: id },
+      extras,
     );
   }
-  const check = checkSymbolState(run.frame.input, state);
-  const readBack = { primitiveId: id, state };
-  if (check.problems.length === 0) {
-    run.frame.warnings.push(...check.unverified.map((u) => `READ_BACK_UNVERIFIED: ${u}.`));
+  const { input } = run.frame;
+  const identity = checkCbbSymbolIdentity(read.state, {
+    primitiveId: id,
+    libraryUuid: input.libraryUuid,
+    cbbUuid: input.cbbUuid,
+    ...(run.frame.innerUuid !== undefined ? { symbolUuid: run.frame.innerUuid } : {}),
+  });
+  const check = checkSymbolState(input, read.state);
+  const readBack = { primitiveId: id, state: read.state };
+  if (identity.verdict === 'contradict') {
     return output(
       run.frame,
-      { writeOutcome: 'applied', verified: check.unverified.length === 0, readBack, errors: [] },
-      { primitiveId: id },
+      {
+        writeOutcome: 'unknown',
+        readBack,
+        errors: [
+          `READ_BACK_IDENTITY_MISMATCH: get(${id}) does not read back as this CBB symbol (${identityText(identity)}); nothing was deleted.`,
+        ],
+      },
+      extras,
     );
   }
-  // Compensate only by the exact fresh id this call returned.
+  if (check.problems.length === 0) return symbolMatched(run, id, readBack, identity, check);
+  const mismatch = `READ_BACK_MISMATCH: ${check.problems.join('; ')}.`;
+  if (identity.verdict !== 'match') {
+    return output(
+      run.frame,
+      {
+        writeOutcome: 'unknown',
+        readBack,
+        errors: [
+          mismatch,
+          `OWNERSHIP_UNPROVEN: ${identityText(identity)}; the symbol is not compensated.`,
+        ],
+      },
+      extras,
+    );
+  }
+  // Compensate only by the exact fresh id this call returned, read back as this CBB symbol.
   const undo = await compensateSymbol(run, before, id);
   return output(
     run.frame,
@@ -487,15 +838,15 @@ async function verifySymbol(
       writeOutcome: undo.rollback === 'compensated' && undo.unchanged ? 'not_applied' : 'unknown',
       rollback: undo.rollback,
       readBack,
-      errors: [`READ_BACK_MISMATCH: ${check.problems.join('; ')}.`, ...undo.errors],
+      errors: [mismatch, ...undo.errors],
     },
-    { primitiveId: id },
+    extras,
   );
 }
 
-async function applySymbol(run: Run, before: readonly string[]): Promise<PlaceCbbOutput> {
-  const [step] = run.frame.plan;
-  if (!step) throw new Error('PLAN_MISSING: no native step was planned.');
+async function applySymbol(run: Run, base: InventorySnapshot): Promise<PlaceCbbOutput> {
+  const step = planStep(run);
+  const before = base.inventory[SYMBOL_CLASS] ?? [];
   let reply: unknown;
   try {
     reply = await callNative(run.ctx, step.path, step.args, {
@@ -503,15 +854,15 @@ async function applySymbol(run: Run, before: readonly string[]): Promise<PlaceCb
       timeoutMs: SYMBOL_TIMEOUT_MS,
     });
   } catch (error) {
-    const message = describeError(error, step.path);
-    return thrownWrite(run, error, step.path, () =>
-      probeSingle(run, SYMBOL_CLASS, before, message, false),
-    );
+    return writeThrown(run, base, error, step.path);
+  }
+  if (structuredTimeout(reply)) {
+    return writeTimedOut(run, base, `BRIDGE_TIMEOUT: ${step.path} returned ${PERSIST_TIMEOUT}.`);
   }
   const id = nativePrimitiveId(reply);
   if (id === undefined) {
     const message = `NATIVE_UNDEFINED: ${step.path} returned no primitive; a native undefined is never success.`;
-    return probeSingle(run, SYMBOL_CLASS, before, message, true);
+    return probeAll(run, base, [message], true);
   }
   if (before.includes(id)) {
     return output(run.frame, {
@@ -527,83 +878,10 @@ async function applySymbol(run: Run, before: readonly string[]): Promise<PlaceCb
 
 // ── schematic_circuit ───────────────────────────────────────────────────────
 
-interface InventoryRead {
-  inventory: ClassInventory;
-  unavailable: string[];
-}
-
-/** Baseline: a class whose getter is missing in this runtime is skipped (its ids stay unmapped). */
-async function readClassBaseline(run: Run, classes: readonly string[]): Promise<InventoryRead> {
-  const result: InventoryRead = { inventory: {}, unavailable: [] };
-  for (const cls of classes) {
-    try {
-      result.inventory[cls] = await readIds(run, cls);
-    } catch (error) {
-      if (!isNativeUnavailable(error)) throw error;
-      result.unavailable.push(cls);
-    }
-  }
-  return result;
-}
-
-async function readCircuitAfter(run: Run, classes: readonly string[]): Promise<ClassInventory> {
-  const inventory: ClassInventory = {};
-  for (const cls of classes) inventory[cls] = await readIds(run, cls);
-  return inventory;
-}
-
-async function tryReadCircuitAfter(
-  run: Run,
-  classes: readonly string[],
-): Promise<{ inventory?: ClassInventory; error?: string }> {
-  try {
-    return { inventory: await readCircuitAfter(run, classes) };
-  } catch (error) {
-    return { error: describeError(error, 'schematic inventory read-back') };
-  }
-}
-
-interface CircuitPlacement {
-  primitiveIds: string[];
-  groupId: string;
-  groupName?: string;
-  moduleName?: string;
-  cbbUuid?: string;
-  landingLibraryUuid?: string;
-}
-
 type CircuitReply =
   | { kind: 'placed'; placement: CircuitPlacement }
   | { kind: 'error'; code: string; message: string }
   | { kind: 'invalid' };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function optionalText(record: Record<string, unknown>, key: string): Record<string, string> {
-  const value = record[key];
-  return typeof value === 'string' && value !== '' ? { [key]: value } : {};
-}
-
-function placementOf(value: unknown): CircuitPlacement | undefined {
-  if (!isRecord(value)) return undefined;
-  const ids = value.primitiveIds;
-  const valid =
-    Array.isArray(ids) &&
-    ids.length > 0 &&
-    ids.every((id) => typeof id === 'string' && id.trim() !== '') &&
-    new Set(ids).size === ids.length;
-  if (!valid || typeof value.groupId !== 'string' || value.groupId.trim() === '') return undefined;
-  return {
-    primitiveIds: ids as string[],
-    groupId: value.groupId,
-    ...optionalText(value, 'groupName'),
-    ...optionalText(value, 'moduleName'),
-    ...optionalText(value, 'cbbUuid'),
-    ...optionalText(value, 'landingLibraryUuid'),
-  };
-}
 
 function parseCircuitReply(reply: unknown): CircuitReply {
   if (!isRecord(reply)) return { kind: 'invalid' };
@@ -613,93 +891,69 @@ function parseCircuitReply(reply: unknown): CircuitReply {
       return { kind: 'error', code, message: typeof message === 'string' ? message : '' };
     }
   }
-  const placement = reply.placed === true ? placementOf(reply.value) : undefined;
+  const placement = reply.placed === true ? parseCircuitPlacement(reply.value) : undefined;
   return placement ? { kind: 'placed', placement } : { kind: 'invalid' };
 }
 
-/** One full inventory pass after an unacknowledged or rejected circuit placement. */
-async function probeCircuit(
-  run: Run,
-  base: InventoryRead,
-  errors: string[],
-  mayClaimNotApplied: boolean,
-  extras: Extras = {},
-): Promise<PlaceCbbOutput> {
-  const after = await tryReadCircuitAfter(run, Object.keys(base.inventory));
-  if (!after.inventory) {
-    return output(
-      run.frame,
-      {
-        writeOutcome: 'unknown',
-        errors: [...errors, after.error ?? 'READ_BACK_FAILED: inventory unreadable.'],
-      },
-      extras,
-    );
-  }
-  const unchanged = inventoriesEqual(base.inventory, after.inventory);
-  return output(
-    run.frame,
-    { writeOutcome: mayClaimNotApplied && unchanged ? 'not_applied' : 'unknown', errors },
-    { ...extras, candidateIds: inventoryAdded(base.inventory, after.inventory) },
-  );
-}
-
-function circuitThrown(run: Run, base: InventoryRead, error: unknown): Promise<PlaceCbbOutput> {
-  const message = describeError(error, CIRCUIT_METHOD);
+function circuitThrown(run: Run, base: InventorySnapshot, error: unknown): Promise<PlaceCbbOutput> {
   const code = bridgeErrorCode(error);
-  if (refusedBeforeNative(error) || (code !== undefined && CIRCUIT_PRE_WRITE_CODES.has(code))) {
-    return Promise.resolve(refuse(run.frame, [message]));
+  if (code !== undefined && CIRCUIT_PRE_WRITE_CODES.has(code)) {
+    return Promise.resolve(refuse(run.frame, [describeError(error, CIRCUIT_METHOD)]));
   }
-  // A timeout gets at most one single-call read: the component list.
-  if (isBridgeTimeout(error)) {
-    return probeSingle(run, SYMBOL_CLASS, base.inventory[SYMBOL_CLASS] ?? [], message, false);
-  }
-  return probeCircuit(run, base, [message], false);
+  return writeThrown(run, base, error, CIRCUIT_METHOD);
 }
 
 function circuitSourceError(
   run: Run,
-  base: InventoryRead,
+  base: InventorySnapshot,
   reply: Extract<CircuitReply, { kind: 'error' }>,
 ): Promise<PlaceCbbOutput> {
   const { kind, meaning } = classifySourceError(reply.code);
   const sourceError = { code: reply.code, message: reply.message, meaning };
   const text = `SOURCE_${reply.code}: ${meaning}. ${reply.message}`.trim();
-  return probeCircuit(run, base, [text], kind === 'rejected', { sourceError });
+  // A persistence timeout is as ambiguous as a bridge timeout: one diagnostic read only.
+  if (reply.code === PERSIST_TIMEOUT) return writeTimedOut(run, base, text, { sourceError });
+  return probeAll(run, base, [text], kind === 'rejected', { sourceError });
 }
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 async function settleCircuit(
   run: Run,
-  base: InventoryRead,
+  base: InventorySnapshot,
   ids: readonly string[],
-): Promise<{ inventory?: ClassInventory; error?: string }> {
-  let last: { inventory?: ClassInventory; error?: string } = {};
+): Promise<InventorySnapshot> {
+  let last: InventorySnapshot = { inventory: {}, gaps: ['inventory not read'] };
   for (let attempt = 0; attempt < circuitSettle.reads; attempt += 1) {
     if (attempt > 0) await sleep(circuitSettle.delayMs);
-    last = await tryReadCircuitAfter(run, Object.keys(base.inventory));
-    if (!last.inventory) return last;
+    last = await readSnapshot(run, Object.keys(base.inventory));
     if (checkReturnedIds(ids, base.inventory, last.inventory).unmapped.length === 0) return last;
   }
   return last;
 }
 
-async function deleteMapped(
-  run: Run,
-  mapped: Record<string, string[]>,
-): Promise<{ failed: string[]; errors: string[] }> {
-  const result = { failed: [] as string[], errors: [] as string[] };
+interface Deleted {
+  failed: string[];
+  done: number;
+  errors: string[];
+  timeout?: CbbTimeoutError;
+}
+
+/** Delete class by class; the first timeout stops every further call. */
+async function deleteMapped(run: Run, mapped: Record<string, string[]>): Promise<Deleted> {
+  const result: Deleted = { failed: [], done: 0, errors: [] };
   for (const [cls, ids] of Object.entries(mapped)) {
     try {
-      const reply = await callNative(run.ctx, `${cls}.delete`, [ids], run.opts);
-      if (reply !== true) {
+      const reply = await guardedCall(run, `${cls}.delete`, [ids], run.opts);
+      if (reply === true) result.done += 1;
+      else {
         result.failed.push(cls);
         result.errors.push(
           `COMPENSATION_REJECTED: ${cls}.delete returned ${JSON.stringify(reply) ?? 'undefined'}.`,
         );
       }
     } catch (error) {
+      if (isCbbTimeout(error)) return { ...result, timeout: error };
       result.failed.push(cls);
       result.errors.push(describeError(error, `${cls}.delete`));
     }
@@ -707,84 +961,152 @@ async function deleteMapped(
   return result;
 }
 
+function partialOrFailed(deleted: Deleted): RollbackStatus {
+  return deleted.done > 0 ? 'partial' : 'failed';
+}
+
 async function compensateCircuit(
   run: Run,
-  base: InventoryRead,
+  base: InventorySnapshot,
   mapped: Record<string, string[]>,
   reason: string,
   extras: Extras,
 ): Promise<PlaceCbbOutput> {
-  const deleted = await deleteMapped(run, mapped);
-  const after = await tryReadCircuitAfter(run, Object.keys(base.inventory));
-  const owned = Object.values(mapped).flat();
-  const gone =
-    after.inventory !== undefined &&
-    checkReturnedIds(owned, base.inventory, after.inventory).unmapped.length === owned.length;
-  let rollback: RollbackStatus = 'failed';
-  if (gone) rollback = 'compensated';
-  else if (deleted.failed.length < Object.keys(mapped).length) rollback = 'partial';
-  const unchanged =
-    after.inventory !== undefined && inventoriesEqual(base.inventory, after.inventory);
-  return output(
-    run.frame,
-    {
-      writeOutcome: gone && unchanged ? 'not_applied' : 'unknown',
-      rollback,
-      errors: [reason, ...deleted.errors, ...(after.error ? [after.error] : [])],
-    },
-    extras,
-  );
-}
-
-async function verifyCircuit(
-  run: Run,
-  base: InventoryRead,
-  placement: CircuitPlacement,
-): Promise<PlaceCbbOutput> {
-  const extras: Extras = { placement };
-  const after = await settleCircuit(run, base, placement.primitiveIds);
-  if (!after.inventory) {
-    return output(
-      run.frame,
-      {
-        writeOutcome: 'applied',
-        verified: false,
-        errors: [`READ_BACK_FAILED: ${after.error ?? 'inventory unreadable.'}`],
-      },
-      extras,
-    );
-  }
-  const check = checkReturnedIds(placement.primitiveIds, base.inventory, after.inventory);
-  const readBack = { mapped: check.mapped, unmapped: check.unmapped, stale: check.stale };
-  if (check.stale.length === 0 && check.unmapped.length === 0) {
-    return output(
-      run.frame,
-      { writeOutcome: 'applied', verified: true, readBack, errors: [] },
-      extras,
-    );
-  }
-  if (check.unmapped.length > 0) {
-    const unavailable =
-      base.unavailable.length > 0 ? ` Unreadable classes: ${base.unavailable.join(', ')}.` : '';
+  const blocked = Object.keys(mapped).filter((cls) => !SCHEMATIC_DELETABLE.has(cls));
+  if (blocked.length > 0) {
     return output(
       run.frame,
       {
         writeOutcome: 'unknown',
-        readBack,
+        rollback: 'failed',
         errors: [
-          `RETURNED_IDS_UNREADABLE: ${check.unmapped.join(', ')} do not read back on the pinned page, so their primitive types cannot be mapped; nothing was deleted.${unavailable}`,
+          reason,
+          `COMPENSATION_UNAVAILABLE: ${blocked.join(', ')} have no public delete; nothing was deleted.`,
         ],
       },
       extras,
     );
   }
-  const reason = `RETURNED_ID_NOT_FRESH: ${check.stale.join(', ')} existed before the placement; only the fresh returned ids are deleted.`;
-  return compensateCircuit(run, base, check.mapped, reason, extras);
+  const deleted = await deleteMapped(run, mapped);
+  if (deleted.timeout) {
+    return output(
+      run.frame,
+      {
+        writeOutcome: 'unknown',
+        rollback: partialOrFailed(deleted),
+        errors: [reason, ...deleted.errors, deleted.timeout.message],
+      },
+      extras,
+    );
+  }
+  let after: InventorySnapshot;
+  try {
+    after = await readSnapshot(run, Object.keys(base.inventory));
+  } catch (error) {
+    if (!isCbbTimeout(error)) throw error;
+    return output(
+      run.frame,
+      {
+        writeOutcome: 'unknown',
+        rollback: partialOrFailed(deleted),
+        errors: [reason, ...deleted.errors, error.message],
+      },
+      extras,
+    );
+  }
+  const owned = Object.values(mapped).flat();
+  const gone =
+    checkReturnedIds(owned, base.inventory, after.inventory).unmapped.length === owned.length;
+  // Absence is proven only by a class that read back after the deletes.
+  const allRead = Object.keys(mapped).every((cls) => after.inventory[cls] !== undefined);
+  let rollback: RollbackStatus = partialOrFailed(deleted);
+  if (gone && allRead && deleted.failed.length === 0) rollback = 'compensated';
+  return output(
+    run.frame,
+    {
+      writeOutcome:
+        rollback === 'compensated' && snapshotsUnchanged(base, after) ? 'not_applied' : 'unknown',
+      rollback,
+      readBack: inventoryEvidence(base, after),
+      errors: [
+        reason,
+        ...deleted.errors,
+        ...after.gaps.map((gap) => `READ_BACK_INCOMPLETE: ${gap}`),
+      ],
+    },
+    extras,
+  );
+}
+
+/** The pinned project the source API must land the module in (d.ts: landing = project). */
+function landingCheck(
+  run: Run,
+  placement: CircuitPlacement,
+): { problem?: string; warning?: string } {
+  if (run.project === undefined) {
+    return {
+      warning: `LANDING_LIBRARY_UNCHECKED: no pinned project is known, so landingLibraryUuid ${placement.landingLibraryUuid} was not compared.`,
+    };
+  }
+  return placement.landingLibraryUuid === run.project
+    ? {}
+    : {
+        problem: `LANDING_LIBRARY_MISMATCH: the module landed in ${placement.landingLibraryUuid}, not the pinned project ${run.project}; nothing was deleted.`,
+      };
+}
+
+const GROUP_UNVERIFIED =
+  'GROUP_UNVERIFIED: no native API reads reuse-block groups, so groupId and groupName are native-reported only.';
+
+async function verifyCircuit(
+  run: Run,
+  base: InventorySnapshot,
+  placement: CircuitPlacement,
+): Promise<PlaceCbbOutput> {
+  const extras: Extras = { placement };
+  const after = await annotate(
+    [`${CIRCUIT_METHOD} returned ${placement.primitiveIds.length} primitive ids.`],
+    extras,
+    () => settleCircuit(run, base, placement.primitiveIds),
+  );
+  const check = checkReturnedIds(placement.primitiveIds, base.inventory, after.inventory);
+  const landing = landingCheck(run, placement);
+  const readBack = {
+    mapped: check.mapped,
+    unmapped: check.unmapped,
+    stale: check.stale,
+    groupVerified: false,
+    ...inventoryEvidence(base, after),
+  };
+  const unknown = (errors: string[]) =>
+    output(run.frame, { writeOutcome: 'unknown', readBack, errors }, extras);
+  if (landing.problem) return unknown([landing.problem]);
+  if (check.unmapped.length > 0) {
+    const gaps = [...base.gaps, ...after.gaps];
+    const detail = gaps.length > 0 ? ` Unreadable: ${gaps.join(' ')}` : '';
+    return unknown([
+      `RETURNED_IDS_UNREADABLE: ${check.unmapped.join(', ')} do not read back on the pinned page with a baseline, so they cannot be mapped; nothing was deleted.${detail}`,
+    ]);
+  }
+  if (check.stale.length > 0) {
+    const reason = `RETURNED_ID_NOT_FRESH: ${check.stale.join(', ')} existed before the placement; only the fresh returned ids are deleted.`;
+    return compensateCircuit(run, base, check.mapped, reason, extras);
+  }
+  run.frame.warnings.push(GROUP_UNVERIFIED, ...(landing.warning ? [landing.warning] : []));
+  return output(
+    run.frame,
+    {
+      writeOutcome: 'applied',
+      verified: false,
+      readBack: { ...readBack, idsVerified: true },
+      errors: [],
+    },
+    extras,
+  );
 }
 
 function circuitParams(run: Run): Record<string, unknown> {
   const { input } = run.frame;
-  const project = input.expectedProjectUuid ?? run.pin.projectUuid;
   return withPinnedTarget(
     {
       cbbUuid: input.cbbUuid,
@@ -792,13 +1114,13 @@ function circuitParams(run: Run): Record<string, unknown> {
       x: input.x,
       y: input.y,
       nameConflict: input.nameConflict ?? 'reject',
-      ...(project !== undefined ? { expectedProjectUuid: project } : {}),
+      ...(run.project !== undefined ? { expectedProjectUuid: run.project } : {}),
     },
     run.pin,
   );
 }
 
-async function applyCircuit(run: Run, base: InventoryRead): Promise<PlaceCbbOutput> {
+async function applyCircuit(run: Run, base: InventorySnapshot): Promise<PlaceCbbOutput> {
   let reply: unknown;
   try {
     reply = await run.ctx.bridge.call(CIRCUIT_METHOD, circuitParams(run), {
@@ -810,17 +1132,17 @@ async function applyCircuit(run: Run, base: InventoryRead): Promise<PlaceCbbOutp
   const parsed = parseCircuitReply(reply);
   if (parsed.kind === 'error') return circuitSourceError(run, base, parsed);
   if (parsed.kind === 'invalid') {
-    const message = `NATIVE_RESULT_INVALID: ${CIRCUIT_METHOD} returned no usable ids or group; the outcome is unknown.`;
-    return probeCircuit(run, base, [message], false);
+    const message = `NATIVE_RESULT_INVALID: ${CIRCUIT_METHOD} returned no complete circuit result; the outcome is unknown.`;
+    return probeAll(run, base, [message], false);
   }
   return verifyCircuit(run, base, parsed.placement);
 }
 
 // ── schematic_page ──────────────────────────────────────────────────────────
 
-function pageArgs(input: PlaceCbbInput, inner: string | undefined): unknown[] {
-  // reimportWhenNameRepeated defaults to true natively and can re-import over the project's
-  // existing module copy: always false.
+/** Page and PCB refs; reimportWhenNameRepeated defaults to true natively and can re-import
+ * over the project's existing module copy: always false. */
+function moduleArgs(input: PlaceCbbInput, inner: string | undefined): unknown[] {
   return [
     { libraryUuid: input.libraryUuid, cbbUuid: input.cbbUuid, uuid: inner ?? '' },
     input.x,
@@ -832,43 +1154,8 @@ function pageArgs(input: PlaceCbbInput, inner: string | undefined): unknown[] {
 const PAGE_UNOWNED =
   'OWNERSHIP_UNPROVEN: placeCbbSchematicPage returns only a boolean; candidateIds are new ids seen on the pinned page after the call, not proven to be this placement, and are never deleted.';
 
-async function acknowledgedPage(run: Run, base: InventoryRead): Promise<PlaceCbbOutput> {
-  const after = await tryReadCircuitAfter(run, Object.keys(base.inventory));
-  if (!after.inventory) {
-    return output(run.frame, {
-      writeOutcome: 'unknown',
-      errors: [
-        `INVENTORY_UNREADABLE: ${after.error ?? 'inventory unreadable.'} placeCbbSchematicPage returned true.`,
-      ],
-    });
-  }
-  const byClass = inventoryAddedByClass(base.inventory, after.inventory);
-  const candidateIds = inventoryAdded(base.inventory, after.inventory);
-  if (candidateIds.length === 0) {
-    return output(run.frame, {
-      writeOutcome: 'unknown',
-      readBack: { candidatesByClass: byClass },
-      errors: [
-        'NATIVE_TRUE_NO_NEW_PRIMITIVE: placeCbbSchematicPage returned true but no new primitive id appeared.',
-      ],
-    });
-  }
-  run.frame.warnings.push(PAGE_UNOWNED);
-  return output(
-    run.frame,
-    {
-      writeOutcome: 'applied',
-      verified: false,
-      readBack: { candidatesByClass: byClass },
-      errors: [],
-    },
-    { candidateIds },
-  );
-}
-
-async function applyPage(run: Run, base: InventoryRead): Promise<PlaceCbbOutput> {
-  const [step] = run.frame.plan;
-  if (!step) throw new Error('PLAN_MISSING: no native step was planned.');
+async function applyPage(run: Run, base: InventorySnapshot): Promise<PlaceCbbOutput> {
+  const step = planStep(run);
   let reply: unknown;
   try {
     reply = await callNative(run.ctx, step.path, step.args, {
@@ -876,40 +1163,40 @@ async function applyPage(run: Run, base: InventoryRead): Promise<PlaceCbbOutput>
       timeoutMs: PAGE_TIMEOUT_MS,
     });
   } catch (error) {
-    const message = describeError(error, step.path);
-    if (refusedBeforeNative(error)) return refuse(run.frame, [message]);
-    // A timeout gets at most one single-call read: the component list.
-    if (isBridgeTimeout(error)) {
-      return probeSingle(run, SYMBOL_CLASS, base.inventory[SYMBOL_CLASS] ?? [], message, false);
-    }
-    return probeCircuit(run, base, [message], false);
+    return writeThrown(run, base, error, step.path);
+  }
+  if (structuredTimeout(reply)) {
+    return writeTimedOut(run, base, `BRIDGE_TIMEOUT: ${step.path} returned ${PERSIST_TIMEOUT}.`);
   }
   if (reply !== true) {
     const message = `NATIVE_REJECTED: ${step.path} returned ${JSON.stringify(reply) ?? 'undefined'}.`;
-    return probeCircuit(run, base, [message], true);
+    return probeAll(run, base, [message], true);
   }
-  return acknowledgedPage(run, base);
+  return acknowledged(run, base, 'placeCbbSchematicPage', PAGE_UNOWNED);
 }
 
 // ── pcb ─────────────────────────────────────────────────────────────────────
 
-function pcbArgs(input: PlaceCbbInput, inner: string | undefined): unknown[] {
-  // reimportWhenNameRepeated defaults to true natively and can re-import over the project's
-  // existing module copy: always false.
-  return [
-    { libraryUuid: input.libraryUuid, cbbUuid: input.cbbUuid, uuid: inner ?? '' },
-    input.x,
-    input.y,
-    { reimportWhenNameRepeated: false },
-  ];
+const PCB_UNOWNED =
+  'OWNERSHIP_UNPROVEN: placeCbbPcb returns only a boolean; candidateIds are new ids seen on the PCB after the call, not proven to be this placement, and are never deleted.';
+
+/** Inside the command group: a timeout or a lost target throws so the group settles it. */
+function pcbThrownInGroup(
+  run: Run,
+  base: InventorySnapshot,
+  error: unknown,
+  path: string,
+): Promise<PlaceCbbOutput> {
+  if (isTimeout(error)) throw new CbbTimeoutError(path, error);
+  if (stopsReads(error)) throw error;
+  if (refusedBeforeNative(error)) {
+    return Promise.resolve(refuse(run.frame, [describeError(error, path)]));
+  }
+  return probeAll(run, base, [describeError(error, path)], false);
 }
 
-const PCB_UNOWNED =
-  'OWNERSHIP_UNPROVEN: placeCbbPcb returns only a boolean; candidateIds are new component ids seen after the call, not proven to be this placement, and are never deleted.';
-
-async function applyPcb(run: Run, before: readonly string[]): Promise<PlaceCbbOutput> {
-  const [step] = run.frame.plan;
-  if (!step) throw new Error('PLAN_MISSING: no native step was planned.');
+async function placePcbInGroup(run: Run, base: InventorySnapshot): Promise<PlaceCbbOutput> {
+  const step = planStep(run);
   let reply: unknown;
   try {
     reply = await callNative(run.ctx, step.path, step.args, {
@@ -917,128 +1204,164 @@ async function applyPcb(run: Run, before: readonly string[]): Promise<PlaceCbbOu
       timeoutMs: PCB_TIMEOUT_MS,
     });
   } catch (error) {
-    const message = describeError(error, step.path);
-    return thrownWrite(run, error, step.path, () =>
-      probeSingle(run, PCB_CLASS, before, message, false),
-    );
+    return pcbThrownInGroup(run, base, error, step.path);
+  }
+  if (structuredTimeout(reply)) {
+    throw new CbbTimeoutError(`${step.path} (native ${PERSIST_TIMEOUT})`, reply);
   }
   if (reply !== true) {
     const message = `NATIVE_REJECTED: ${step.path} returned ${JSON.stringify(reply) ?? 'undefined'}.`;
-    return probeSingle(run, PCB_CLASS, before, message, true);
+    return probeAll(run, base, [message], true);
   }
-  const read = await tryReadIds(run, PCB_CLASS);
-  if (!read.ids) {
-    return output(run.frame, {
-      writeOutcome: 'unknown',
-      errors: [
-        `INVENTORY_UNREADABLE: ${read.error ?? 'inventory unreadable.'} placeCbbPcb returned true.`,
-      ],
-    });
+  return acknowledged(run, base, 'placeCbbPcb', PCB_UNOWNED);
+}
+
+function groupInfo(run: Pick<PcbCommandGroupRun<unknown>, 'mechanism' | 'groupId'>) {
+  return {
+    mechanism: run.mechanism,
+    ...(run.groupId !== undefined ? { groupId: run.groupId } : {}),
+  };
+}
+
+/** Map an error out of runInPcbCommandGroup to an honest result (no further native call). */
+function pcbGroupFailure(run: Run, error: unknown): PlaceCbbOutput {
+  if (isPcbCommandGroupError(error)) {
+    const cause = error.cause;
+    const errors = [
+      ...(isCbbTimeout(cause) ? [...cause.context, cause.message] : []),
+      `${error.code}: ${error.message}`,
+    ];
+    const extras: Extras = { commandGroup: groupInfo(error) };
+    if (error.writeOutcome === 'not_attempted') {
+      return output(
+        run.frame,
+        { writeOutcome: 'not_attempted', errors },
+        { ...extras, problems: errors },
+      );
+    }
+    return output(
+      run.frame,
+      {
+        writeOutcome: 'unknown',
+        ...(error.rollback !== 'not_needed' ? { rollback: error.rollback } : {}),
+        errors,
+      },
+      extras,
+    );
   }
-  const d = delta(before, read.ids);
-  run.frame.warnings.push(...baselineWarnings(d));
-  if (d.candidates.length === 0) {
-    return output(run.frame, {
-      writeOutcome: 'unknown',
-      readBack: { beforeCount: before.length, afterCount: read.ids.length },
-      errors: [
-        'NATIVE_TRUE_NO_NEW_COMPONENT: placeCbbPcb returned true but no new component id appeared.',
-      ],
-    });
+  if (isCbbTimeout(error)) return timeoutOutput(run.frame, error);
+  if (refusedBeforeNative(error)) return refuse(run.frame, [describeError(error, 'placeCbbPcb')]);
+  return output(run.frame, {
+    writeOutcome: 'unknown',
+    errors: [describeError(error, 'PCB CBB placement')],
+  });
+}
+
+/**
+ * Run the placement through the shared PCB writer admission: it reserves the writer (joins
+ * an open external group or begins its own), and marks the group dangling on a timeout.
+ */
+async function applyPcb(run: Run, base: InventorySnapshot): Promise<PlaceCbbOutput> {
+  let grouped: PcbCommandGroupRun<PlaceCbbOutput>;
+  try {
+    grouped = await runInPcbCommandGroup(
+      run.ctx,
+      PCB_GROUP_NAME,
+      {
+        pcbUuid: run.pin.uuid,
+        ...(run.project !== undefined ? { expectedProjectUuid: run.project } : {}),
+        timeoutMs: READ_TIMEOUT_MS,
+      },
+      () => placePcbInGroup(run, base),
+    );
+  } catch (error) {
+    return pcbGroupFailure(run, error);
   }
-  run.frame.warnings.push(PCB_UNOWNED);
-  return output(
-    run.frame,
-    {
-      writeOutcome: 'applied',
-      verified: false,
-      readBack: { beforeCount: before.length, afterCount: read.ids.length },
-      errors: [],
-    },
-    { candidateIds: d.candidates },
-  );
+  return { ...grouped.result, commandGroup: groupInfo(grouped) };
 }
 
 // ── dispatch ────────────────────────────────────────────────────────────────
 
-interface TargetSpec<B> {
+interface TargetSpec {
   kind: 'schematic' | 'pcb';
+  classes: readonly string[];
+  /** Freshness of a returned id needs the whole baseline class list. */
+  requireCompleteBaseline?: boolean;
   plan: (input: PlaceCbbInput, inner: string | undefined) => PlanStep;
   preflight?: (run: Run) => string[];
-  baseline: (run: Run) => Promise<B>;
-  summary: (baseline: B) => unknown;
-  apply: (run: Run, baseline: B) => Promise<PlaceCbbOutput>;
+  apply: (run: Run, baseline: InventorySnapshot) => Promise<PlaceCbbOutput>;
 }
 
-function inventorySummary(base: InventoryRead): unknown {
+function inventorySummary(base: InventorySnapshot): unknown {
   return {
     counts: Object.fromEntries(
       Object.entries(base.inventory).map(([cls, ids]) => [cls, ids.length]),
     ),
-    ...(base.unavailable.length > 0 ? { unavailableClasses: base.unavailable } : {}),
+    complete: snapshotComplete(base),
+    ...(base.gaps.length > 0 ? { gaps: base.gaps } : {}),
   };
 }
 
-const SYMBOL_SPEC: TargetSpec<string[]> = {
-  kind: 'schematic',
-  plan: (input, inner) => ({
-    path: `${SYMBOL_CLASS}.createCbbSymbol`,
-    args: symbolArgs(input, inner),
-  }),
-  baseline: (run) => readIds(run, SYMBOL_CLASS),
-  summary: (ids) => ({ componentCount: ids.length }),
-  apply: applySymbol,
-};
+/** Refuse cleanly while the tracked group on the PCB is in any non-open state. */
+function pcbGroupPreflight(run: Run): string[] {
+  const group = getOpenGroup(run.pin.uuid);
+  if (group?.state === 'dangling') {
+    return [
+      'COMMAND_GROUP_DANGLING: a command group on this PCB is in an unknown state; resolve it with easyeda_pcb_command_group first.',
+    ];
+  }
+  if (group?.closing !== undefined || isBeginInFlight(group)) {
+    return [
+      'COMMAND_GROUP_BUSY: a command group on this PCB is closing or still beginning; retry after it settles.',
+    ];
+  }
+  return [];
+}
 
-const CIRCUIT_SPEC: TargetSpec<InventoryRead> = {
-  kind: 'schematic',
-  plan: (input) => ({
-    path: CIRCUIT_METHOD,
-    args: [
-      {
-        cbbUuid: input.cbbUuid,
-        libraryUuid: input.libraryUuid,
-        x: input.x,
-        y: input.y,
-        nameConflict: input.nameConflict ?? 'reject',
-      },
-    ],
-  }),
-  baseline: (run) => readClassBaseline(run, CIRCUIT_CLASSES),
-  summary: inventorySummary,
-  apply: applyCircuit,
-};
-
-const PAGE_SPEC: TargetSpec<InventoryRead> = {
-  kind: 'schematic',
-  plan: (input, inner) => ({
-    path: `${SYMBOL_CLASS}.placeCbbSchematicPage`,
-    args: pageArgs(input, inner),
-  }),
-  baseline: (run) => readClassBaseline(run, PAGE_CLASSES),
-  summary: inventorySummary,
-  apply: applyPage,
-};
-
-const PCB_SPEC: TargetSpec<string[]> = {
-  kind: 'pcb',
-  plan: (input, inner) => ({ path: `${PCB_CLASS}.placeCbbPcb`, args: pcbArgs(input, inner) }),
-  preflight: (run) =>
-    getOpenGroup(run.pin.uuid)?.state === 'dangling'
-      ? [
-          'COMMAND_GROUP_DANGLING: a command group on this PCB is in an unknown state; resolve it with easyeda_pcb_command_group first.',
-        ]
-      : [],
-  baseline: (run) => readIds(run, PCB_CLASS),
-  summary: (ids) => ({ componentCount: ids.length }),
-  apply: applyPcb,
-};
-
-const SPECS: Record<CbbTarget, TargetSpec<never>> = {
-  schematic_symbol: SYMBOL_SPEC as unknown as TargetSpec<never>,
-  schematic_page: PAGE_SPEC as unknown as TargetSpec<never>,
-  schematic_circuit: CIRCUIT_SPEC as unknown as TargetSpec<never>,
-  pcb: PCB_SPEC as unknown as TargetSpec<never>,
+const SPECS: Record<CbbTarget, TargetSpec> = {
+  schematic_symbol: {
+    kind: 'schematic',
+    classes: [SYMBOL_CLASS],
+    requireCompleteBaseline: true,
+    plan: (input, inner) => ({
+      path: `${SYMBOL_CLASS}.createCbbSymbol`,
+      args: symbolArgs(input, inner),
+    }),
+    apply: applySymbol,
+  },
+  schematic_page: {
+    kind: 'schematic',
+    classes: SCHEMATIC_CLASSES,
+    plan: (input, inner) => ({
+      path: `${SYMBOL_CLASS}.placeCbbSchematicPage`,
+      args: moduleArgs(input, inner),
+    }),
+    apply: applyPage,
+  },
+  schematic_circuit: {
+    kind: 'schematic',
+    classes: SCHEMATIC_CLASSES,
+    plan: (input) => ({
+      path: CIRCUIT_METHOD,
+      args: [
+        {
+          cbbUuid: input.cbbUuid,
+          libraryUuid: input.libraryUuid,
+          x: input.x,
+          y: input.y,
+          nameConflict: input.nameConflict ?? 'reject',
+        },
+      ],
+    }),
+    apply: applyCircuit,
+  },
+  pcb: {
+    kind: 'pcb',
+    classes: PCB_CLASSES,
+    plan: (input, inner) => ({ path: `${PCB_CLASS}.placeCbbPcb`, args: moduleArgs(input, inner) }),
+    preflight: pcbGroupPreflight,
+    apply: applyPcb,
+  },
 };
 
 async function pin(
@@ -1058,68 +1381,123 @@ async function pin(
     pinned,
     project !== undefined ? { expectedProjectUuid: project } : {},
   );
-  return { ctx, frame, pin: pinned, opts };
+  return { ctx, frame, pin: pinned, opts, ...(project !== undefined ? { project } : {}) };
+}
+
+function isRun(value: Run | PlaceCbbOutput): value is Run {
+  return 'pin' in value && 'opts' in value;
+}
+
+/** Baseline inventory, read after the pin. A timeout or a lost target refuses the write. */
+async function readBaseline(
+  run: Run,
+  spec: TargetSpec,
+): Promise<InventorySnapshot | PlaceCbbOutput> {
+  let base: InventorySnapshot;
+  try {
+    base = await readSnapshot(run, spec.classes);
+  } catch (error) {
+    const text = isCbbTimeout(error) ? error.message : describeError(error, 'baseline inventory');
+    return refuse(run.frame, [`PRE_STATE_UNREADABLE: ${text} No write attempted.`]);
+  }
+  const lost = base.stopped === true || Object.keys(base.inventory).length === 0;
+  if (base.gaps.length > 0 && (spec.requireCompleteBaseline || lost)) {
+    return refuse(run.frame, [`PRE_STATE_UNREADABLE: ${base.gaps.join(' ')} No write attempted.`]);
+  }
+  if (base.gaps.length > 0) {
+    run.frame.warnings.push(
+      `INVENTORY_INCOMPLETE: ${base.gaps.join(' ')} not_applied cannot be proven for this placement.`,
+    );
+  }
+  return base;
+}
+
+async function applyOrPreview(
+  run: Run,
+  spec: TargetSpec,
+  base: InventorySnapshot,
+): Promise<PlaceCbbOutput> {
+  if (run.frame.input.mode === 'preview') {
+    return output(run.frame, {
+      writeOutcome: 'not_attempted',
+      readBack: { before: inventorySummary(base) },
+      errors: [],
+    });
+  }
+  try {
+    return await spec.apply(run, base);
+  } catch (error) {
+    if (isCbbTimeout(error)) return timeoutOutput(run.frame, error);
+    throw error;
+  }
 }
 
 async function runPlaceCbb(ctx: ToolContext, input: PlaceCbbInput): Promise<PlaceCbbOutput> {
   const spec = SPECS[input.target];
-  const frame: Frame = { input, plan: [], warnings: [] };
+  const frame: Frame = { input, plan: [spec.plan(input, input.innerUuid)], warnings: [] };
   const problems = staticProblems(input);
   if (problems.length > 0) return refuse(frame, problems);
+  // Pin first and keep it: every later document call carries the pinned guard, so focus moving
+  // while the library resolves refuses instead of retargeting the write.
+  const run = await pin(ctx, frame, spec.kind);
+  if (!isRun(run)) return run;
   const cbbProblems = await resolveCbb(ctx, frame);
   frame.plan = [spec.plan(input, frame.innerUuid)];
   if (cbbProblems.length > 0) return refuse(frame, cbbProblems);
-  const run = await pin(ctx, frame, spec.kind);
-  if (!('pin' in run && 'opts' in run)) return run;
   const preflight = spec.preflight?.(run) ?? [];
   if (preflight.length > 0) return refuse(frame, preflight);
-  let baseline: never;
-  try {
-    baseline = await spec.baseline(run);
-  } catch (error) {
-    return refuse(frame, [
-      `PRE_STATE_UNREADABLE: ${describeError(error, 'baseline inventory')} No write attempted.`,
-    ]);
-  }
-  if (input.mode === 'preview') {
-    return output(frame, {
-      writeOutcome: 'not_attempted',
-      readBack: { before: spec.summary(baseline) },
-      errors: [],
-    });
-  }
-  return spec.apply(run, baseline);
+  const base = await readBaseline(run, spec);
+  if (!('inventory' in base)) return base;
+  return applyOrPreview(run, spec, base);
 }
 
-/** Place a reusable circuit block (CBB) symbol, circuit or PCB. */
+// ── registration ────────────────────────────────────────────────────────────
+
+const sharedMetadata = {
+  profile: 'full',
+  evidence: ['pro-api-types', 'inferred'],
+  risk: 'medium',
+  sideEffect: 'design-mutation',
+  confirmWrite: true,
+  confirmationPolicy: 'apply-mode',
+  version: '1.0.0',
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: false,
+  },
+  outputSchema: placeCbbOutput,
+} satisfies Partial<ToolDefinition>;
+
+/** Place a reusable circuit block (CBB): one tool per design domain, so each needs its scope. */
 export function registerPlaceCbbTools(
   registry: Pick<ToolRegistry, 'register'>,
   _config?: EnvConfig,
 ): void {
-  const definition: ToolDefinition<typeof placeCbbInput, typeof placeCbbOutput> = {
-    name: 'easyeda_place_cbb',
-    title: 'Place a reusable circuit block (CBB)',
+  registry.register({
+    ...sharedMetadata,
+    name: 'easyeda_schematic_place_cbb',
+    title: 'Place a reusable circuit block (CBB) on a schematic page',
     description:
-      'Place a CBB symbol, schematic page (recommended schematic target), PCB or circuit on the pinned ' +
-      'page or PCB; preview resolves inner UUIDs without writing. Circuit is a stub until EasyEDA ' +
-      'implements it. Page and PCB send reimportWhenNameRepeated false and only report candidate ids.',
-    profile: 'full',
-    evidence: ['pro-api-types', 'inferred'],
-    risk: 'medium',
-    sideEffect: 'design-mutation',
-    confirmWrite: true,
-    confirmationPolicy: 'apply-mode',
-    group: 'project',
-    version: '1.0.0',
-    annotations: {
-      readOnlyHint: false,
-      destructiveHint: false,
-      idempotentHint: false,
-      openWorldHint: false,
-    },
-    inputSchema: placeCbbInput,
-    outputSchema: placeCbbOutput,
-    handler: async (ctx, input) => runPlaceCbb(ctx, placeCbbInput.parse(input)),
-  };
-  registry.register(definition);
+      'Place a CBB schematic page (recommended), symbol or circuit on the pinned schematic page; ' +
+      'preview resolves inner UUIDs without writing. Circuit is a stub until EasyEDA implements ' +
+      'it. Page placement sends reimportWhenNameRepeated false and only reports candidate ids.',
+    group: 'schematic',
+    inputSchema: schematicPlaceCbbInput,
+    handler: async (ctx, input) => runPlaceCbb(ctx, schematicPlaceCbbInput.parse(input)),
+  });
+  registry.register({
+    ...sharedMetadata,
+    name: 'easyeda_pcb_place_cbb',
+    title: 'Place a reusable circuit block (CBB) on a PCB',
+    description:
+      'Place a CBB PCB layout on the pinned PCB inside the shared PCB command-group admission; ' +
+      'preview resolves the inner PCB UUID without writing. Sends reimportWhenNameRepeated ' +
+      'false and only reports candidate ids.',
+    group: 'pcb-write',
+    inputSchema: pcbPlaceCbbInput,
+    handler: async (ctx, input) =>
+      runPlaceCbb(ctx, { ...pcbPlaceCbbInput.parse(input), target: 'pcb' }),
+  });
 }
