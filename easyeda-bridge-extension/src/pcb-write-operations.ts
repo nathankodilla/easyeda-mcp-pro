@@ -1,9 +1,18 @@
 import type { ApiRuntime, BridgeErrorFactory } from './api-runtime.js';
+import {
+  FOCUS_LOST,
+  currentPcbFocusPin,
+  isNativeTimeout,
+  pcbFocusHeld,
+  readPcbFocusPin,
+} from './pcb-write-continuity.js';
 
 export type PrimitiveIdExtractor = (value: unknown) => string;
 
 export interface PcbWriteOperationDependencies {
   callFirst: ApiRuntime['callFirst'];
+  /** Native focus reader: multi-segment tracks re-check the PCB pin before each later step. */
+  readFirstPath: ApiRuntime['readFirstPath'];
   extractPrimitiveId: PrimitiveIdExtractor;
   createBridgeError: BridgeErrorFactory;
 }
@@ -15,8 +24,29 @@ export interface PcbWriteOperations {
   addVia(params: Record<string, unknown>): Promise<unknown>;
 }
 
+type Held = () => Promise<boolean>;
+type StopReason = 'focus_lost' | 'timeout';
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** Focus loss or a native timeout: no further native call, outcome unknown. `deleteAck` is
+ * set only once a rollback delete was sent; without it no compensation was attempted. */
+function stopped(ids: string[], stopReason: StopReason, deleteAck?: boolean | 'timeout') {
+  return {
+    outcome: 'unknown',
+    stopReason,
+    rolledBack: false,
+    rollbackStatus: deleteAck === undefined ? 'not_attempted' : 'unconfirmed',
+    deleteAck: deleteAck === true,
+    remainingIds: ids,
+  };
+}
+
 export function createPcbWriteOperations({
   callFirst,
+  readFirstPath,
   extractPrimitiveId,
   createBridgeError,
 }: PcbWriteOperationDependencies): PcbWriteOperations {
@@ -33,20 +63,40 @@ export function createPcbWriteOperations({
     return id;
   }
 
-  /** Deletes the segments one addTrack call created. rolledBack is true only when a readable
-   * getAllPrimitiveId read-back no longer lists any of them; a delete acknowledgement alone
-   * is 'unconfirmed', and an unreadable read-back never proves absence. */
-  async function rollbackSegments(ids: string[]): Promise<Record<string, unknown>> {
-    const deleteAck = await callFirst(['PCB_PrimitiveLine.delete'], ids).then(
-      (deleted) => deleted === true,
-      () => false,
-    );
-    const live = await callFirst(['PCB_PrimitiveLine.getAllPrimitiveId']).then(
-      (list) => (Array.isArray(list) ? new Set(list.map(String)) : undefined),
-      () => undefined,
-    );
+  async function deleteSegments(ids: string[]): Promise<boolean | 'timeout'> {
+    try {
+      return (await callFirst(['PCB_PrimitiveLine.delete'], ids)) === true;
+    } catch (error) {
+      return isNativeTimeout(error) ? 'timeout' : false;
+    }
+  }
+
+  async function liveLineIds(): Promise<Set<string> | undefined> {
+    try {
+      const list = await callFirst(['PCB_PrimitiveLine.getAllPrimitiveId']);
+      return Array.isArray(list) ? new Set(list.map(String)) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Deletes the segments one addTrack call created, only while the original PCB is still
+   * focused. rolledBack is true only when a readable getAllPrimitiveId read-back on that PCB
+   * no longer lists any of them; a delete acknowledgement alone is 'unconfirmed', and an
+   * unreadable read-back never proves absence. Focus loss or a timed-out delete stops at once. */
+  async function rollbackSegments(ids: string[], held: Held): Promise<Record<string, unknown>> {
+    if (!(await held())) return stopped(ids, 'focus_lost');
+    const deleted = await deleteSegments(ids);
+    if (deleted === 'timeout') return stopped(ids, 'timeout', deleted);
+    if (!(await held())) return stopped(ids, 'focus_lost', deleted);
+    const live = await liveLineIds();
     if (!live) {
-      return { rolledBack: false, rollbackStatus: 'unconfirmed', deleteAck, remainingIds: ids };
+      return {
+        rolledBack: false,
+        rollbackStatus: 'unconfirmed',
+        deleteAck: deleted,
+        remainingIds: ids,
+      };
     }
     const remainingIds = ids.filter((id) => live.has(id));
     const rolledBack = remainingIds.length === 0;
@@ -55,7 +105,59 @@ export function createPcbWriteOperations({
       : remainingIds.length < ids.length
         ? 'partial'
         : 'failed';
-    return { rolledBack, rollbackStatus, deleteAck, remainingIds };
+    return { rolledBack, rollbackStatus, deleteAck: deleted, remainingIds };
+  }
+
+  function trackPartial(error: unknown, ids: string[], data: Record<string, unknown>): Error {
+    return createBridgeError(
+      'TRACK_PARTIAL',
+      errorText(error),
+      'Inspect the PCB before any retry.',
+      {
+        createdIds: ids,
+        ...data,
+      },
+    );
+  }
+
+  /** A later segment failed: compensate only for a definitive failure on the pinned PCB. */
+  async function settlePartial(error: unknown, ids: string[], held: Held): Promise<Error> {
+    if (isNativeTimeout(error)) return trackPartial(error, ids, stopped(ids, 'timeout'));
+    return trackPartial(error, ids, await rollbackSegments(ids, held));
+  }
+
+  async function createSegments(
+    params: Record<string, unknown>,
+    points: Array<{ x: number; y: number }>,
+    held: Held,
+  ): Promise<string[]> {
+    const ids: string[] = [];
+    for (let index = 1; index < points.length; index += 1) {
+      const start = points[index - 1];
+      const end = points[index];
+      if (index > 1 && !(await held())) {
+        throw trackPartial(FOCUS_LOST, ids, stopped(ids, 'focus_lost'));
+      }
+      try {
+        ids.push(
+          await create(
+            'PCB_PrimitiveLine.create',
+            params.netName ?? '',
+            params.layer,
+            start.x,
+            start.y,
+            end.x,
+            end.y,
+            params.width,
+            false,
+          ),
+        );
+      } catch (error) {
+        if (ids.length === 0) throw error;
+        throw await settlePartial(error, ids, held);
+      }
+    }
+    return ids;
   }
 
   async function addTrack(params: Record<string, unknown>): Promise<unknown> {
@@ -70,38 +172,13 @@ export function createPcbWriteOperations({
         'Provide a points array with at least a start and end coordinate.',
       );
     }
-
-    const ids: string[] = [];
-    try {
-      for (let index = 1; index < points.length; index += 1) {
-        const start = points[index - 1];
-        const end = points[index];
-        ids.push(
-          await create(
-            'PCB_PrimitiveLine.create',
-            params.netName ?? '',
-            params.layer,
-            start.x,
-            start.y,
-            end.x,
-            end.y,
-            params.width,
-            false,
-          ),
-        );
-      }
-    } catch (error) {
-      if (ids.length === 0) throw error;
-      // Best-effort removal of the segments this call created; report them either way.
-      const rollback = await rollbackSegments(ids);
-      throw createBridgeError(
-        'TRACK_PARTIAL',
-        (error as Error)?.message ?? String(error),
-        'Inspect the PCB before any retry.',
-        { createdIds: ids, ...rollback },
-      );
-    }
-
+    // The dispatcher-verified pin, else the PCB focused now: every later segment, the
+    // rollback delete and its read-back must still run on that same board.
+    const pin =
+      readPcbFocusPin(params) ??
+      (points.length > 2 ? await currentPcbFocusPin(readFirstPath) : undefined);
+    const held: Held = () => pcbFocusHeld(readFirstPath, pin);
+    const ids = await createSegments(params, points, held);
     return { primitiveId: ids[0], primitiveIds: ids };
   }
 

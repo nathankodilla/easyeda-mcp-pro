@@ -9,7 +9,7 @@ export interface PouredRecord {
   /** Owning Pour id; undefined for plane-layer copper. */
   pourId: string | undefined;
   layer: number;
-  /** Number of fill entries with a readable polygon path. */
+  /** Number of validated fill entries with `fill === true`. */
   fillCount: number;
   signature: string;
 }
@@ -31,12 +31,23 @@ function validSource(source: unknown): boolean {
   );
 }
 
+/** One IPCB_PrimitivePouredPourFill: string id, finite lineWidth, boolean fill and a valid
+ * polygon path. Anything else is malformed and makes the whole Poured record unreadable. */
 function fillEntry(fill: unknown): unknown[] | undefined {
   if (!fill || typeof fill !== 'object') return undefined;
   const entry = fill as Record<string, unknown>;
+  const lineWidth = entry.lineWidth;
+  if (
+    typeof entry.id !== 'string' ||
+    typeof lineWidth !== 'number' ||
+    !Number.isFinite(lineWidth) ||
+    typeof entry.fill !== 'boolean'
+  ) {
+    return undefined;
+  }
   const source = pathSource(entry.path);
   if (!validSource(source)) return undefined;
-  return [entry.id ?? null, entry.lineWidth ?? null, entry.fill ?? null, source];
+  return [entry.id, lineWidth, entry.fill, source];
 }
 
 function optionalString(value: unknown): string | undefined {
@@ -50,12 +61,14 @@ export function pouredRecord(item: unknown, readState: StateReader): PouredRecor
     const layer = readState(item, 'Layer');
     const fills = readState(item, 'PourFills');
     if (!pouredId || typeof layer !== 'number' || !Array.isArray(fills)) return undefined;
-    const entries = fills.map(fillEntry).filter((entry) => entry !== undefined);
+    const entries = fills.map(fillEntry);
+    if (entries.some((entry) => entry === undefined)) return undefined;
     return {
       pouredId,
       pourId: optionalString(readState(item, 'PourPrimitiveId')),
       layer,
-      fillCount: entries.length,
+      // Only filled entries are copper; fill:false geometry stays in the signature.
+      fillCount: entries.filter((entry) => entry?.[2] === true).length,
       signature: JSON.stringify([fills.length, entries]),
     };
   } catch {

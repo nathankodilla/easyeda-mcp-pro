@@ -20,6 +20,21 @@ export function readPcbFocusPin(params: Record<string, unknown>): PcbFocusPin | 
   };
 }
 
+/** The PCB focused right now as a pin, or undefined when focus is unreadable or not a PCB. */
+export async function currentPcbFocusPin(
+  readFirstPath: ApiRuntime['readFirstPath'],
+): Promise<PcbFocusPin | undefined> {
+  let identity: string | undefined;
+  try {
+    identity = await documentIdentity(readFirstPath);
+  } catch {
+    return undefined;
+  }
+  if (!identity) return undefined;
+  const [projectUuid, pcbUuid] = JSON.parse(identity) as [string, string];
+  return { pcbUuid, projectUuid };
+}
+
 /** Re-read native focus before a later native step. No pin means no caller expectation. */
 export async function pcbFocusHeld(
   readFirstPath: ApiRuntime['readFirstPath'],

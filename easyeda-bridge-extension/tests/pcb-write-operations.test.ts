@@ -5,6 +5,23 @@ function bridgeError(code: string, message: string, suggestion: string, data?: u
   return Object.assign(new Error(message), { code, suggestion, data });
 }
 
+const noFocus = (() => undefined) as never;
+
+/** DMT focus fake: `focus.pcb` is the PCB uuid getCurrentDocumentInfo reports right now. */
+function focusReader(focus: { pcb: string; project?: string }) {
+  const classes: Record<string, unknown> = {
+    DMT_Project: { getCurrentProjectInfo: async () => ({ uuid: focus.project ?? 'P' }) },
+    DMT_SelectControl: {
+      getCurrentDocumentInfo: async () => ({
+        uuid: focus.pcb,
+        documentType: 3,
+        parentProjectUuid: focus.project ?? 'P',
+      }),
+    },
+  };
+  return (<T>(paths: readonly string[]) => classes[paths[0]!] as T) as never;
+}
+
 function makeOperations() {
   const callFirst = vi.fn(async (...args: unknown[]) => ({
     primitiveId: `id-${callFirst.mock.calls.length}`,
@@ -18,6 +35,7 @@ function makeOperations() {
     extractPrimitiveId,
     operations: createPcbWriteOperations({
       callFirst,
+      readFirstPath: noFocus,
       extractPrimitiveId,
       createBridgeError: bridgeError,
     }),
@@ -305,6 +323,7 @@ describe('PCB write operations', () => {
     const callFirst = vi.fn(async () => undefined);
     const operations = createPcbWriteOperations({
       callFirst,
+      readFirstPath: noFocus,
       extractPrimitiveId: () => '',
       createBridgeError: bridgeError,
     });
@@ -356,6 +375,7 @@ describe('PCB write operations', () => {
     });
     const operations = createPcbWriteOperations({
       callFirst,
+      readFirstPath: noFocus,
       extractPrimitiveId: (value) =>
         String((value as { primitiveId?: unknown })?.primitiveId ?? ''),
       createBridgeError: bridgeError,
@@ -397,6 +417,7 @@ describe('PCB write operations', () => {
     });
     const operations = createPcbWriteOperations({
       callFirst,
+      readFirstPath: noFocus,
       extractPrimitiveId: (value) =>
         String((value as { primitiveId?: unknown })?.primitiveId ?? ''),
       createBridgeError: bridgeError,
@@ -429,6 +450,7 @@ describe('PCB write operations', () => {
     });
     const operations = createPcbWriteOperations({
       callFirst,
+      readFirstPath: noFocus,
       extractPrimitiveId: (value) =>
         String((value as { primitiveId?: unknown })?.primitiveId ?? ''),
       createBridgeError: bridgeError,
@@ -497,6 +519,7 @@ describe('PCB write operations', () => {
     });
     const operations = createPcbWriteOperations({
       callFirst,
+      readFirstPath: noFocus,
       extractPrimitiveId: () => 'unused',
       createBridgeError: bridgeError,
     });
@@ -512,5 +535,181 @@ describe('PCB write operations', () => {
       }),
     ).rejects.toBe(failure);
     expect(callFirst).toHaveBeenCalledTimes(1);
+  });
+
+  describe('focus continuity and timeouts (review r3 #5)', () => {
+    const FOUR = [
+      { x: 0, y: 0 },
+      { x: 1, y: 0 },
+      { x: 2, y: 0 },
+      { x: 3, y: 0 },
+    ];
+
+    /** Lines live per PCB; `script` may switch focus or throw per native call. */
+    function boardWorld(
+      script: (path: string, n: number) => void,
+      afterCreate: (n: number) => void = () => undefined,
+    ) {
+      const focus = { pcb: 'A' };
+      const boards: Record<string, Set<string>> = { A: new Set(), B: new Set(['seg-1']) };
+      let creates = 0;
+      const callFirst = vi.fn(async (paths: readonly string[], ...args: unknown[]) => {
+        const path = paths[0]!;
+        script(path, path === 'PCB_PrimitiveLine.create' ? creates + 1 : 0);
+        const board = boards[focus.pcb]!;
+        if (path === 'PCB_PrimitiveLine.delete') {
+          for (const id of args[0] as string[]) board.delete(id);
+          return true;
+        }
+        if (path === 'PCB_PrimitiveLine.getAllPrimitiveId') return [...board];
+        creates += 1;
+        board.add(`seg-${creates}`);
+        afterCreate(creates);
+        return { primitiveId: `seg-${creates}` };
+      });
+      const operations = createPcbWriteOperations({
+        callFirst,
+        readFirstPath: focusReader(focus),
+        extractPrimitiveId: (value) =>
+          String((value as { primitiveId?: unknown })?.primitiveId ?? ''),
+        createBridgeError: bridgeError,
+      });
+      const paths = () => callFirst.mock.calls.map(([p]) => (p as string[])[0]);
+      return { focus, boards, operations, paths };
+    }
+
+    it('stops before the next segment when the pinned PCB loses focus, deleting nothing', async () => {
+      // Focus moves to B (which has its own seg-1) right after the first segment lands on A.
+      const world = boardWorld(
+        (path, n) => {
+          if (n === 2) throw new Error('segment 2 rejected');
+        },
+        (n) => {
+          if (n === 1) world.focus.pcb = 'B';
+        },
+      );
+      const run = world.operations.addTrack({
+        points: FOUR,
+        layer: 1,
+        width: 10,
+        expectedPcbUuid: 'A',
+      });
+      await expect(run).rejects.toMatchObject({
+        code: 'TRACK_PARTIAL',
+        data: {
+          createdIds: ['seg-1'],
+          outcome: 'unknown',
+          stopReason: 'focus_lost',
+          rolledBack: false,
+          rollbackStatus: 'not_attempted',
+        },
+      });
+      expect(world.paths()).toEqual(['PCB_PrimitiveLine.create']);
+      expect(world.boards.B).toEqual(new Set(['seg-1']));
+      expect(world.boards.A).toEqual(new Set(['seg-1']));
+    });
+
+    it('never deletes on another PCB when focus moves before the rollback delete', async () => {
+      const world = boardWorld((path, n) => {
+        if (n === 2) {
+          world.focus.pcb = 'B';
+          throw new Error('segment 2 rejected');
+        }
+      });
+      await expect(
+        world.operations.addTrack({ points: FOUR, layer: 1, width: 10, expectedPcbUuid: 'A' }),
+      ).rejects.toMatchObject({
+        data: { outcome: 'unknown', stopReason: 'focus_lost', rolledBack: false },
+      });
+      expect(world.paths()).not.toContain('PCB_PrimitiveLine.delete');
+      expect(world.boards.B).toEqual(new Set(['seg-1']));
+    });
+
+    it('does not verify a rollback on another PCB when focus moves after the delete', async () => {
+      const world = boardWorld((path, n) => {
+        if (n === 2) throw new Error('segment 2 rejected');
+        if (path === 'PCB_PrimitiveLine.delete') world.focus.pcb = 'B';
+      });
+      // The delete reaches the fake on B (focus switched as it ran); B's seg-1 vanishing must
+      // not be read as A's segment being rolled back.
+      await expect(
+        world.operations.addTrack({ points: FOUR, layer: 1, width: 10, expectedPcbUuid: 'A' }),
+      ).rejects.toMatchObject({
+        data: {
+          outcome: 'unknown',
+          stopReason: 'focus_lost',
+          rolledBack: false,
+          rollbackStatus: 'unconfirmed',
+          deleteAck: true,
+        },
+      });
+      expect(world.paths()).not.toContain('PCB_PrimitiveLine.getAllPrimitiveId');
+    });
+
+    it('does not compensate after a later segment times out', async () => {
+      const world = boardWorld((path, n) => {
+        if (n === 2) throw Object.assign(new Error('call timed out'), { code: 'TIMEOUT' });
+      });
+      await expect(
+        world.operations.addTrack({ points: FOUR, layer: 1, width: 10, expectedPcbUuid: 'A' }),
+      ).rejects.toMatchObject({
+        code: 'TRACK_PARTIAL',
+        data: {
+          createdIds: ['seg-1'],
+          outcome: 'unknown',
+          stopReason: 'timeout',
+          rolledBack: false,
+          rollbackStatus: 'not_attempted',
+        },
+      });
+      expect(world.paths()).toEqual(['PCB_PrimitiveLine.create', 'PCB_PrimitiveLine.create']);
+    });
+
+    it('makes no read-back after a timed-out rollback delete', async () => {
+      const world = boardWorld((path, n) => {
+        if (n === 2) throw new Error('segment 2 rejected');
+        if (path === 'PCB_PrimitiveLine.delete')
+          throw new Error('PCB_PrimitiveLine.delete timed out');
+      });
+      await expect(
+        world.operations.addTrack({ points: FOUR, layer: 1, width: 10, expectedPcbUuid: 'A' }),
+      ).rejects.toMatchObject({
+        data: {
+          outcome: 'unknown',
+          stopReason: 'timeout',
+          rolledBack: false,
+          rollbackStatus: 'unconfirmed',
+          deleteAck: false,
+        },
+      });
+      expect(world.paths()).not.toContain('PCB_PrimitiveLine.getAllPrimitiveId');
+    });
+
+    it('pins the PCB focused at the start when the caller supplied no expected uuid', async () => {
+      const world = boardWorld((path, n) => {
+        if (n === 1) world.focus.pcb = 'B';
+      });
+      // seg-1 lands on B here (focus switched as the first create ran) — the implicit pin
+      // captured A, so the second segment is never written to B.
+      await expect(
+        world.operations.addTrack({ points: FOUR, layer: 1, width: 10 }),
+      ).rejects.toMatchObject({
+        data: { stopReason: 'focus_lost', rollbackStatus: 'not_attempted' },
+      });
+      expect(world.paths()).toEqual(['PCB_PrimitiveLine.create']);
+    });
+
+    it('still rolls back and verifies on the pinned PCB after a definitive failure', async () => {
+      const world = boardWorld((path, n) => {
+        if (n === 3) throw new Error('segment 3 rejected');
+      });
+      await expect(
+        world.operations.addTrack({ points: FOUR, layer: 1, width: 10, expectedPcbUuid: 'A' }),
+      ).rejects.toMatchObject({
+        data: { createdIds: ['seg-1', 'seg-2'], rolledBack: true, rollbackStatus: 'confirmed' },
+      });
+      expect(world.boards.A).toEqual(new Set());
+      expect(world.boards.B).toEqual(new Set(['seg-1']));
+    });
   });
 });

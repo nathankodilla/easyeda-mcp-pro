@@ -251,3 +251,42 @@ describe('pcb.addImage target continuity, ownership and timeouts (r3)', () => {
     expect(result).toMatchObject({ outcome: 'created', primitiveId: 'img-new' });
   });
 });
+
+describe('pcb.addImage timed-out compensation and one-sided verdicts (review r3)', () => {
+  const timeout = () => Object.assign(new Error('native call timed out'), { code: 'TIMEOUT' });
+
+  it('#6: a timed-out delete is unknown with no rollback verdict and one diagnostic read', async () => {
+    const { operations, image, images } = make({ offsetX: 5 });
+    // The delete lands (or will) but its reply timed out: never claim compensation.
+    image.delete.mockImplementationOnce(async (ids: string[]) => {
+      ids.forEach((id) => images.delete(id));
+      throw timeout();
+    });
+    const result = (await operations.addImage(PARAMS)) as Result;
+    expect(result.outcome).toBe('unknown');
+    expect(result.rollback).toBeUndefined();
+    expect(result.rollbackTimedOut).toBe(true);
+    expect(result.errors.join(' ')).toContain('Image.delete timed out');
+    expect(image.delete).toHaveBeenCalledTimes(1);
+    // baseline + post-create + exactly one diagnostic read.
+    expect(image.getAllPrimitiveId).toHaveBeenCalledTimes(3);
+  });
+
+  it('#15: no new image id with a vanished baseline id is unknown, not not_created', async () => {
+    const { operations, image, images } = make();
+    image.create.mockImplementationOnce(async () => {
+      images.delete('img-old');
+      throw new Error('create rejected');
+    });
+    const result = (await operations.addImage(PARAMS)) as Result;
+    expect(result.outcome).toBe('unknown');
+    expect(result.errors.join(' ')).toContain('img-old');
+  });
+
+  it('#15: no new image id with an unchanged inventory is still not_created', async () => {
+    const { operations, image } = make();
+    image.create.mockRejectedValueOnce(new Error('create rejected'));
+    const result = (await operations.addImage(PARAMS)) as Result;
+    expect(result.outcome).toBe('not_created');
+  });
+});
