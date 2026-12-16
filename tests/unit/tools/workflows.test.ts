@@ -118,6 +118,7 @@ describe('Workflow Tools', () => {
       };
 
       bridgeCall.mockImplementation(async (method: string) => {
+        if (method === 'schematic.listPrimitiveIds') return { primitiveIds: [] };
         if (method === 'schematic.getSheetInfo')
           return { currentPage: { width: 1189, height: 841 } };
         if (method === 'schematic.placeComponent')
@@ -180,6 +181,7 @@ describe('Workflow Tools', () => {
 
     it('gates successful writes as failed when post-write QA fails', async () => {
       bridgeCall.mockImplementation(async (method: string) => {
+        if (method === 'schematic.listPrimitiveIds') return { primitiveIds: [] };
         if (method === 'schematic.getSheetInfo')
           return { currentPage: { width: 1189, height: 841 } };
         if (method === 'schematic.placeComponent')
@@ -305,6 +307,7 @@ describe('Workflow Tools', () => {
 
     beforeEach(() => {
       bridgeCall.mockImplementation(async (method: string) => {
+        if (method === 'schematic.listPrimitiveIds') return { primitiveIds: [] };
         if (method === 'schematic.getSheetInfo')
           return { currentPage: { width: 1189, height: 841 } };
         if (method === 'schematic.placeComponent')
@@ -634,6 +637,7 @@ describe('Workflow Tools', () => {
 
     it('applies placements and resolves the placeholder primitiveId for pin connections', async () => {
       bridgeCall.mockImplementation(async (method: string) => {
+        if (method === 'schematic.listPrimitiveIds') return { primitiveIds: [] };
         if (method === 'schematic.placeComponent') return { primitiveId: 'placed-1' };
         if (method === 'schematic.connectPinToNet') return { connected: true };
         return {};
@@ -656,16 +660,12 @@ describe('Workflow Tools', () => {
       }
     });
 
-    it('keeps successful placements working when component inventory is unavailable', async () => {
-      let placeCount = 0;
+    it('refuses a placement before dispatch when the component baseline inventory is unreadable', async () => {
       bridgeCall.mockImplementation(async (method: string) => {
         if (method === 'schematic.listPrimitiveIds') {
           throw new Error('component inventory unavailable');
         }
-        if (method === 'schematic.placeComponent') {
-          placeCount += 1;
-          return { primitiveId: `component-${placeCount}` };
-        }
+        if (method === 'schematic.placeComponent') return { primitiveId: 'component-1' };
         if (method === 'schematic.listComponents') return { total: 0, items: [] };
         if (method === 'schematic.connectPinToNet') return { connected: true };
         return {};
@@ -678,65 +678,60 @@ describe('Workflow Tools', () => {
         confirmWrite: true,
       })) as any;
 
-      expect(result.applied).toBe(true);
+      // Codex R8 #4: a swallowed baseline failure must never be followed by the create.
+      expect(result.applied).toBe(false);
       expect(result.rolled_back).toBe(false);
-      expect(result.apply_results.slice(0, 2)).toEqual([
-        expect.objectContaining({ success: true, primitiveId: 'component-1' }),
-        expect.objectContaining({ success: true, primitiveId: 'component-2' }),
+      expect(result.apply_results).toEqual([
+        expect.objectContaining({ method: 'schematic.placeComponent', success: false }),
       ]);
+      expect(bridgeCall).not.toHaveBeenCalledWith('schematic.placeComponent', expect.anything());
     });
 
-    it('reconciles a unique component created after placeComponent times out and resolves later refs', async () => {
-      const componentIds: string[] = [];
-      let placeCount = 0;
-      bridgeCall.mockImplementation(async (method: string, params: any) => {
-        if (method === 'schematic.listPrimitiveIds') {
-          return { primitiveIds: params.primitiveKind === 'component' ? [...componentIds] : [] };
-        }
-        if (method === 'schematic.placeComponent') {
-          placeCount += 1;
-          const primitiveId = `component-${placeCount}`;
-          componentIds.push(primitiveId);
-          if (placeCount === 1) {
-            throw new Error('Bridge method "schematic.placeComponent" timed out after 15000ms');
+    it.each(['BRIDGE_TIMEOUT', 'BRIDGE_TIMEOUT_LOCKED'])(
+      'stops every native call after a %s placement with one diagnostic read',
+      async (code) => {
+        const componentIds: string[] = [];
+        let placeCount = 0;
+        bridgeCall.mockImplementation(async (method: string, params: any) => {
+          if (method === 'schematic.listPrimitiveIds') {
+            return { primitiveIds: params.primitiveKind === 'component' ? [...componentIds] : [] };
           }
-          return { primitiveId };
-        }
-        if (method === 'schematic.listComponents') return { total: 0, items: [] };
-        if (method === 'schematic.connectPinToNet') return { connected: true };
-        return {};
-      });
+          if (method === 'schematic.placeComponent') {
+            placeCount += 1;
+            componentIds.push(`component-${placeCount}`);
+            throw Object.assign(new Error('native call refused'), { code });
+          }
+          if (method === 'schematic.listComponents') return { total: 0, items: [] };
+          if (method === 'schematic.connectPinToNet') return { connected: true };
+          return {};
+        });
 
-      const tool = registry.get('easyeda_workflow_power_rail');
-      const result = (await tool?.handler(context, {
-        ...basePowerRailInput(),
-        mode: 'apply',
-        confirmWrite: true,
-      })) as any;
+        const tool = registry.get('easyeda_workflow_power_rail');
+        const result = (await tool?.handler(context, {
+          ...basePowerRailInput(),
+          mode: 'apply',
+          confirmWrite: true,
+        })) as any;
 
-      expect(result.applied).toBe(true);
-      expect(result.rolled_back).toBe(false);
-      expect(result.apply_results[0]).toMatchObject({
-        method: 'schematic.placeComponent',
-        ref: 'U1',
-        success: true,
-        primitiveId: 'component-1',
-        reconciled: true,
-      });
-      const connectCalls = bridgeCall.mock.calls.filter(
-        ([method]) => method === 'schematic.connectPinToNet',
-      );
-      expect(placeCount).toBe(2);
-      expect(connectCalls).toHaveLength(5);
-      expect(connectCalls.map(([, params]) => (params as any).primitiveId)).toEqual([
-        'component-1',
-        'component-1',
-        'component-1',
-        'component-2',
-        'component-2',
-      ]);
-      expect(bridgeCall).not.toHaveBeenCalledWith('schematic.deletePrimitive', expect.anything());
-    });
+        expect(result.applied).toBe(false);
+        expect(result.rolled_back).toBe(false);
+        expect(result.summary).toContain('outcome is unknown');
+        expect(result.apply_results).toEqual([
+          expect.objectContaining({
+            method: 'schematic.placeComponent',
+            success: false,
+            primitiveId: 'component-1',
+          }),
+        ]);
+        expect(result.apply_results[0]).not.toHaveProperty('reconciled');
+        // Baseline + exactly one diagnostic read; no further write, read or rollback.
+        expect(bridgeCall.mock.calls.map(([method]) => method)).toEqual([
+          'schematic.listPrimitiveIds',
+          'schematic.placeComponent',
+          'schematic.listPrimitiveIds',
+        ]);
+      },
+    );
 
     it('keeps timeout-before-write failed when no component inventory delta appears', async () => {
       vi.useFakeTimers();
@@ -845,24 +840,18 @@ describe('Workflow Tools', () => {
       });
     });
 
-    it('rolls back a timeout-reconciled component when a later workflow operation fails', async () => {
-      const componentIds: string[] = [];
+    it('never rolls back or continues after a timed-out connection', async () => {
       let placeCount = 0;
       bridgeCall.mockImplementation(async (method: string, params: any) => {
-        if (method === 'schematic.listPrimitiveIds') {
-          return { primitiveIds: params.primitiveKind === 'component' ? [...componentIds] : [] };
-        }
+        if (method === 'schematic.listPrimitiveIds') return { primitiveIds: [] };
         if (method === 'schematic.placeComponent') {
           placeCount += 1;
-          const primitiveId = `component-${placeCount}`;
-          componentIds.push(primitiveId);
-          if (placeCount === 1) {
-            throw new Error('Bridge method "schematic.placeComponent" timed out after 15000ms');
-          }
-          return { primitiveId };
+          return { primitiveId: `component-${placeCount}` };
         }
         if (method === 'schematic.listComponents') return { total: 0, items: [] };
-        if (method === 'schematic.connectPinToNet') throw new Error('connection failed');
+        if (method === 'schematic.connectPinToNet') {
+          throw new Error('Bridge method "schematic.connectPinToNet" timed out after 15000ms');
+        }
         if (method === 'schematic.deletePrimitive')
           return { success: true, deleted: params.primitiveIds, notFound: [] };
         return {};
@@ -876,20 +865,17 @@ describe('Workflow Tools', () => {
       })) as any;
 
       expect(result.applied).toBe(false);
-      expect(result.rolled_back).toBe(true);
-      expect(result.apply_results[0]).toMatchObject({
-        success: true,
-        primitiveId: 'component-1',
-        reconciled: true,
-      });
-      expect(bridgeCall).toHaveBeenCalledWith('schematic.deletePrimitive', {
-        primitiveIds: ['component-1', 'component-2'],
-      });
+      expect(result.rolled_back).toBe(false);
+      expect(
+        bridgeCall.mock.calls.filter(([method]) => method === 'schematic.connectPinToNet'),
+      ).toHaveLength(1);
+      expect(bridgeCall).not.toHaveBeenCalledWith('schematic.deletePrimitive', expect.anything());
     });
 
     it('rolls back newly-placed primitives when a later operation fails', async () => {
       let placeCount = 0;
       bridgeCall.mockImplementation(async (method: string, params: any) => {
+        if (method === 'schematic.listPrimitiveIds') return { primitiveIds: [] };
         if (method === 'schematic.placeComponent') {
           placeCount += 1;
           return { primitiveId: `placed-${placeCount}` };
@@ -921,6 +907,7 @@ describe('Workflow Tools', () => {
       async (response) => {
         let count = 0;
         bridgeCall.mockImplementation(async (method: string, params: any) => {
+          if (method === 'schematic.listPrimitiveIds') return { primitiveIds: [] };
           if (method === 'schematic.placeComponent') return { primitiveId: `placed-${++count}` };
           if (method === 'schematic.connectPinToNet') return response;
           if (method === 'schematic.deletePrimitive') {
@@ -956,6 +943,7 @@ describe('Workflow Tools', () => {
     ])('does not claim complete rollback for an incomplete delete receipt: %j', async (receipt) => {
       let count = 0;
       bridgeCall.mockImplementation(async (method: string) => {
+        if (method === 'schematic.listPrimitiveIds') return { primitiveIds: [] };
         if (method === 'schematic.placeComponent') return { primitiveId: `placed-${++count}` };
         if (method === 'schematic.connectPinToNet') throw new Error('connection failed');
         if (method === 'schematic.deletePrimitive') return receipt;
@@ -972,6 +960,7 @@ describe('Workflow Tools', () => {
 
     it('surfaces (but does not crash on) a failed rollback attempt', async () => {
       bridgeCall.mockImplementation(async (method: string) => {
+        if (method === 'schematic.listPrimitiveIds') return { primitiveIds: [] };
         if (method === 'schematic.placeComponent') return { primitiveId: 'placed-1' };
         if (method === 'schematic.connectPinToNet') throw new Error('connection failed');
         if (method === 'schematic.deletePrimitive') throw new Error('rollback also failed');
@@ -1221,6 +1210,7 @@ describe('Workflow Tools', () => {
       const nativeDiagnostic = 'native inspection unavailable: UNTRUSTED_NATIVE_DIAGNOSTIC';
       let placed = false;
       bridgeCall.mockImplementation(async (method: string) => {
+        if (method === 'schematic.listPrimitiveIds') return { primitiveIds: [] };
         if (method === 'schematic.listComponents') {
           if (placed) throw new Error(nativeDiagnostic);
           return { total: 0, items: [] };
@@ -1269,6 +1259,7 @@ describe('Workflow Tools', () => {
       let placed1Pos = { x: 0, y: 0 };
       let modifyCalls = 0;
       bridgeCall.mockImplementation(async (method: string, params: any) => {
+        if (method === 'schematic.listPrimitiveIds') return { primitiveIds: [] };
         if (method === 'schematic.placeComponent') return { primitiveId: 'placed-1' };
         if (method === 'schematic.listComponents') {
           return {
@@ -1319,6 +1310,7 @@ describe('Workflow Tools', () => {
     it('blocks and rolls back when a pin-coordinate collision cannot be resolved by nudging', async () => {
       let placed1Pos = { x: 0, y: 0 };
       bridgeCall.mockImplementation(async (method: string, params: any) => {
+        if (method === 'schematic.listPrimitiveIds') return { primitiveIds: [] };
         if (method === 'schematic.placeComponent') return { primitiveId: 'placed-1' };
         if (method === 'schematic.listComponents') {
           return {
@@ -1374,6 +1366,7 @@ describe('Workflow Tools', () => {
       overrides: Record<string, (params: any) => any> = {},
     ) {
       bridgeCall.mockImplementation(async (method: string, params: any) => {
+        if (method === 'schematic.listPrimitiveIds') return { primitiveIds: [] };
         if (overrides[method]) return overrides[method](params);
         if (
           method === 'api.call' &&

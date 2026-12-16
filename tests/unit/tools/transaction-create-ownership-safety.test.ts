@@ -5,6 +5,7 @@ import { registerSchematicWriteTools } from '../../../src/tools/L1_schematic_wri
 import { registerTransactionTools } from '../../../src/tools/L1_transactions.js';
 import { type ToolContext } from '../../../src/tools/types.js';
 import { resetGlobalTransactionManagerForTests } from '../../../src/transactions/index.js';
+import { withSchematicPageGuard } from '../../fixtures/schematic-page-guard.js';
 
 describe('schematic create ownership safety (separate from unsupported typed delete)', () => {
   let registry: ToolRegistry;
@@ -20,7 +21,10 @@ describe('schematic create ownership safety (separate from unsupported typed del
     bridgeCall = vi.fn();
     context = {
       profile: 'core',
-      bridge: { connected: true, call: bridgeCall },
+      bridge: {
+        connected: true,
+        call: withSchematicPageGuard(bridgeCall, () => ({ projectId: 'proj-1', pageId: 'page-1' })),
+      },
       config: { bridgeTimeoutMs: 1000, artifactDir: '.easyeda-mcp-pro/artifacts' },
       vendors: { lcsc: null, jlcpcb: null, mouser: null, digikey: null },
     } as ToolContext;

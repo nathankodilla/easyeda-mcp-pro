@@ -5,6 +5,7 @@ import { registerSchematicWriteTools } from '../../../src/tools/L1_schematic_wri
 import { registerTransactionTools } from '../../../src/tools/L1_transactions.js';
 import { type ToolContext } from '../../../src/tools/types.js';
 import { resetGlobalTransactionManagerForTests } from '../../../src/transactions/index.js';
+import { withSchematicPageGuard } from '../../fixtures/schematic-page-guard.js';
 
 type Snapshot = {
   schemaVersion: 'schematic-primitive-snapshot/v1';
@@ -27,7 +28,10 @@ describe('standalone schematic writes with project transactions', () => {
     bridgeCall = vi.fn();
     context = {
       profile: 'core',
-      bridge: { connected: true, call: bridgeCall },
+      bridge: {
+        connected: true,
+        call: withSchematicPageGuard(bridgeCall, () => ({ projectId: 'proj-1', pageId: 'page-1' })),
+      },
       config: { bridgeTimeoutMs: 1000, artifactDir: '.easyeda-mcp-pro/artifacts' },
       vendors: { lcsc: null, jlcpcb: null, mouser: null, digikey: null },
     } as ToolContext;
@@ -222,6 +226,7 @@ describe('standalone schematic writes with project transactions', () => {
       ],
     ]);
     bridgeCall.mockImplementation(async (method: string, params: any) => {
+      if (method === 'api.read') return nativeFocus(params);
       if (method === 'schematic.getPrimitiveSnapshot') {
         const snapshot = primitives.get(params.primitiveId);
         if (!snapshot) {
@@ -313,6 +318,7 @@ describe('standalone schematic writes with project transactions', () => {
 
   it('fails closed before deleting a component that cannot be transactionally recreated', async () => {
     bridgeCall.mockImplementation(async (method: string, params: any) => {
+      if (method === 'api.read') return nativeFocus(params);
       if (method === 'schematic.getPrimitiveSnapshot') {
         return {
           schemaVersion: 'schematic-primitive-snapshot/v1',
@@ -343,10 +349,38 @@ describe('standalone schematic writes with project transactions', () => {
         primitiveKind: 'component',
       },
     });
-    expect(bridgeCall).toHaveBeenCalledTimes(1);
+    expect(bridgeCall.mock.calls.map(([method]) => method)).toEqual([
+      'api.read',
+      'api.read',
+      'schematic.getPrimitiveSnapshot',
+    ]);
     expect(bridgeCall).toHaveBeenCalledWith('schematic.getPrimitiveSnapshot', {
       primitiveId: 'comp-1',
+      expectedProjectUuid: 'proj-1',
+      expectedSchematicPageUuid: 'page-1',
     });
+  });
+
+  it('reports a timed-out placement unconfirmed when its one diagnostic read also times out', async () => {
+    const place = registry.get('easyeda_schematic_place_component');
+    const timeout = () =>
+      Object.assign(new Error('Bridge request timed out'), { code: 'BRIDGE_TIMEOUT' });
+    bridgeCall.mockImplementation(async (method: string) => {
+      if (method === 'schematic.placeComponent') throw timeout();
+      if (method === 'schematic.listComponents') throw timeout();
+      throw new Error(`unexpected ${method}`);
+    });
+    const result = await place?.handler(context, {
+      deviceItem: { libraryUuid: 'lib-1', uuid: 'dev-1' },
+      x: 10,
+      y: 20,
+      confirmWrite: true,
+    });
+    expect(result).toMatchObject({ success: false, unconfirmed: true });
+    expect(bridgeCall.mock.calls.map(([method]) => method)).toEqual([
+      'schematic.placeComponent',
+      'schematic.listComponents',
+    ]);
   });
 
   it('preserves standalone placement error and timeout reconciliation semantics', async () => {

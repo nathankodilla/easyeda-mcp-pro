@@ -17,6 +17,7 @@ import {
   type TransactionalModifyResult,
 } from './model.js';
 import { serializedSize, snapshotForHash, stableHash } from './stable.js';
+import { isTransactionTimeout, TimeoutLatch } from './timeout.js';
 
 const DEFAULT_TTL_MS = 30 * 60 * 1000;
 const MIN_TTL_MS = 60_000;
@@ -100,6 +101,23 @@ function matchesCapturedPrimitiveId(
     (captured as Record<string, unknown>).primitiveId !== undefined &&
     (readback as Record<string, unknown>).primitiveId === expectedId
   );
+}
+
+/** Record the verified native document an operation's later restore must be bound to. */
+function bindNativeScope(
+  operation: TransactionOperation,
+  hooks: Pick<TransactionalModifyHooks, 'nativeSchematicScope' | 'nativePcbScope'>,
+): void {
+  if (hooks.nativeSchematicScope && hooks.nativePcbScope) {
+    throw new TransactionError(
+      'TRANSACTION_INVALID_STATE',
+      'An operation can be bound to one native schematic page or one PCB, not both',
+    );
+  }
+  if (hooks.nativeSchematicScope) {
+    operation.nativeSchematicScope = structuredClone(hooks.nativeSchematicScope);
+  }
+  if (hooks.nativePcbScope) operation.nativePcbScope = structuredClone(hooks.nativePcbScope);
 }
 
 function cloneTransaction(transaction: TransactionRecord): TransactionRecord {
@@ -283,23 +301,79 @@ export class TransactionManager {
   private async compensateModify(
     operation: TransactionOperation,
     hooks: TransactionalModifyHooks,
+    latch: TimeoutLatch,
   ): Promise<CompensationResult> {
     let currentHash: string | undefined;
     try {
-      currentHash = stableHash(await hooks.getSnapshot());
+      currentHash = stableHash(await latch.run(() => hooks.getSnapshot()));
       if (currentHash === operation.beforeHash) return 'not-needed';
     } catch {
-      // The current state is unknown. Restore the captured snapshot defensively.
+      // A non-timeout read failure leaves the state unknown: restore defensively below.
+      // A timed-out read latches and refuses the restore.
     }
 
     try {
-      await hooks.restore(structuredClone(operation.beforeSnapshot));
-      const restored = await hooks.getSnapshot();
+      await latch.run(() => hooks.restore(structuredClone(operation.beforeSnapshot)));
+      const restored = await latch.run(() => hooks.getSnapshot());
       if (stableHash(restored) !== operation.beforeHash) return 'failed';
       return 'restored';
     } catch {
       return 'failed';
     }
+  }
+
+  /**
+   * A timeout leaves the native outcome unknown: settle the operation (and the
+   * transaction) as unresolved, with at most one diagnostic read and no restore.
+   */
+  private async settleTimedOutOperation(
+    transaction: TransactionRecord,
+    operation: TransactionOperation,
+    error: unknown,
+    diagnosticRead?: () => Promise<unknown>,
+  ): Promise<Record<string, unknown>> {
+    let diagnostic: 'not-read' | 'matches-before' | 'differs-from-before' | 'unreadable' =
+      'not-read';
+    if (diagnosticRead) {
+      try {
+        const observed = stableHash(
+          snapshotForHash(await diagnosticRead(), operation.snapshotHashMode),
+        );
+        diagnostic = observed === operation.beforeHash ? 'matches-before' : 'differs-from-before';
+      } catch {
+        diagnostic = 'unreadable';
+      }
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    operation.error = `Native outcome unknown after a timeout; no compensation was attempted: ${message}`;
+    this.failTransaction(
+      transaction,
+      operation,
+      `Operation ${operation.id} timed out; its native outcome is unknown`,
+    );
+    return { writeOutcome: 'unknown', timedOut: true, diagnostic };
+  }
+
+  private operationFailure(
+    label: string,
+    transactionId: string,
+    operation: TransactionOperation,
+    error: unknown,
+    details: Record<string, unknown>,
+  ): TransactionError {
+    const causeCode = (error as { code?: unknown } | null)?.code;
+    return new TransactionError(
+      'TRANSACTION_OPERATION_FAILED',
+      `Transactional ${label} failed: ${operation.error}`,
+      {
+        transactionId,
+        operationId: operation.id,
+        compensation: operation.compensation,
+        cause: operation.error,
+        ...(typeof causeCode === 'string' ? { causeCode } : {}),
+        ...details,
+      },
+    );
   }
 
   async runModify<TResult>(
@@ -330,10 +404,12 @@ export class TransactionManager {
       beforeSnapshot,
       targetType,
     );
+    bindNativeScope(operation, hooks);
+    const latch = new TimeoutLatch();
 
     try {
-      const result = await hooks.apply();
-      const afterSnapshot = await hooks.getSnapshot();
+      const result = await latch.run(() => hooks.apply());
+      const afterSnapshot = await latch.run(() => hooks.getSnapshot());
       this.assertSnapshotSize(afterSnapshot);
       operation.afterSnapshot = structuredClone(afterSnapshot);
       operation.afterHash = stableHash(afterSnapshot);
@@ -342,30 +418,27 @@ export class TransactionManager {
       transaction.updatedAt = nowIso();
       return { result, operation: structuredClone(operation) };
     } catch (error) {
-      const compensation = await this.compensateModify(operation, hooks);
-      operation.compensation = compensation;
-      operation.error = error instanceof Error ? error.message : String(error);
-      operation.rolledBackAt = compensation === 'restored' ? nowIso() : undefined;
-      operation.state = compensation === 'failed' ? 'failed' : 'cancelled';
-      transaction.updatedAt = nowIso();
-      if (compensation === 'failed') {
-        this.failTransaction(
-          transaction,
-          operation,
-          `Operation ${operation.id} failed and automatic compensation failed`,
+      latch.note(error);
+      if (latch.timedOut) {
+        const details = await this.settleTimedOutOperation(transaction, operation, error, () =>
+          hooks.getSnapshot(),
         );
+        throw this.operationFailure('modification', transactionId, operation, error, details);
       }
-      const causeCode = (error as { code?: unknown } | null)?.code;
-      throw new TransactionError(
-        'TRANSACTION_OPERATION_FAILED',
-        `Transactional modification failed: ${operation.error}`,
-        {
-          transactionId,
-          operationId: operation.id,
-          compensation,
-          cause: operation.error,
-          ...(typeof causeCode === 'string' ? { causeCode } : {}),
-        },
+      const compensation = await this.compensateModify(operation, hooks, latch);
+      this.recordFailedOperation(
+        transaction,
+        operation,
+        error,
+        compensation,
+        `Operation ${operation.id} failed and automatic compensation failed`,
+      );
+      throw this.operationFailure(
+        'modification',
+        transactionId,
+        operation,
+        error,
+        latch.timedOut ? { writeOutcome: 'unknown', timedOut: true } : {},
       );
     }
   }
@@ -437,54 +510,84 @@ export class TransactionManager {
     const operation = this.reserveOperation(transaction, 'create', targetHint, 'absence', {
       exists: false,
     });
-    if (hooks.nativeSchematicScope) {
-      operation.nativeSchematicScope = structuredClone(hooks.nativeSchematicScope);
-    }
+    bindNativeScope(operation, hooks);
     let targetId: string | undefined;
-    let result: TResult | undefined;
+    const latch = new TimeoutLatch();
 
     try {
-      const applied = await hooks.apply();
+      const applied = await latch.run(() => hooks.apply());
       targetId = applied.targetId.trim();
       if (!targetId) throw new Error('Create operation did not return a primitive ID');
-      result = applied.result;
       operation.target.id = targetId;
-      const afterSnapshot = await hooks.getSnapshot(targetId);
+      const created = targetId;
+      const afterSnapshot = await latch.run(() => hooks.getSnapshot(created));
       this.assertSnapshotSize(afterSnapshot);
       operation.afterSnapshot = structuredClone(afterSnapshot);
       operation.afterHash = stableHash(afterSnapshot);
       operation.state = 'applied';
       operation.appliedAt = nowIso();
       transaction.updatedAt = nowIso();
-      return { result, targetId, operation: structuredClone(operation) };
+      return { result: applied.result, targetId, operation: structuredClone(operation) };
     } catch (error) {
-      const reconciliation = targetId
-        ? { targetId, noSideEffect: false }
-        : await this.reconcileCreateFailure(hooks);
-      targetId = reconciliation.targetId;
-      if (targetId) operation.target.id = targetId;
-      const compensation = reconciliation.noSideEffect
-        ? 'not-needed'
-        : await this.compensateCreate(targetId, hooks);
-      this.recordFailedOperation(
+      latch.note(error);
+      if (latch.timedOut) {
+        // A timed-out create may still land late: no reconciliation, no delete.
+        const details = await this.settleTimedOutOperation(transaction, operation, error);
+        throw this.operationFailure('create', transactionId, operation, error, {
+          ...details,
+          ...(targetId ? { targetId } : {}),
+        });
+      }
+      targetId = await this.compensateFailedCreate(
         transaction,
         operation,
         error,
-        compensation,
-        `Create operation ${operation.id} failed with an unresolved side effect`,
+        targetId,
+        hooks,
+        latch,
       );
-      throw new TransactionError(
-        'TRANSACTION_OPERATION_FAILED',
-        `Transactional create failed: ${operation.error}`,
-        {
-          transactionId,
-          operationId: operation.id,
-          targetId,
-          compensation,
-          cause: operation.error,
-        },
-      );
+      throw this.operationFailure('create', transactionId, operation, error, {
+        targetId,
+        ...(latch.timedOut ? { writeOutcome: 'unknown', timedOut: true } : {}),
+      });
     }
+  }
+
+  private async compensateFailedCreate<TResult>(
+    transaction: TransactionRecord,
+    operation: TransactionOperation,
+    error: unknown,
+    knownTargetId: string | undefined,
+    hooks: TransactionalCreateHooks<TResult>,
+    latch: TimeoutLatch,
+  ): Promise<string | undefined> {
+    const latched: TransactionalCreateHooks<TResult> = {
+      ...hooks,
+      exists: (id) => latch.run(() => hooks.exists(id)),
+      remove: (id) => latch.run(() => hooks.remove(id)),
+      ...(hooks.reconcile
+        ? {
+            reconcile: () =>
+              latch.run(() => (hooks.reconcile as NonNullable<typeof hooks.reconcile>)()),
+          }
+        : {}),
+    };
+    const reconciliation = knownTargetId
+      ? { targetId: knownTargetId, noSideEffect: false }
+      : await this.reconcileCreateFailure(latched);
+    const targetId = reconciliation.targetId;
+    if (targetId) operation.target.id = targetId;
+    const compensation = reconciliation.noSideEffect
+      ? 'not-needed'
+      : await this.compensateCreate(targetId, latched);
+    this.recordFailedOperation(
+      transaction,
+      operation,
+      error,
+      compensation,
+      `Create operation ${operation.id} failed with an unresolved side effect`,
+    );
+    return targetId;
   }
 
   private async compensateDelete<TResult>(
@@ -550,13 +653,12 @@ export class TransactionManager {
       beforeSnapshot,
     );
 
-    if (hooks.nativeSchematicScope) {
-      operation.nativeSchematicScope = structuredClone(hooks.nativeSchematicScope);
-    }
+    bindNativeScope(operation, hooks);
+    const latch = new TimeoutLatch();
 
     try {
-      const result = await hooks.apply();
-      if (await hooks.exists()) {
+      const result = await latch.run(() => hooks.apply());
+      if (await latch.run(() => hooks.exists())) {
         throw new Error(`Primitive ${targetId} still exists after delete`);
       }
       operation.afterSnapshot = { exists: false };
@@ -566,10 +668,21 @@ export class TransactionManager {
       transaction.updatedAt = nowIso();
       return { result, operation: structuredClone(operation) };
     } catch (error) {
+      latch.note(error);
+      if (latch.timedOut) {
+        // A timed-out delete may still land late: never recreate after it.
+        const details = await this.settleTimedOutOperation(transaction, operation, error);
+        throw this.operationFailure('delete', transactionId, operation, error, details);
+      }
       const { compensation, restoredTargetId } = await this.compensateDelete(
         operation,
         beforeSnapshot,
-        hooks,
+        {
+          ...hooks,
+          exists: () => latch.run(() => hooks.exists()),
+          getSnapshot: () => latch.run(() => hooks.getSnapshot()),
+          recreate: (snapshot) => latch.run(() => hooks.recreate(snapshot)),
+        },
       );
       this.recordFailedOperation(
         transaction,
@@ -579,17 +692,10 @@ export class TransactionManager {
         `Delete operation ${operation.id} failed and automatic compensation failed`,
         restoredTargetId,
       );
-      throw new TransactionError(
-        'TRANSACTION_OPERATION_FAILED',
-        `Transactional delete failed: ${operation.error}`,
-        {
-          transactionId,
-          operationId: operation.id,
-          restoredTargetId,
-          compensation,
-          cause: operation.error,
-        },
-      );
+      throw this.operationFailure('delete', transactionId, operation, error, {
+        restoredTargetId,
+        ...(latch.timedOut ? { writeOutcome: 'unknown', timedOut: true } : {}),
+      });
     }
   }
 
@@ -703,7 +809,7 @@ export class TransactionManager {
   private async rollbackOperation(
     operation: TransactionOperation,
     hooks: RollbackHooks,
-  ): Promise<boolean> {
+  ): Promise<'restored' | 'failed' | 'timed-out'> {
     try {
       const restoreResult = (await hooks.restore(structuredClone(operation))) ?? {};
       if (restoreResult.restoredTargetId) {
@@ -715,12 +821,14 @@ export class TransactionManager {
       operation.state = 'rolled-back';
       operation.compensation = 'restored';
       operation.rolledBackAt = nowIso();
-      return true;
+      return 'restored';
     } catch (error) {
       operation.state = 'failed';
       operation.compensation = 'failed';
       operation.error = error instanceof Error ? error.message : String(error);
-      return false;
+      if (!isTransactionTimeout(error)) return 'failed';
+      operation.error = `Rollback outcome unknown after a timeout: ${operation.error}`;
+      return 'timed-out';
     }
   }
 
@@ -728,6 +836,7 @@ export class TransactionManager {
     transaction: TransactionRecord,
     restoredOperationIds: string[],
     failedOperationIds: string[],
+    timeout?: { skippedOperationIds: string[] },
   ): RollbackResult {
     transaction.rollbackComplete = failedOperationIds.length === 0;
     transaction.state = transaction.rollbackComplete ? 'rolled-back' : 'failed';
@@ -744,10 +853,16 @@ export class TransactionManager {
       failedOperationIds,
     };
     if (!transaction.rollbackComplete) {
+      const timedOut = timeout !== undefined;
       throw new TransactionError(
         'TRANSACTION_ROLLBACK_FAILED',
-        transaction.error ?? 'Transaction rollback failed',
-        result as unknown as Record<string, unknown>,
+        timedOut
+          ? 'Rollback stopped after a native timeout; the restore outcome is unknown and no further operation was restored'
+          : (transaction.error ?? 'Transaction rollback failed'),
+        {
+          ...result,
+          ...(timeout ? { writeOutcome: 'unknown', timedOut: true, ...timeout } : {}),
+        },
       );
     }
     return result;
@@ -777,9 +892,16 @@ export class TransactionManager {
 
     const restoredOperationIds: string[] = [];
     const failedOperationIds: string[] = [];
-    for (const operation of this.rollbackCandidates(transaction)) {
-      const restored = await this.rollbackOperation(operation, hooks);
-      (restored ? restoredOperationIds : failedOperationIds).push(operation.id);
+    const candidates = this.rollbackCandidates(transaction);
+    for (const [index, operation] of candidates.entries()) {
+      const outcome = await this.rollbackOperation(operation, hooks);
+      (outcome === 'restored' ? restoredOperationIds : failedOperationIds).push(operation.id);
+      if (outcome !== 'timed-out') continue;
+      // A timed-out restore may still land: no further native restore or read is sent.
+      const skippedOperationIds = candidates.slice(index + 1).map((skipped) => skipped.id);
+      return this.finalizeRollback(transaction, restoredOperationIds, failedOperationIds, {
+        skippedOperationIds,
+      });
     }
     return this.finalizeRollback(transaction, restoredOperationIds, failedOperationIds);
   }

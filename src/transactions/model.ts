@@ -19,6 +19,12 @@ export interface NativeSchematicScope {
   documentId: string;
 }
 
+/** Verified native PCB a PCB-primitive operation (and its restore) is bound to. */
+export interface NativePcbScope {
+  projectId?: string;
+  pcbId: string;
+}
+
 export interface TransactionTarget {
   type: 'schematic-primitive' | 'pcb-primitive';
   id: string;
@@ -31,6 +37,7 @@ export interface TransactionOperation {
   state: TransactionOperationState;
   target: TransactionTarget;
   nativeSchematicScope?: NativeSchematicScope;
+  nativePcbScope?: NativePcbScope;
   beforeSnapshot?: unknown;
   beforeHash?: string;
   afterSnapshot?: unknown;
@@ -80,6 +87,10 @@ export interface TransactionValidationGate {
 }
 
 export interface TransactionalModifyHooks<TResult = unknown> {
+  /** Verified page the modification (and any later restore) is bound to. */
+  nativeSchematicScope?: NativeSchematicScope;
+  /** Verified PCB the modification (and any later restore) is bound to. */
+  nativePcbScope?: NativePcbScope;
   getSnapshot: () => Promise<unknown>;
   apply: () => Promise<TResult>;
   restore: (snapshot: unknown) => Promise<unknown>;

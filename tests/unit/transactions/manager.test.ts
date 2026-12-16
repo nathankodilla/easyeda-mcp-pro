@@ -1330,3 +1330,149 @@ describe('stable snapshot encoding', () => {
     expect(() => stableStringify(unsafe)).toThrow('Forbidden snapshot key');
   });
 });
+
+describe('typed timeouts inside transactional operations (Codex R8 #4)', () => {
+  const timeout = (code = 'BRIDGE_TIMEOUT') =>
+    Object.assign(new Error('Bridge request timed out after 1000ms'), { code });
+
+  it.each(['BRIDGE_TIMEOUT', 'BRIDGE_TIMEOUT_LOCKED'])(
+    'settles a %s modification as unknown with one diagnostic read and no restore',
+    async (code) => {
+      const manager = new TransactionManager();
+      const transaction = manager.begin({ documentId: `doc-${code}` });
+      const getSnapshot = vi.fn(async () => ({ value: 'before' }));
+      const restore = vi.fn(async () => undefined);
+      const error = await manager
+        .runModify(transaction.id, 'prim-1', {
+          getSnapshot,
+          apply: async () => {
+            throw Object.assign(new Error('native refused'), { code });
+          },
+          restore,
+        })
+        .catch((caught: unknown) => caught);
+      expect(error).toMatchObject({
+        code: 'TRANSACTION_OPERATION_FAILED',
+        details: {
+          writeOutcome: 'unknown',
+          timedOut: true,
+          compensation: 'failed',
+          diagnostic: 'matches-before',
+        },
+      });
+      // One snapshot before the write plus exactly one diagnostic read; never a restore.
+      expect(getSnapshot).toHaveBeenCalledTimes(2);
+      expect(restore).not.toHaveBeenCalled();
+      expect(manager.get(transaction.id)).toMatchObject({
+        state: 'failed',
+        rollbackComplete: false,
+        operations: [expect.objectContaining({ state: 'failed', compensation: 'failed' })],
+      });
+    },
+  );
+
+  it('never restores after the compensation read itself times out', async () => {
+    const manager = new TransactionManager();
+    const transaction = manager.begin({ documentId: 'doc-comp-timeout' });
+    let reads = 0;
+    const restore = vi.fn(async () => undefined);
+    const error = await manager
+      .runModify(transaction.id, 'prim-1', {
+        getSnapshot: async () => {
+          reads += 1;
+          if (reads > 1) throw timeout();
+          return { value: 'before' };
+        },
+        apply: async () => {
+          throw new Error('post-write read-back mismatch');
+        },
+        restore,
+      })
+      .catch((caught: unknown) => caught);
+    expect(error).toMatchObject({
+      details: { writeOutcome: 'unknown', timedOut: true, compensation: 'failed' },
+    });
+    expect(restore).not.toHaveBeenCalled();
+    expect(reads).toBe(2);
+  });
+
+  it('neither reconciles nor removes after a timed-out create', async () => {
+    const manager = new TransactionManager();
+    const transaction = manager.begin({ documentId: 'doc-create-timeout' });
+    const reconcile = vi.fn(async () => ({ status: 'created' as const, targetId: 'late-1' }));
+    const remove = vi.fn(async () => undefined);
+    const exists = vi.fn(async () => true);
+    const error = await manager
+      .runCreate(transaction.id, 'component:new', {
+        apply: async () => {
+          throw timeout();
+        },
+        getSnapshot: async () => ({}),
+        remove,
+        exists,
+        reconcile,
+      })
+      .catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ details: { writeOutcome: 'unknown', timedOut: true } });
+    expect(reconcile).not.toHaveBeenCalled();
+    expect(exists).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+    expect(manager.get(transaction.id)).toMatchObject({ state: 'failed', rollbackComplete: false });
+  });
+
+  it('never recreates after a timed-out delete', async () => {
+    const manager = new TransactionManager();
+    const transaction = manager.begin({ documentId: 'doc-delete-timeout' });
+    const recreate = vi.fn(async () => ({ targetId: 'new' }));
+    const exists = vi.fn(async () => false);
+    const error = await manager
+      .runDelete(transaction.id, 'wire-1', {
+        getSnapshot: async () => ({ primitiveId: 'wire-1', kind: 'wire' }),
+        apply: async () => {
+          throw timeout('BRIDGE_TIMEOUT_LOCKED');
+        },
+        exists,
+        recreate,
+      })
+      .catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ details: { writeOutcome: 'unknown', timedOut: true } });
+    expect(exists).not.toHaveBeenCalled();
+    expect(recreate).not.toHaveBeenCalled();
+  });
+
+  it('stops a rollback at the first timed-out restore and touches no later operation', async () => {
+    const manager = new TransactionManager();
+    const transaction = manager.begin({ documentId: 'doc-rollback-timeout' });
+    for (const id of ['first', 'second']) {
+      let value = 'before';
+      await manager.runModify(transaction.id, id, {
+        getSnapshot: async () => ({ id, value }),
+        apply: async () => {
+          value = 'after';
+        },
+        restore: async () => undefined,
+      });
+    }
+    const restored: string[] = [];
+    const error = await manager
+      .rollback(transaction.id, {
+        restore: async (operation) => {
+          restored.push(operation.target.id);
+          throw timeout();
+        },
+        verify: async () => true,
+      })
+      .catch((caught: unknown) => caught);
+    // Reverse order: 'second' timed out, so 'first' is never sent.
+    expect(restored).toEqual(['second']);
+    expect(error).toMatchObject({
+      code: 'TRANSACTION_ROLLBACK_FAILED',
+      details: {
+        writeOutcome: 'unknown',
+        timedOut: true,
+        skippedOperationIds: [expect.any(String)],
+      },
+    });
+    expect(manager.get(transaction.id)).toMatchObject({ state: 'failed', rollbackComplete: false });
+  });
+});

@@ -482,7 +482,7 @@ describe('scoped drawing snapshot transport evidence', () => {
         'text',
         scope,
       ),
-    ).rejects.toThrow('Native drawing snapshot target');
+    ).rejects.toThrow('Native page-bound read target');
   });
 });
 
@@ -572,7 +572,16 @@ describe('scoped schematic deletion rollback', () => {
       }
       if (method === 'schematic.recreatePrimitiveSnapshot')
         return { primitiveId: 'wire-new', snapshot: restored };
-      if (method === 'schematic.getPrimitiveSnapshot') return restored;
+      if (method === 'schematic.getPrimitiveSnapshot')
+        return {
+          ...restored,
+          targetDocument: {
+            uuid: params.expectedSchematicPageUuid,
+            projectUuid: params.expectedProjectUuid,
+            documentType: 'schematic',
+            name: 'P1',
+          },
+        };
       throw new Error('Unexpected bridge method ' + method);
     });
     return { manager, transaction, call, bridge: { call } as unknown as TransactionBridgeCaller };
@@ -667,5 +676,78 @@ describe('wire orientation after native rollback', () => {
     await expect(exerciseWireRollback(different)).rejects.toMatchObject({
       code: 'TRANSACTION_ROLLBACK_FAILED',
     });
+  });
+});
+
+describe('page-bound transaction reads keep timeouts typed', () => {
+  it('rethrows a timed-out focus identity read instead of a generic scope refusal', async () => {
+    const { assertFocusedSchematicScope } =
+      await import('../../../src/transactions/schematic-scope.js');
+    const timeout = Object.assign(new Error('Bridge request timed out'), {
+      code: 'BRIDGE_TIMEOUT',
+    });
+    const call = vi.fn(async () => {
+      throw timeout;
+    });
+    await expect(assertFocusedSchematicScope({ call } as never, 'project-1')).rejects.toBe(timeout);
+  });
+
+  it('refuses a pin rollback read-back that names a different component or pin', async () => {
+    const manager = new TransactionManager();
+    const transaction = manager.begin({ documentId: 'project-1' });
+    const pin = (noConnected: boolean) => ({
+      schemaVersion: 'schematic-pin-no-connect-snapshot/v1',
+      projectId: 'project-1',
+      componentPrimitiveId: 'comp-1',
+      pinPrimitiveId: 'pin-1',
+      pinNumber: '3',
+      noConnected,
+    });
+    let state = true;
+    await manager.runModify(transaction.id, 'pin-1', {
+      getSnapshot: async () => pin(state),
+      apply: async () => {
+        state = false;
+      },
+      restore: async () => undefined,
+    });
+    const call = vi.fn(async (method: string) => {
+      if (method === 'schematic.setPinNoConnect') return { noConnected: true };
+      // Missing component/pin identity must not fall back to the requested one.
+      if (method === 'schematic.getPinNoConnect')
+        return { pinPrimitiveId: 'pin-1', noConnected: true };
+      throw new Error('unexpected ' + method);
+    });
+    await expect(
+      rollbackEasyedaTransaction(manager, transaction.id, {
+        call,
+      } as unknown as TransactionBridgeCaller),
+    ).rejects.toMatchObject({ code: 'TRANSACTION_ROLLBACK_FAILED' });
+  });
+
+  it('refuses to send a PCB-primitive operation through the schematic rollback', async () => {
+    const manager = new TransactionManager();
+    const transaction = manager.begin({ documentId: 'active-pcb:c1' });
+    let x = 0;
+    await manager.runModify(
+      transaction.id,
+      'c1',
+      {
+        nativePcbScope: { pcbId: 'pcb-1' },
+        getSnapshot: async () => ({ x }),
+        apply: async () => {
+          x = 5;
+        },
+        restore: async () => undefined,
+      },
+      'pcb-primitive',
+    );
+    const call = vi.fn();
+    await expect(
+      rollbackEasyedaTransaction(manager, transaction.id, {
+        call,
+      } as unknown as TransactionBridgeCaller),
+    ).rejects.toMatchObject({ code: 'TRANSACTION_ROLLBACK_FAILED' });
+    expect(call).not.toHaveBeenCalled();
   });
 });
