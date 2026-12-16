@@ -607,3 +607,107 @@ describe('board project pin (name-based writes)', () => {
     expect(out.writeOutcome).toBe('unknown');
   });
 });
+
+describe('R3 review: inventory identity, copy freshness and timeout budget', () => {
+  const deleteP1 = { kind: 'pcb', action: 'delete', uuid: 'p1', confirmName: 'Main', ...APPLY };
+
+  it('treats a malformed post-delete listing as unknown, never as absence (#12)', async () => {
+    for (const after of [[null], [{ name: 'no uuid' }], [{ uuid: 'p2' }, { uuid: 'p2' }]]) {
+      const state = { pcbs: [{ uuid: 'p1', name: 'Main' }] as unknown[] };
+      const { run } = setup(
+        pcbHandlers(state as { pcbs: Array<Record<string, unknown>> }, {
+          'DMT_Pcb.deletePcb': () => {
+            state.pcbs = after;
+            return true;
+          },
+        }),
+      );
+      const out = await run(deleteP1);
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false, success: false });
+    }
+  });
+
+  it('refuses a malformed pre-write listing instead of dropping rows (#12)', async () => {
+    const { run, writes } = setup(
+      pcbHandlers({ pcbs: [{ uuid: 'p1', name: 'Main' }, 7] as never }),
+    );
+    const out = await run(deleteP1);
+    expect(out).toMatchObject({ writeOutcome: 'not_attempted', errorCode: 'PREFLIGHT_FAILED' });
+    expect(writes()).toEqual([]);
+  });
+
+  it('rejects an indeterminate focus during delete preflight (#12)', async () => {
+    const focusless = setup(
+      pcbHandlers(
+        { pcbs: [{ uuid: 'p1', name: 'Main' }] },
+        { 'DMT_SelectControl.getCurrentDocumentInfo': () => ({ documentType: 3 }) },
+      ),
+    );
+    const a = await focusless.run(deleteP1);
+    expect(a.errorCode).toBe('FOCUSED_DOCUMENT_UNKNOWN');
+    const malformedPages = setup({
+      ...common,
+      'DMT_Schematic.getAllSchematicsInfo': () => [
+        { uuid: 's1', name: 'Sch', page: [{ uuid: 'pg1' }, { name: 'no uuid' }] },
+      ],
+    });
+    const b = await malformedPages.run({
+      kind: 'schematic',
+      action: 'delete',
+      uuid: 's1',
+      confirmName: 'Sch',
+      ...APPLY,
+    });
+    expect(b.errorCode).toBe('FOCUSED_DOCUMENT_UNKNOWN');
+    expect([...focusless.writes(), ...malformedPages.writes()]).toEqual([]);
+  });
+
+  it('does not verify a copy that returned an identity listed before the copy (#11)', async () => {
+    const { run } = setup(
+      pcbHandlers({ pcbs: [{ uuid: 'p1', name: 'Main' }] }, { 'DMT_Pcb.copyPcb': () => 'p1' }),
+    );
+    const out = await run({ kind: 'pcb', action: 'copy', uuid: 'p1', ...APPLY });
+    expect(out).toMatchObject({
+      success: false,
+      writeOutcome: 'unknown',
+      verified: false,
+      errorCode: 'COPY_NOT_FRESH',
+      readBack: { newIds: [] },
+    });
+  });
+
+  it('needs full pre/post equality before a failed copy is not_applied (#15)', async () => {
+    const state = {
+      pcbs: [
+        { uuid: 'p1', name: 'Main' },
+        { uuid: 'p2', name: 'Old' },
+      ],
+    };
+    const { run } = setup(
+      pcbHandlers(state, {
+        'DMT_Pcb.copyPcb': () => {
+          state.pcbs = [{ uuid: 'p1', name: 'Main' }];
+          return null;
+        },
+      }),
+    );
+    const out = await run({ kind: 'pcb', action: 'copy', uuid: 'p1', ...APPLY });
+    expect(out).toMatchObject({ writeOutcome: 'unknown', readBack: { newIds: [] } });
+  });
+
+  it('makes no read-back calls after a timed-out write (#17)', async () => {
+    const { run, paths } = setup(
+      pcbHandlers(
+        { pcbs: [{ uuid: 'p1', name: 'Main' }] },
+        {
+          'DMT_Pcb.deletePcb': () => {
+            throw Object.assign(new Error('timed out'), { code: 'BRIDGE_TIMEOUT' });
+          },
+        },
+      ),
+    );
+    const out = await run(deleteP1);
+    expect(out).toMatchObject({ writeOutcome: 'unknown', errorCode: 'BRIDGE_TIMEOUT' });
+    expect(paths.slice(paths.indexOf('DMT_Pcb.deletePcb') + 1)).toEqual([]);
+  });
+});

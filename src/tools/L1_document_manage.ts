@@ -240,23 +240,40 @@ interface NativeCall {
 interface KindSpec {
   listPath: string;
   idOf(item: Rec): string | undefined;
-  /** UUIDs that, when focused in the editor, make deleting this item unsafe. */
-  protectedIds(item: Rec): string[];
+  /** UUIDs that, when focused, make deleting this item unsafe; undefined when malformed. */
+  protectedIds(item: Rec): string[] | undefined;
   rename(id: string, name: string): NativeCall;
   copy(id: string, input: Input, item: Rec): NativeCall;
   remove(id: string): NativeCall;
   copyMismatches(input: Input, source: Rec, copy: Rec): string[];
 }
 
-function pageIds(schematic: unknown): string[] {
-  const pages = isRec(schematic) && Array.isArray(schematic.page) ? schematic.page : [];
-  return pages.flatMap((page) => (isRec(page) && str(page.uuid) ? [String(page.uuid)] : []));
+/** Page UUIDs of a schematic record; undefined when the page list or any entry is malformed. */
+function pageIds(schematic: unknown): string[] | undefined {
+  if (!isRec(schematic) || !Array.isArray(schematic.page)) return undefined;
+  const ids = schematic.page.map((page) => (isRec(page) ? str(page.uuid) : undefined));
+  return ids.every((id) => id !== undefined) ? (ids as string[]) : undefined;
 }
 
-function childUuid(item: Rec, key: string): string[] {
+/** An absent child is fine; a present child without a UUID is indeterminate. */
+function childUuid(item: Rec, key: string): string[] | undefined {
   const child = item[key];
-  return isRec(child) && str(child.uuid) ? [String(child.uuid)] : [];
+  if (child === undefined || child === null) return [];
+  return isRec(child) && str(child.uuid) ? [String(child.uuid)] : undefined;
 }
+
+function allIds(...parts: Array<string[] | undefined>): string[] | undefined {
+  return parts.every((part) => part !== undefined) ? parts.flat() : undefined;
+}
+
+function boardProtectedIds(item: Rec): string[] | undefined {
+  const schematic = item.schematic;
+  const pages = schematic === undefined || schematic === null ? [] : pageIds(schematic);
+  return allIds(childUuid(item, 'pcb'), childUuid(item, 'schematic'), pages);
+}
+
+const uuidOf = (item: Rec): string[] | undefined =>
+  str(item.uuid) ? [String(item.uuid)] : undefined;
 
 function boardMismatch(input: Input, copy: Rec): string[] {
   if (input.targetBoardName === undefined || copy.parentBoardName === input.targetBoardName)
@@ -268,7 +285,7 @@ const KIND_SPECS: Record<Kind, KindSpec> = {
   schematic: {
     listPath: 'DMT_Schematic.getAllSchematicsInfo',
     idOf: (item) => str(item.uuid),
-    protectedIds: (item) => [...(str(item.uuid) ? [String(item.uuid)] : []), ...pageIds(item)],
+    protectedIds: (item) => allIds(uuidOf(item), pageIds(item)),
     rename: (id, name) => ({ path: 'DMT_Schematic.modifySchematicName', args: [id, name] }),
     copy: (id, input) => ({
       path: 'DMT_Schematic.copySchematic',
@@ -280,7 +297,7 @@ const KIND_SPECS: Record<Kind, KindSpec> = {
   schematic_page: {
     listPath: 'DMT_Schematic.getAllSchematicPagesInfo',
     idOf: (item) => str(item.uuid),
-    protectedIds: (item) => (str(item.uuid) ? [String(item.uuid)] : []),
+    protectedIds: uuidOf,
     rename: (id, name) => ({ path: 'DMT_Schematic.modifySchematicPageName', args: [id, name] }),
     // Without a target the native copy uses the *focused* schematic; always pass one.
     copy: (id, input, item) => ({
@@ -298,7 +315,7 @@ const KIND_SPECS: Record<Kind, KindSpec> = {
   pcb: {
     listPath: 'DMT_Pcb.getAllPcbsInfo',
     idOf: (item) => str(item.uuid),
-    protectedIds: (item) => (str(item.uuid) ? [String(item.uuid)] : []),
+    protectedIds: uuidOf,
     rename: (id, name) => ({ path: 'DMT_Pcb.modifyPcbName', args: [id, name] }),
     copy: (id, input) => ({ path: 'DMT_Pcb.copyPcb', args: [id, input.targetBoardName] }),
     remove: (id) => ({ path: 'DMT_Pcb.deletePcb', args: [id] }),
@@ -307,11 +324,7 @@ const KIND_SPECS: Record<Kind, KindSpec> = {
   board: {
     listPath: 'DMT_Board.getAllBoardsInfo',
     idOf: (item) => str(item.name),
-    protectedIds: (item) => [
-      ...childUuid(item, 'pcb'),
-      ...childUuid(item, 'schematic'),
-      ...pageIds(item.schematic),
-    ],
+    protectedIds: boardProtectedIds,
     rename: (id, name) => ({ path: 'DMT_Board.modifyBoardName', args: [id, name] }),
     copy: (id) => ({ path: 'DMT_Board.copyBoard', args: [id] }),
     remove: (id) => ({ path: 'DMT_Board.deleteBoard', args: [id] }),
@@ -331,10 +344,34 @@ function findById(kind: Kind, items: readonly Rec[] | undefined, id: string): Re
   return items?.find((item) => KIND_SPECS[kind].idOf(item) === id);
 }
 
+/** Identity fields every row of a listing must carry; the first one is the unique key. */
+const ROW_KEYS: Record<string, readonly string[]> = {
+  'DMT_Schematic.getAllSchematicsInfo': ['uuid'],
+  'DMT_Schematic.getAllSchematicPagesInfo': ['uuid', 'parentSchematicUuid'],
+  'DMT_Pcb.getAllPcbsInfo': ['uuid'],
+  'DMT_Board.getAllBoardsInfo': ['name'],
+};
+
+const TRUNCATED = new Set(['[MaxDepth]', '[Circular]']);
+
+function validRow(row: unknown, keys: readonly string[]): row is Rec {
+  return isRec(row) && keys.every((key) => str(row[key]) && !TRUNCATED.has(String(row[key])));
+}
+
+/**
+ * A listing is evidence only when every row carries its identity: a malformed, truncated or
+ * duplicated row makes the whole inventory unreadable, never proof of absence.
+ */
 async function listItems(ctx: ToolContext, path: string, depth = LIST_DEPTH): Promise<Rec[]> {
   const value = await callNative(ctx, path, [], { maxDepth: depth });
   if (!Array.isArray(value)) throw new Error(`${path} returned no list.`);
-  return value.filter(isRec);
+  const keys = ROW_KEYS[path] ?? ['uuid'];
+  if (!value.every((row) => validRow(row, keys)))
+    throw new Error(`${path} returned a malformed row; the inventory is unreadable.`);
+  const rows = [...(value as Rec[])];
+  if (new Set(rows.map((row) => row[keys[0] ?? 'uuid'])).size !== rows.length)
+    throw new Error(`${path} returned duplicate identities; the inventory is unreadable.`);
+  return rows;
 }
 
 async function currentProjectUuid(ctx: ToolContext): Promise<string | undefined> {
@@ -390,7 +427,17 @@ async function focusedCheck(ctx: ToolContext, kind: Kind, target: Rec): Promise<
     };
   }
   const focused = str(info.uuid);
-  return focused !== undefined && KIND_SPECS[kind].protectedIds(target).includes(focused)
+  const protectedIds = KIND_SPECS[kind].protectedIds(target);
+  if (focused === undefined || protectedIds === undefined) {
+    return {
+      code: 'FOCUSED_DOCUMENT_UNKNOWN',
+      text:
+        focused === undefined
+          ? 'The focused document has no UUID, so it cannot be compared with the target; focus another document and retry.'
+          : 'The target record lists malformed children, so focus protection cannot be checked.',
+    };
+  }
+  return protectedIds.includes(focused)
     ? {
         code: 'TARGET_IS_FOCUSED',
         text: 'The target (or one of its pages) is the focused document; focus another document first.',
@@ -613,6 +660,9 @@ async function observe(ctx: ToolContext, c: Context): Promise<Observation> {
   return { ready, ...(items && sameProject ? { items } : {}) };
 }
 
+const TIMEOUT_SKIPPED =
+  'READ_BACK_SKIPPED: the write timed out, so the project tree was not read back; list the documents before any retry.';
+
 const UNKNOWN_HINT =
   'The project tree refreshes asynchronously: list the documents again before any retry. No automatic retry was made.';
 
@@ -680,6 +730,28 @@ function newIdsOf(c: Context, obs: Observation): string[] {
   return (obs.items ?? []).map(spec.idOf).filter((id): id is string => !!id && !known.has(id));
 }
 
+/** Every pre-write identity is still listed and nothing was added: full equality. */
+function sameIdentities(c: Context, items: readonly Rec[]): boolean {
+  const spec = KIND_SPECS[c.input.kind];
+  const after = new Set(items.map(spec.idOf));
+  return items.length === c.before.length && c.before.every((item) => after.has(spec.idOf(item)));
+}
+
+function copyWithoutId(c: Context, attempt: Attempt, obs: Observation, readBack: unknown): Verdict {
+  if (obs.ready && obs.items !== undefined && sameIdentities(c, obs.items)) {
+    return {
+      writeOutcome: 'not_applied',
+      errorCode: 'NATIVE_COPY_FAILED',
+      errors: [`Native copy ${nativeLabel(attempt)} and the document listing is unchanged.`],
+      readBack,
+    };
+  }
+  return unknownVerdict(
+    `Native copy ${nativeLabel(attempt)}; read-back is inconclusive.`,
+    readBack,
+  );
+}
+
 function copyVerdict(c: Context, attempt: Attempt, obs: Observation): Verdict {
   const returned = str(attempt.value);
   const newIds = newIdsOf(c, obs);
@@ -689,19 +761,17 @@ function copyVerdict(c: Context, attempt: Attempt, obs: Observation): Verdict {
     after: obs.items?.length ?? null,
     newIds,
   };
-  if (returned === undefined) {
-    if (obs.ready && obs.items !== undefined && newIds.length === 0) {
-      return {
-        writeOutcome: 'not_applied',
-        errorCode: 'NATIVE_COPY_FAILED',
-        errors: [`Native copy ${nativeLabel(attempt)} and no new document appeared.`],
+  if (returned === undefined) return copyWithoutId(c, attempt, obs, readBack);
+  if (findById(c.input.kind, c.before, returned)) {
+    // The returned identity existed before the copy (for example the source itself).
+    return {
+      ...unknownVerdict(
+        `Native copy returned ${returned}, which was listed before the copy; no new document is proven.`,
         readBack,
-      };
-    }
-    return unknownVerdict(
-      `Native copy ${nativeLabel(attempt)}; read-back is inconclusive.`,
-      readBack,
-    );
+        'COPY_NOT_FRESH',
+      ),
+      result: { id: returned },
+    };
   }
   const copy = findById(c.input.kind, obs.items, returned);
   if (!copy || !obs.ready) {
@@ -794,13 +864,12 @@ async function apply(ctx: ToolContext, c: Context): Promise<Output> {
   const error = attempt.error;
   const notSent = error !== undefined ? notSentCode(error) : undefined;
   if (notSent) return rejected(c, notSent, message(error), c.warnings);
-  // One read-back only; a timeout is always unknown, whatever the listing shows.
-  const obs = await observe(ctx, c);
-  const observed = VERDICTS[c.input.action](c, attempt, obs);
+  // A timeout is always unknown: the multi-call read-back (readiness, listing, project) is
+  // skipped rather than reported. Otherwise one read-back, never a retry.
   const verdict =
     error !== undefined && isBridgeTimeout(error)
-      ? unknownVerdict(message(error), observed.readBack, 'BRIDGE_TIMEOUT')
-      : observed;
+      ? unknownVerdict(message(error), { skipped: TIMEOUT_SKIPPED }, 'BRIDGE_TIMEOUT')
+      : VERDICTS[c.input.action](c, attempt, await observe(ctx, c));
   return buildOutput(c, { ...verdict, warnings: [...c.warnings, ...(verdict.warnings ?? [])] });
 }
 

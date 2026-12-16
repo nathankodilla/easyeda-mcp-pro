@@ -67,6 +67,11 @@ export interface NativeOp<S> {
   /** Problems detectable without any bridge call. */
   staticProblems: string[];
   readState: (ctx: ToolContext, pin: PinnedTargetDocument) => Promise<S>;
+  /**
+   * Optional diagnostic read after a bridge timeout. It must issue exactly ONE native call;
+   * without it a timed-out write gets no read-back at all (the outcome is unknown anyway).
+   */
+  timeoutReadState?: (ctx: ToolContext, pin: PinnedTargetDocument) => Promise<S>;
   preflight: (before: S) => string[];
   write: NativeOpWrite;
   /** Read-back mismatches against the request (empty = verified). */
@@ -223,16 +228,36 @@ async function runWrite<S>(
   }
 }
 
+type StateReader<S> = (ctx: ToolContext, pin: PinnedTargetDocument) => Promise<S>;
+
 async function readAfter<S>(
   ctx: ToolContext,
-  op: NativeOp<S>,
+  read: StateReader<S>,
   pin: PinnedTargetDocument,
 ): Promise<{ state?: S; error?: string }> {
   try {
-    return { state: await op.readState(ctx, pin) };
+    return { state: await read(ctx, pin) };
   } catch (error) {
     return { error: describeError(error, 'read-back') };
   }
+}
+
+export const TIMEOUT_READ_SKIPPED =
+  'READ_BACK_SKIPPED: the write timed out, so no multi-call read-back was made; read the state before any retry.';
+
+/** One read-back, never a retry; a timeout gets at most one single-call diagnostic read. */
+function readAfterWrite<S>(
+  ctx: ToolContext,
+  op: NativeOp<S>,
+  pin: PinnedTargetDocument,
+  run: WriteRun,
+): Promise<{ state?: S; error?: string }> {
+  if (run.error === undefined) return readAfter(ctx, op.readState, pin);
+  if (refusedBeforeNative(run.error)) return Promise.resolve({});
+  if (!isBridgeTimeout(run.error)) return readAfter(ctx, op.readState, pin);
+  return op.timeoutReadState
+    ? readAfter(ctx, op.timeoutReadState, pin)
+    : Promise.resolve({ error: TIMEOUT_READ_SKIPPED });
 }
 
 function failedOutcome<S>(
@@ -328,10 +353,7 @@ export async function runNativeOp<S>(
     return buildOpOutput(frame, [], { writeOutcome: 'not_attempted', readBack: summary });
   }
   const run = await runWrite(ctx, op, pinned);
-  // One read-back, never a retry: a timeout or native error may follow a committed write.
-  const after =
-    run.error !== undefined && refusedBeforeNative(run.error)
-      ? {}
-      : await readAfter(ctx, op, pinned);
+  // A timeout or native error may follow a committed write: read back, never retry.
+  const after = await readAfterWrite(ctx, op, pinned, run);
   return applyResult(frame, op, run, before, after);
 }

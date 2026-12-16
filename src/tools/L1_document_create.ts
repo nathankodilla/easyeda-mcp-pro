@@ -207,8 +207,14 @@ function referencePreflights(input: CreateInput): Array<[string, unknown[], stri
 
 async function listItems(ctx: ToolContext, kind: Kind): Promise<Rec[]> {
   const value = await callNative(ctx, KIND_SPECS[kind].listPath, [], { maxDepth: LIST_DEPTH });
-  if (!Array.isArray(value)) throw new Error(`${KIND_SPECS[kind].listPath} returned no list.`);
-  return value.filter(isRec);
+  const path = KIND_SPECS[kind].listPath;
+  if (!Array.isArray(value)) throw new Error(`${path} returned no list.`);
+  // Every row must carry its identity: a malformed or duplicated row makes the listing
+  // unreadable rather than silently shorter (an unreadable inventory is never absence).
+  const ids = value.map((row) => (isRec(row) ? KIND_SPECS[kind].idOf(row) : undefined));
+  if (ids.some((id) => id === undefined) || new Set(ids).size !== ids.length)
+    throw new Error(`${path} returned a malformed or duplicated row; the listing is unreadable.`);
+  return [...(value as Rec[])];
 }
 
 function idsOf(kind: Kind, items: Rec[]): string[] {
@@ -346,15 +352,21 @@ function confirmCreated(
   readBack: ReadBack,
 ): CreateOutput {
   const spec = KIND_SPECS[input.kind];
+  // Only an identity absent before the write and listed after it proves a new document.
+  const fresh = readBack.newIds.includes(returned);
   const item = after?.find((candidate) => spec.idOf(candidate) === returned);
   const created = input.kind === 'board' ? { name: returned } : { id: returned };
-  if (!item) {
+  if (!item || !fresh) {
     return createResult(input, {
       success: false,
       status: 'unverified',
       writeOutcome: 'unknown',
-      errorCode: 'READBACK_UNCONFIRMED',
-      errors: ['The created document was not found in the project listing.'],
+      errorCode: item ? 'CREATE_NOT_FRESH' : 'READBACK_UNCONFIRMED',
+      errors: [
+        item
+          ? `Native create returned ${returned}, which was listed before the write; no new document is proven.`
+          : 'The created document was not found in the project listing.',
+      ],
       created,
       readBack,
       hint: 'The project tree updates asynchronously; list documents again before any retry.',
@@ -507,7 +519,9 @@ function busIds(value: unknown): Map<string, unknown> | undefined {
   const ids = new Map<string, unknown>();
   for (const bus of value) {
     const id = nativePrimitiveId(bus);
-    if (id) ids.set(id, nativeState(bus)?.BusName);
+    // A row without an identity, or a repeated one, makes the whole inventory unreadable.
+    if (id === undefined || ids.has(id)) return undefined;
+    ids.set(id, nativeState(bus)?.BusName);
   }
   return ids;
 }
@@ -533,6 +547,35 @@ function busUnknown(input: BusInput, errorCode: string, text: string, readBack?:
   });
 }
 
+function sameBusIds(before: Map<string, unknown>, after: Map<string, unknown>): boolean {
+  return before.size === after.size && [...before.keys()].every((key) => after.has(key));
+}
+
+/** No primitive returned: not_applied only when the post-list equals the pre-list exactly. */
+function busWithoutId(
+  input: BusInput,
+  before: Map<string, unknown>,
+  after: Map<string, unknown>,
+  readBack: unknown,
+): BusOutput {
+  if (!sameBusIds(before, after)) {
+    return busUnknown(
+      input,
+      'CREATE_OUTCOME_UNKNOWN',
+      'Native create returned no bus and the bus inventory changed.',
+      readBack,
+    );
+  }
+  return busResult(input, {
+    success: false,
+    status: 'not_applied',
+    writeOutcome: 'not_applied',
+    errorCode: 'NATIVE_CREATE_FAILED',
+    errors: ['SCH_PrimitiveBus.create returned no primitive and the bus inventory is unchanged.'],
+    readBack,
+  });
+}
+
 function busVerdict(
   input: BusInput,
   created: unknown,
@@ -542,31 +585,16 @@ function busVerdict(
   const id = nativePrimitiveId(created);
   const fresh = after ? [...after.keys()].filter((key) => !before.has(key)) : [];
   const readBack = { before: before.size, after: after?.size ?? null, newIds: fresh };
-  if (id === undefined && after === undefined) {
-    // An unreadable post-list is never proof that nothing was created.
-    return busUnknown(
-      input,
-      'READBACK_FAILED',
-      'SCH_PrimitiveBus.create returned no primitive and the buses could not be read back.',
-      readBack,
-    );
-  }
   if (id === undefined) {
-    return fresh.length > 0
+    // An unreadable post-list is never proof that nothing was created.
+    return after === undefined
       ? busUnknown(
           input,
-          'CREATE_OUTCOME_UNKNOWN',
-          'Native create returned no bus but a new bus appeared.',
+          'READBACK_FAILED',
+          'SCH_PrimitiveBus.create returned no primitive and the buses could not be read back.',
           readBack,
         )
-      : busResult(input, {
-          success: false,
-          status: 'not_applied',
-          writeOutcome: 'not_applied',
-          errorCode: 'NATIVE_CREATE_FAILED',
-          errors: ['SCH_PrimitiveBus.create returned no primitive and no new bus appeared.'],
-          readBack,
-        });
+      : busWithoutId(input, before, after, readBack);
   }
   const confirmed = after?.has(id) === true && after.get(id) === input.busName;
   return busResult(input, {

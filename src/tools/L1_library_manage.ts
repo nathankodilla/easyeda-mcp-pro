@@ -524,8 +524,10 @@ interface ManageContext {
   input: ManageInput;
   before: Rec;
   warnings: string[];
-  /** copy with newName: exact-name matches in the target library before the write. */
-  preCopyMatches?: number;
+  /** copy: identities a well-formed target-library search listed before the write. */
+  preTargetIds?: Set<string>;
+  /** delete apply: whether a well-formed name search listed the item before the write. */
+  preDeleteListed?: boolean;
 }
 
 type ManageExtras = Pick<ManageOutput, 'result' | 'preservation' | 'plan'>;
@@ -556,6 +558,21 @@ async function getLibraryItem(ctx: ToolContext, kind: ItemKind, uuid: string, li
 type ItemRead =
   { state: 'present'; item: Rec } | { state: 'absent' } | { state: 'unreadable'; error: string };
 
+/**
+ * get() documents `undefined` (null over the bridge) as "not found": that is the only absence
+ * signal. A record must carry the requested identity; anything else is unreadable.
+ */
+function classifyItem(item: unknown, uuid: string, libraryUuid: string): ItemRead {
+  if (item === undefined || item === null) return { state: 'absent' };
+  const library = isRecord(item) ? item.libraryUuid : undefined;
+  if (isRecord(item) && item.uuid === uuid && (library === undefined || library === libraryUuid))
+    return { state: 'present', item };
+  return {
+    state: 'unreadable',
+    error: `get(${uuid}) returned a malformed or mismatched record; absence is not proven.`,
+  };
+}
+
 async function readItem(
   ctx: ToolContext,
   kind: ItemKind,
@@ -563,22 +580,31 @@ async function readItem(
   libraryUuid: string,
 ): Promise<ItemRead> {
   try {
-    const item = await getLibraryItem(ctx, kind, uuid, libraryUuid);
-    return isRecord(item) ? { state: 'present', item } : { state: 'absent' };
+    return classifyItem(await getLibraryItem(ctx, kind, uuid, libraryUuid), uuid, libraryUuid);
   } catch (error) {
     return { state: 'unreadable', error: errorText(error) };
   }
 }
 
-/** Exact-name matches in a library, or undefined when the search is unusable. */
-async function countNamed(ctx: ToolContext, kind: ItemKind, libraryUuid: string, name: string) {
+/**
+ * One keyed search page, or undefined when it is unusable: a non-list or any row without an
+ * identity. Search results are paged and may be unindexed, so an empty or short list is
+ * never proof that an item is absent; only identities it does list count as evidence.
+ */
+async function searchIdentities(
+  ctx: ToolContext,
+  kind: ItemKind,
+  libraryUuid: string,
+  name: string,
+): Promise<SearchItem[] | undefined> {
   try {
     const found = await callNative(ctx, `${ITEM_CLASS[kind]}.search`, [name, libraryUuid], {
       timeoutMs: READ_TIMEOUT_MS,
       maxDepth: 4,
     });
     if (!Array.isArray(found)) return undefined;
-    return projectSearchList(found).filter((item) => item.name === name).length;
+    const items = found.map(projectSearchItem);
+    return items.every((item) => item !== undefined) ? (items as SearchItem[]) : undefined;
   } catch {
     return undefined;
   }
@@ -599,6 +625,25 @@ function itemPlan(input: ManageInput): { path: string; args: unknown[] } {
   };
 }
 
+/** Capture target-library identities for the copy name and refuse a known name clash. */
+async function copyTargetCheck(ctx: ToolContext, c: ManageContext): Promise<Verdict | undefined> {
+  const name = c.input.newName ?? str(c.before.name);
+  const hits = name
+    ? await searchIdentities(ctx, c.input.kind, c.input.targetLibraryUuid ?? '', name)
+    : undefined;
+  if (hits === undefined) {
+    c.warnings.push('The target library could not be searched; copy freshness cannot be shown.');
+    return undefined;
+  }
+  c.preTargetIds = new Set(hits.map((item) => item.uuid));
+  if (c.input.newName !== undefined && hits.some((item) => item.name === c.input.newName))
+    return refusal(
+      'NAME_IN_USE',
+      `The target library already has an item named ${c.input.newName}.`,
+    );
+  return undefined;
+}
+
 async function managePreflightCheck(
   ctx: ToolContext,
   c: ManageContext,
@@ -611,21 +656,9 @@ async function managePreflightCheck(
   }
   if (c.input.action === 'rename' && c.input.newName === name)
     return refusal('NO_CHANGE', 'newName equals the current name.');
-  if (c.input.action === 'copy' && c.input.newName !== undefined) {
-    const matches = await countNamed(
-      ctx,
-      c.input.kind,
-      c.input.targetLibraryUuid ?? '',
-      c.input.newName,
-    );
-    if (matches !== undefined && matches > 0)
-      return refusal(
-        'NAME_IN_USE',
-        `The target library already has an item named ${c.input.newName}.`,
-      );
-    if (matches === undefined)
-      c.warnings.push('The target library could not be searched for name clashes.');
-    else c.preCopyMatches = matches;
+  if (c.input.action === 'copy') {
+    const clash = await copyTargetCheck(ctx, c);
+    if (clash) return clash;
   }
   if (c.input.action === 'delete')
     c.warnings.push('References from devices, designs or other libraries are not checked.');
@@ -697,14 +730,15 @@ async function deleteVerdict(ctx: ToolContext, c: ManageContext, attempt: ItemAt
   const after = await readItem(ctx, c.input.kind, c.input.uuid, c.input.libraryUuid);
   const label = nativeLabel(attempt.value, attempt.error);
   if (attempt.value === true && after.state === 'absent') {
-    // get() returning nothing is the only native absence signal; corroborate by name search.
-    const name = str(c.before.name);
-    const remaining = name ? await countNamedUuid(ctx, c.input, name) : undefined;
-    const corroborated = remaining === 0;
+    // get() returning nothing is the only native absence signal. Corroboration is identity
+    // based: a well-formed name search listed this UUID before the delete and not after.
+    const corroborated = c.preDeleteListed === true && (await stillListed(ctx, c)) === false;
     const readBack = { state: after.state, searchCorroborated: corroborated };
     const warnings = corroborated
       ? []
-      : ['Absence was observed through get() only; the name search did not corroborate it.'];
+      : [
+          'Absence was observed through get() only; no name search listed the item before the delete and dropped it after.',
+        ];
     return {
       verdict: { writeOutcome: 'applied', verified: corroborated, readBack, warnings } as Verdict,
       extras: {},
@@ -726,33 +760,33 @@ async function deleteVerdict(ctx: ToolContext, c: ManageContext, attempt: ItemAt
   };
 }
 
-/** Search hits that still carry the deleted UUID; undefined when the search is unusable. */
-async function countNamedUuid(ctx: ToolContext, input: ManageInput, name: string) {
-  try {
-    const found = await callNative(
-      ctx,
-      `${ITEM_CLASS[input.kind]}.search`,
-      [name, input.libraryUuid],
-      {
-        timeoutMs: READ_TIMEOUT_MS,
-        maxDepth: 4,
-      },
-    );
-    if (!Array.isArray(found)) return undefined;
-    return projectSearchList(found).filter((item) => item.uuid === input.uuid).length;
-  } catch {
-    return undefined;
-  }
+/**
+ * Whether a well-formed name search lists the item's UUID; undefined when the search is
+ * unusable or returned nothing (a zero-match page can be an unindexed search, not absence).
+ */
+async function stillListed(ctx: ToolContext, c: ManageContext): Promise<boolean | undefined> {
+  const name = str(c.before.name);
+  const hits = name
+    ? await searchIdentities(ctx, c.input.kind, c.input.libraryUuid, name)
+    : undefined;
+  return hits && hits.length > 0 ? hits.some((item) => item.uuid === c.input.uuid) : undefined;
 }
 
 async function copyVerdict(ctx: ToolContext, c: ManageContext, attempt: ItemAttempt) {
   const target = c.input.targetLibraryUuid ?? '';
   const label = nativeLabel(attempt.value, attempt.error);
   const returned = str(attempt.value);
-  if (returned === undefined) return copyWithoutId(ctx, c, label);
+  if (returned === undefined) return copyWithoutId(c, label);
+  const result = { uuid: returned, libraryUuid: target };
+  if (returned === c.input.uuid || c.preTargetIds?.has(returned) === true) {
+    const text = `Native copy returned ${returned}, an identity that existed before the copy; no new item is proven.`;
+    return {
+      verdict: unknownVerdict(text, { uuid: returned }, 'COPY_NOT_FRESH'),
+      extras: { result },
+    };
+  }
   const after = await readItem(ctx, c.input.kind, returned, target);
   const readBack = { state: after.state, uuid: returned };
-  const result = { uuid: returned, libraryUuid: target };
   if (after.state !== 'present') {
     return {
       verdict: unknownVerdict(
@@ -765,33 +799,31 @@ async function copyVerdict(ctx: ToolContext, c: ManageContext, attempt: ItemAtte
   }
   const name = str(after.item.name);
   const nameOk = c.input.newName === undefined || name === c.input.newName;
+  const fresh = c.preTargetIds !== undefined;
   const verdict: Verdict = {
     writeOutcome: 'applied',
-    verified: nameOk,
+    verified: nameOk && fresh,
     readBack,
-    errors: nameOk ? [] : [`Copy is named ${String(name)}, not ${c.input.newName}.`],
+    errors: [
+      ...(nameOk ? [] : [`Copy is named ${String(name)}, not ${c.input.newName}.`]),
+      ...(fresh
+        ? []
+        : ['COPY_FRESHNESS_UNPROVEN: the target library was not searchable before the copy.']),
+    ],
   };
   return { verdict, extras: { result: { ...result, ...(name ? { name } : {}) } } };
 }
 
-async function copyWithoutId(ctx: ToolContext, c: ManageContext, label: string) {
-  const newName = c.input.newName;
-  const post =
-    newName !== undefined && c.preCopyMatches !== undefined
-      ? await countNamed(ctx, c.input.kind, c.input.targetLibraryUuid ?? '', newName)
-      : undefined;
-  const readBack = { preMatches: c.preCopyMatches ?? null, postMatches: post ?? null };
-  if (post !== undefined && post === c.preCopyMatches) {
-    const verdict: Verdict = {
-      writeOutcome: 'not_applied',
-      errorCode: 'NATIVE_COPY_FAILED',
-      errors: [`Native copy ${label} and no item named ${newName} appeared.`],
-      readBack,
-    };
-    return { verdict, extras: {} };
-  }
+/**
+ * Without a returned UUID there is no identity to read back, and a keyed search cannot prove
+ * that nothing was created (equal match counts are not evidence): always unknown.
+ */
+function copyWithoutId(c: ManageContext, label: string) {
   return {
-    verdict: unknownVerdict(`Native copy ${label}; read-back is inconclusive.`, readBack),
+    verdict: unknownVerdict(
+      `Native copy ${label}; with no returned UUID the target library cannot prove absence of a copy.`,
+      { preTargetIdentities: c.preTargetIds?.size ?? null },
+    ),
     extras: {},
   };
 }
@@ -809,6 +841,14 @@ const ITEM_VERDICTS: Record<
   copy: copyVerdict,
 };
 
+function timeoutVerdict(error: unknown): Verdict {
+  return unknownVerdict(
+    errorText(error),
+    { skipped: 'READ_BACK_SKIPPED: the write timed out; read the item back before any retry.' },
+    'BRIDGE_TIMEOUT',
+  );
+}
+
 async function manageApply(
   ctx: ToolContext,
   c: ManageContext,
@@ -818,6 +858,7 @@ async function manageApply(
     currentName: str(c.before.name),
     plan: { nativeCall: plan.path, args: plan.args },
   };
+  if (c.input.action === 'delete') c.preDeleteListed = (await stillListed(ctx, c)) === true;
   let attempt: ItemAttempt;
   try {
     attempt = {
@@ -832,11 +873,11 @@ async function manageApply(
       );
     attempt = { error };
   }
-  const { verdict, extras } = await ITEM_VERDICTS[c.input.action](ctx, c, attempt);
-  const timedOut = attempt.error !== undefined && isBridgeTimeout(attempt.error);
-  const final = timedOut
-    ? unknownVerdict(errorText(attempt.error), verdict.readBack, 'BRIDGE_TIMEOUT')
-    : verdict;
+  // A timeout is always unknown; its multi-call read-back (get plus search) is skipped.
+  const { verdict: final, extras } =
+    attempt.error !== undefined && isBridgeTimeout(attempt.error)
+      ? { verdict: timeoutVerdict(attempt.error), extras: {} }
+      : await ITEM_VERDICTS[c.input.action](ctx, c, attempt);
   return manageOutputOf(
     c.input,
     { ...final, warnings: [...c.warnings, ...(final.warnings ?? [])] },

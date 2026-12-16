@@ -108,6 +108,7 @@ function lockOp(input: ManageLayerInput, lock: boolean): NativeOp<LayerRow[]> {
       ...applyGate(input.mode, input.confirmWrite),
     ],
     readState: readLayerRows,
+    timeoutReadState: readLayerRows,
     preflight: (rows) => preflightLock(rows, layers, lock),
     write: {
       path: lock ? 'PCB_Layer.lockLayer' : 'PCB_Layer.unlockLayer',
@@ -142,6 +143,7 @@ function modifyOp(input: ManageLayerInput): NativeOp<LayerRow[]> {
       ...applyGate(input.mode, input.confirmWrite),
     ],
     readState: readLayerRows,
+    timeoutReadState: readLayerRows,
     preflight: (rows) => preflightLayerModify(rows, req),
     write: {
       path: 'PCB_Layer.modifyLayer',
@@ -272,7 +274,7 @@ function removeCustomOp(input: ManageLayerInput): NativeOp<RemoveState> {
       ...applyGate(input.mode, input.confirmWrite),
     ],
     // runNativeOp calls readState once before the write and once as the read-back. The
-    // read-back (also after a timeout) must be a single inventory read: only the layer list.
+    // read-back must be a single inventory read: only the layer list (timeoutReadState too).
     readState: async (ctx, pin) => {
       const rows = await readLayerRows(ctx, pin);
       if (preWriteRead) return { rows, inventory: INVENTORY_NOT_REREAD };
@@ -281,6 +283,10 @@ function removeCustomOp(input: ManageLayerInput): NativeOp<RemoveState> {
       const empty = { counts: {}, unreadable: [], uncounted: [] };
       return { rows, inventory: present ? await readLayerInventory(ctx, pin, layer) : empty };
     },
+    timeoutReadState: async (ctx, pin) => ({
+      rows: await readLayerRows(ctx, pin),
+      inventory: INVENTORY_NOT_REREAD,
+    }),
     preflight: (s) => preflightRemoveCustom(s.rows, layer),
     write: { path: 'PCB_Layer.removeLayer', args: [layer], accept: (r) => r === true },
     check: (_b, after) => (isLayerGone(after.rows, layer) ? [] : [`layer ${layer} still present.`]),
@@ -317,6 +323,7 @@ function netColorOp(input: ManageLayerInput): NativeOp<NetColorState> {
       ...requireField(input.netColor !== undefined, 'COLOR_REQUIRED: give netColor or null.'),
       ...applyGate(input.mode, input.confirmWrite),
     ],
+    // Two native calls: no timeoutReadState, so a timed-out write is not read back.
     readState: async (ctx, pin) => {
       const nets = await readNetNames(ctx, pin);
       if (!nets.includes(net)) return { nets, color: undefined };
@@ -585,6 +592,7 @@ function stackupOp(input: StackupInput): NativeOp<StackupState> {
     action: input.action,
     mode: input.mode,
     staticProblems: [...plan.staticProblems, ...applyGate(input.mode, input.confirmWrite)],
+    // Two to four native calls: no timeoutReadState, so a timed-out write is not read back.
     readState: (ctx, pin) => readStackupState(ctx, pin, input),
     preflight: plan.preflight,
     write: { path: plan.path, args: plan.args, accept: (r) => r === true },

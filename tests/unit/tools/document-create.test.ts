@@ -411,3 +411,64 @@ describe('easyeda_schematic_add_bus', () => {
     });
   });
 });
+
+describe('R3 review: create inventories need every identity', () => {
+  const input = {
+    busName: 'DATA[0..7]',
+    points: [
+      { x: 0, y: 0 },
+      { x: 100, y: 0 },
+    ],
+  };
+  const bus = (id: string, name: string) => ({ state: { PrimitiveId: id, BusName: name } });
+
+  it('treats a malformed bus row as an unreadable inventory, never as absence (#12)', async () => {
+    let reads = 0;
+    const { run } = setup({
+      'SCH_PrimitiveBus.getAll': () => (reads++ === 0 ? [bus('b0', 'X')] : [bus('b0', 'X'), {}]),
+      'SCH_PrimitiveBus.create': () => undefined,
+    });
+    const out = await run(BUS, { ...input, mode: 'apply' });
+    expect(out).toMatchObject({ writeOutcome: 'unknown', readBack: { after: null } });
+    const pre = setup({
+      'SCH_PrimitiveBus.getAll': () => [bus('b0', 'X'), null],
+      'SCH_PrimitiveBus.create': () => undefined,
+    });
+    const refused = await pre.run(BUS, { ...input, mode: 'apply' });
+    expect(refused).toMatchObject({ writeOutcome: 'not_attempted', errorCode: 'PREFLIGHT_FAILED' });
+    expect(pre.paths).not.toContain('SCH_PrimitiveBus.create');
+  });
+
+  it('keeps an undefined create unknown when a pre-write bus vanished (#15)', async () => {
+    let reads = 0;
+    const { run } = setup({
+      'SCH_PrimitiveBus.getAll': () => (reads++ === 0 ? [bus('b0', 'X')] : []),
+      'SCH_PrimitiveBus.create': () => undefined,
+    });
+    const out = await run(BUS, { ...input, mode: 'apply' });
+    expect(out).toMatchObject({ writeOutcome: 'unknown', errorCode: 'CREATE_OUTCOME_UNKNOWN' });
+  });
+
+  it('does not verify a created document whose id was listed before the write (#11)', async () => {
+    const { run } = setup({
+      'DMT_Pcb.getAllPcbsInfo': () => [{ uuid: 'p1' }],
+      'DMT_Pcb.createPcb': () => 'p1',
+    });
+    const out = await run(CREATE, { kind: 'pcb', mode: 'apply' });
+    expect(out).toMatchObject({
+      writeOutcome: 'unknown',
+      verified: false,
+      errorCode: 'CREATE_NOT_FRESH',
+    });
+  });
+
+  it('treats a malformed document listing as unreadable (#12)', async () => {
+    let reads = 0;
+    const { run } = setup({
+      'DMT_Pcb.getAllPcbsInfo': () => (reads++ === 0 ? [] : [{ uuid: 'p1' }, { name: 'x' }]),
+      'DMT_Pcb.createPcb': () => 'p1',
+    });
+    const out = await run(CREATE, { kind: 'pcb', mode: 'apply' });
+    expect(out).toMatchObject({ writeOutcome: 'unknown', readBack: { after: null } });
+  });
+});

@@ -235,7 +235,7 @@ describe('easyeda_library_manage_item', () => {
     expect(pathsOf(/\.delete$/)).toEqual([]);
   });
 
-  it('verifies a delete by get and a corroborating search', async () => {
+  it('verifies a delete by get and a search that listed the UUID before and not after', async () => {
     let deleted = false;
     const { run } = setup({
       'LIB_Footprint.get': () => (deleted ? null : footprint),
@@ -243,7 +243,10 @@ describe('easyeda_library_manage_item', () => {
         deleted = true;
         return true;
       },
-      'LIB_Footprint.search': () => [{ uuid: 'other', name: 'R0402' }],
+      'LIB_Footprint.search': () => [
+        { uuid: 'other', name: 'R0402' },
+        ...(deleted ? [] : [{ uuid: 'f1', name: 'R0402' }]),
+      ],
     });
     const out = await run(MANAGE, {
       kind: 'footprint',
@@ -415,7 +418,7 @@ describe('easyeda_library_manage_item', () => {
     expect(preview.plan.args).toEqual(['c1', 'lib', 'mine']);
   });
 
-  it('refuses a copy name clash and treats a null copy with no new name match as not_applied', async () => {
+  it('refuses a copy name clash and never infers a failed copy from equal search counts', async () => {
     const clash = setup({
       'LIB_Footprint.get': () => footprint,
       'LIB_Footprint.search': () => [{ uuid: 'x', name: 'Copy' }],
@@ -444,7 +447,104 @@ describe('easyeda_library_manage_item', () => {
       newName: 'Copy',
       ...APPLY,
     });
-    expect(b).toMatchObject({ writeOutcome: 'not_applied', errorCode: 'NATIVE_COPY_FAILED' });
+    // R3 #16: two zero-hit keyed searches are not proof that nothing was copied.
+    expect(b).toMatchObject({ writeOutcome: 'unknown', errorCode: 'OUTCOME_UNKNOWN' });
+  });
+
+  const deleteF1 = {
+    kind: 'footprint',
+    action: 'delete',
+    uuid: 'f1',
+    libraryUuid: 'lib',
+    confirmName: 'R0402',
+    ...APPLY,
+  } as const;
+
+  it('does not corroborate a delete with a zero-match or malformed search (R3 #16)', async () => {
+    for (const results of [[], [{ uuid: 'other', name: 'R0402' }, { name: 'no uuid' }]]) {
+      let deleted = false;
+      const { run } = setup({
+        'LIB_Footprint.get': () => (deleted ? null : footprint),
+        'LIB_Footprint.delete': () => {
+          deleted = true;
+          return true;
+        },
+        'LIB_Footprint.search': () => (deleted ? results : [footprint, ...results]),
+      });
+      const out = await run(MANAGE, deleteF1);
+      expect(out).toMatchObject({ writeOutcome: 'applied', verified: false, status: 'unverified' });
+    }
+  });
+
+  it('treats a non-record or mismatched get() result as unreadable, not absent (R3 #16)', async () => {
+    for (const ghost of ['', 0, [], { uuid: 'other' }, { uuid: 'f1', libraryUuid: 'elsewhere' }]) {
+      let deleted = false;
+      const { run } = setup({
+        'LIB_Footprint.get': () => (deleted ? ghost : footprint),
+        'LIB_Footprint.delete': () => {
+          deleted = true;
+          return true;
+        },
+        'LIB_Footprint.search': () => (deleted ? [] : [footprint]),
+      });
+      const out = await run(MANAGE, deleteF1);
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+    }
+  });
+
+  it('does not verify a copy whose returned UUID existed before the copy (R3 #11)', async () => {
+    for (const returned of ['f1', 'existing']) {
+      const { run } = setup({
+        'LIB_Footprint.get': (args) => ({ ...footprint, uuid: args[0], libraryUuid: args[1] }),
+        'LIB_Footprint.search': () => [{ uuid: 'existing', name: 'R0402' }],
+        'LIB_Footprint.copy': () => returned,
+      });
+      const out = await run(MANAGE, {
+        kind: 'footprint',
+        action: 'copy',
+        uuid: 'f1',
+        libraryUuid: 'lib',
+        targetLibraryUuid: 'lib',
+        ...APPLY,
+      });
+      expect(out).toMatchObject({
+        writeOutcome: 'unknown',
+        verified: false,
+        errorCode: 'COPY_NOT_FRESH',
+      });
+    }
+  });
+
+  it('keeps a copy unverified when the target library could not be captured first', async () => {
+    const { run } = setup({
+      'LIB_Footprint.get': (args) => ({ ...footprint, uuid: args[0], libraryUuid: args[1] }),
+      'LIB_Footprint.search': () => null,
+      'LIB_Footprint.copy': () => 'f2',
+    });
+    const out = await run(MANAGE, {
+      kind: 'footprint',
+      action: 'copy',
+      uuid: 'f1',
+      libraryUuid: 'lib',
+      targetLibraryUuid: 'mine',
+      ...APPLY,
+    });
+    expect(out).toMatchObject({ writeOutcome: 'applied', verified: false });
+    expect(out.errors.join(' ')).toMatch(/COPY_FRESHNESS_UNPROVEN/);
+  });
+
+  it('makes no read-back calls after a timed-out write (R3 #17)', async () => {
+    const { run, calls } = setup({
+      'LIB_Footprint.get': () => footprint,
+      'LIB_Footprint.search': () => [footprint],
+      'LIB_Footprint.delete': () => {
+        throw timeout();
+      },
+    });
+    const out = await run(MANAGE, deleteF1);
+    expect(out).toMatchObject({ writeOutcome: 'unknown', errorCode: 'BRIDGE_TIMEOUT' });
+    const index = calls.findIndex((entry) => entry.path === 'LIB_Footprint.delete');
+    expect(calls.slice(index + 1)).toEqual([]);
   });
 });
 
