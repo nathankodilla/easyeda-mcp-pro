@@ -132,9 +132,11 @@ export function createPcbWriteOperations({
   async function liveLineIds(): Promise<Set<string> | undefined> {
     try {
       const list = await callFirst(['PCB_PrimitiveLine.getAllPrimitiveId']);
-      return Array.isArray(list) && list.every((id) => typeof id === 'string' && id !== '')
-        ? new Set(list as string[])
-        : undefined;
+      if (!Array.isArray(list) || !list.every((id) => typeof id === 'string' && id.trim() !== ''))
+        return undefined;
+      const ids = new Set(list as string[]);
+      // A repeated id means an incomplete or corrupt inventory, never a baseline.
+      return ids.size === list.length ? ids : undefined;
     } catch {
       return undefined;
     }

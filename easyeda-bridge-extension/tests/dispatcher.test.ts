@@ -3105,22 +3105,43 @@ describe('createDispatcher', () => {
   // deleting it — it does not validate ownership. pcb.deleteComponent must
   // check each class's real getAllPrimitiveId() membership before deleting.
   // A delete is only reported once the native boolean is true AND the id is gone.
+  /** Every deletable PCB class (empty) on a focused PCB, as deletion requires (R8 #2, #11). */
+  function deletionGlobal(classes: Record<string, unknown>): Record<string, unknown> {
+    const empty = () => ({ getAllPrimitiveId: async () => [], delete: async () => true });
+    const names = ['Component', 'Via', 'Line', 'Pad', 'Polyline', 'Pour', 'Arc', 'Attribute'];
+    names.push('Dimension', 'Fill', 'Image', 'Object', 'Poured', 'Region', 'String');
+    return {
+      ...Object.fromEntries(names.map((name) => [`PCB_Primitive${name}`, empty()])),
+      DMT_Project: { getCurrentProjectInfo: async () => ({ uuid: 'project-1' }) },
+      DMT_SelectControl: {
+        getCurrentDocumentInfo: async () => ({
+          uuid: 'pcb-1',
+          documentType: 3,
+          parentProjectUuid: 'project-1',
+        }),
+      },
+      ...classes,
+    };
+  }
+
   it('pcb.deleteComponent routes each id to the PCB class that actually owns it', async () => {
     const components = new Set(['comp1']);
     const vias = new Set(['via1']);
     const componentDelete = vi.fn(async () => components.delete('comp1'));
     const viaDelete = vi.fn(async () => vias.delete('via1'));
     const dispatcher = createDispatcher(
-      makeToolkit({
-        PCB_PrimitiveComponent: {
-          getAllPrimitiveId: async () => [...components],
-          delete: componentDelete,
-        },
-        PCB_PrimitiveVia: {
-          getAllPrimitiveId: async () => [...vias],
-          delete: viaDelete,
-        },
-      }),
+      makeToolkit(
+        deletionGlobal({
+          PCB_PrimitiveComponent: {
+            getAllPrimitiveId: async () => [...components],
+            delete: componentDelete,
+          },
+          PCB_PrimitiveVia: {
+            getAllPrimitiveId: async () => [...vias],
+            delete: viaDelete,
+          },
+        }),
+      ),
     );
     const result = await dispatcher.dispatch('pcb.deleteComponent', {
       primitiveIds: ['comp1', 'via1'],
@@ -3140,12 +3161,14 @@ describe('createDispatcher', () => {
     const components = new Set(['comp1']);
     const componentDelete = vi.fn(async () => components.delete('comp1'));
     const dispatcher = createDispatcher(
-      makeToolkit({
-        PCB_PrimitiveComponent: {
-          getAllPrimitiveId: async () => [...components],
-          delete: componentDelete,
-        },
-      }),
+      makeToolkit(
+        deletionGlobal({
+          PCB_PrimitiveComponent: {
+            getAllPrimitiveId: async () => [...components],
+            delete: componentDelete,
+          },
+        }),
+      ),
     );
     const result = await dispatcher.dispatch('pcb.deleteComponent', {
       primitiveIds: ['comp1', 'nonexistent'],

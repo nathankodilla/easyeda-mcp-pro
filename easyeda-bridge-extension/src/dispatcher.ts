@@ -10,8 +10,13 @@ import { nativeScalarString } from './utils.js';
 import { createApiRuntime, type ApiRuntime } from './api-runtime.js';
 import {
   assertExpectedDocument,
+  createNativeWriteGate,
+  OPEN_WRITE_GATE,
+  targetEvidenceAfterNative,
   withGuardedFocusInspection,
   withTargetDocumentEvidence,
+  type NativeWriteGate,
+  type TargetDocumentEvidence,
 } from './document-target-guard.js';
 import {
   acknowledgeDrawingCreate,
@@ -109,6 +114,11 @@ function newBridgeError(code: string, message: string, suggestion: string, data?
   const error = new Error(message);
   Object.assign(error, { code, suggestion, data });
   return error;
+}
+
+/** A fresh per-request recheck of the request's pinned document before each native write. */
+function writeGate(method: string, params: Record<string, unknown>): NativeWriteGate {
+  return createNativeWriteGate(method, params, readFirstPath, newBridgeError);
 }
 
 async function needDevice(v: unknown): Promise<Record<string, unknown>> {
@@ -947,7 +957,10 @@ function placedComponentSnapshot(current: any): Record<string, unknown> {
   };
 }
 
-async function assignAutoDesignator(created: unknown): Promise<string | undefined> {
+async function assignAutoDesignator(
+  created: unknown,
+  gate: NativeWriteGate,
+): Promise<string | undefined> {
   const pid = extractPrimitiveId(created);
   if (!pid) return undefined;
   const schCompClass = readFirstPath<any>([
@@ -994,6 +1007,7 @@ async function assignAutoDesignator(created: unknown): Promise<string | undefine
 
   // Preserve the component snapshot while changing only its designator.
   const merged = { ...placedComponentSnapshot(current), designator: newDesig };
+  await gate();
   await schCompClass.modify(pid, merged);
   return newDesig;
 }
@@ -1010,6 +1024,7 @@ async function assignAutoDesignator(created: unknown): Promise<string | undefine
 async function applyPlacedState(
   created: unknown,
   params: Record<string, unknown>,
+  gate: NativeWriteGate,
 ): Promise<Record<string, unknown> | undefined> {
   const applied: Record<string, unknown> = {};
   const rot = typeof params.rotation === 'number' ? params.rotation : Number(params.rotation);
@@ -1041,6 +1056,7 @@ async function applyPlacedState(
   }
   if (!current) return undefined;
   const merged = { ...placedComponentSnapshot(current), ...applied };
+  await gate();
   await schCompClass.modify(pid, merged);
   return applied;
 }
@@ -1166,6 +1182,7 @@ async function setPinNoConnectState(
   componentPrimitiveId: string,
   pinNumber: string,
   noConnected: boolean,
+  gate: NativeWriteGate = OPEN_WRITE_GATE,
 ) {
   const before = await resolvePinNoConnectState(componentPrimitiveId, pinNumber);
   if (before.noConnected === noConnected) {
@@ -1181,6 +1198,7 @@ async function setPinNoConnectState(
   const setter = pinRecord?.setState_NoConnected;
   const done = pinRecord?.done;
   if (typeof setter === 'function' && typeof done === 'function') {
+    await gate();
     const updated = setter.call(before.pin, noConnected);
     const doneTarget =
       isRecord(updated) && typeof updated.done === 'function' ? updated : before.pin;
@@ -1195,6 +1213,7 @@ async function setPinNoConnectState(
         { componentPrimitiveId, pinNumber },
       );
     }
+    await gate();
     await pinClass.modify(before.pin, { noConnected });
   }
 
@@ -1279,6 +1298,7 @@ async function connectPinToNetImpl(
   pinNumber: string,
   netName: string,
   stubLength: number = DEFAULT_CONNECT_STUB_LENGTH,
+  gate: NativeWriteGate = OPEN_WRITE_GATE,
 ): Promise<{ primitiveId: string; endpoint: { x: number; y: number } }> {
   const { x, y, dx, dy } = await resolvePinEndpoint(primitiveId, pinNumber);
   const endpoint = { x: x + dx * stubLength, y: y + dy * stubLength };
@@ -1297,6 +1317,7 @@ async function connectPinToNetImpl(
     );
   }
 
+  await gate();
   // Mark the write BEFORE awaiting the beta native API. An error can occur
   // after EasyEDA has already created a wire, and wire collection reads may lag.
   const writeToken = schematicTransactionOperations.beginNativeWireMutation();
@@ -1559,6 +1580,7 @@ async function preflightSubpartPlacement(
 async function finalizeSubpartPlacement(
   created: unknown,
   plan: SubpartPlacement,
+  gate: NativeWriteGate,
 ): Promise<unknown> {
   const id = extractPrimitiveId(created);
   if (!id) {
@@ -1577,6 +1599,7 @@ async function finalizeSubpartPlacement(
         throw new Error('Unit devices do not resolve to one physical component');
       }
     }
+    await gate();
     const modified = await plan.componentClass.modify(id, {
       designator: plan.designator,
       uniqueId: plan.uniqueId,
@@ -1590,6 +1613,7 @@ async function finalizeSubpartPlacement(
   } catch (error) {
     let rolledBack = false;
     try {
+      await gate();
       rolledBack =
         (await plan.componentClass.delete(id)) === true && !(await plan.componentClass.get(id));
     } catch (rollbackError) {
@@ -1610,36 +1634,48 @@ async function finalizeSubpartPlacement(
   }
 }
 
+/** Best-effort follow-up writes never swallow a lost document pin. */
+function rethrowTargetChange(error: unknown): void {
+  if (error instanceof Error && (error as { code?: unknown }).code === 'TARGET_CONTEXT_CHANGED')
+    throw error;
+}
+
 async function finishPlacedComponentState(
   createdComp: unknown,
   params: Record<string, unknown>,
   isSubpart: boolean,
+  gate: NativeWriteGate,
 ): Promise<unknown> {
   // Resolve the library "R?"/"U?" placeholder to a unique designator so the
   // netlist keeps distinct parts distinct. Best-effort: if annotation fails
   // the component is still placed, just with its placeholder designator.
   try {
-    const newDesig = isSubpart ? undefined : await assignAutoDesignator(createdComp);
+    const newDesig = isSubpart ? undefined : await assignAutoDesignator(createdComp, gate);
     if (newDesig && createdComp && typeof createdComp === 'object') {
       (createdComp as Record<string, unknown>).designator = newDesig;
     }
   } catch (e) {
+    rethrowTargetChange(e);
     logRecoverableError('auto-designator failed', e);
   }
   // create() is called without rotation, mirror and the BOM/PCB flags;
   // apply them after placement so the caller's request actually takes effect.
   try {
-    const applied = await applyPlacedState(createdComp, params);
+    const applied = await applyPlacedState(createdComp, params, gate);
     if (applied && createdComp && typeof createdComp === 'object') {
       Object.assign(createdComp, applied);
     }
   } catch (e) {
+    rethrowTargetChange(e);
     logRecoverableError('apply-placed-state failed', e);
   }
   return createdComp;
 }
 
-async function placeComponentApi(params: Record<string, unknown>): Promise<unknown> {
+async function placeComponentApi(
+  params: Record<string, unknown>,
+  gate: NativeWriteGate,
+): Promise<unknown> {
   const device = await needDevice(params.deviceItem);
   const subpart =
     typeof params.subPartName === 'string' && params.subPartName.trim()
@@ -1652,6 +1688,7 @@ async function placeComponentApi(params: Record<string, unknown>): Promise<unkno
       'Provide the exact verified subPartName, designator and uniqueId together.',
     );
   }
+  await gate();
   const created = await callFirst(
     ['SCH_PrimitiveComponent.create', 'sch_PrimitiveComponent.create'],
     params.deviceItem,
@@ -1659,29 +1696,64 @@ async function placeComponentApi(params: Record<string, unknown>): Promise<unkno
     params.y,
     ...(subpart ? [subpart.name] : []),
   );
-  const createdComp = subpart ? await finalizeSubpartPlacement(created, subpart) : created;
-  return finishPlacedComponentState(createdComp, params, Boolean(subpart));
+  const createdComp = subpart ? await finalizeSubpartPlacement(created, subpart, gate) : created;
+  return finishPlacedComponentState(createdComp, params, Boolean(subpart), gate);
 }
 
+/** Any pinned drawing create rechecks its document right before the native call. */
 async function callScopedDrawingNative(
-  method: string,
-  params: Record<string, unknown>,
+  gate: NativeWriteGate,
   paths: readonly string[],
   ...args: unknown[]
 ): Promise<unknown> {
-  if (params.verifiedDrawingCreate === true)
-    await assertExpectedDocument(method, params, readFirstPath, newBridgeError);
+  await gate();
   return callFirst(paths, ...args);
 }
 
 async function callVerifiedDrawingCreate(
   method: string,
   params: Record<string, unknown>,
+  gate: NativeWriteGate,
   paths: readonly string[],
   ...args: unknown[]
 ): Promise<unknown> {
-  const result = await callScopedDrawingNative(method, params, paths, ...args);
+  const result = await callScopedDrawingNative(gate, paths, ...args);
   return acknowledgeDrawingCreate(method, params, result, readFirstPath, newBridgeError);
+}
+
+/** A domain route's result, with target evidence read after its native call returned; the
+ * pre-call target is never echoed. */
+async function dispatchDomain(
+  method: string,
+  params: Record<string, unknown>,
+  targetDocument: TargetDocumentEvidence | undefined,
+): Promise<{ handled: false } | { handled: true; value: unknown }> {
+  const domainResult = await withGuardedFocusInspection(
+    method,
+    params,
+    targetDocument,
+    readFirstPath,
+    newBridgeError,
+    () => domainRouter.tryDispatch(method, params),
+  );
+  if (!domainResult.handled) return domainResult;
+  const evidence = await targetEvidenceAfterNative(
+    method,
+    params,
+    targetDocument,
+    readFirstPath,
+    newBridgeError,
+  );
+  return { handled: true, value: withTargetDocumentEvidence(domainResult.value, evidence) };
+}
+
+/** The request's native write gate: open unless the dispatcher verified a pinned document. */
+function requestWriteGate(
+  method: string,
+  params: Record<string, unknown>,
+  targetDocument: TargetDocumentEvidence | undefined,
+): NativeWriteGate {
+  return targetDocument ? writeGate(method, params) : OPEN_WRITE_GATE;
 }
 
 async function dispatch(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
@@ -1692,19 +1764,13 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
     readFirstPath,
     newBridgeError,
   );
-  const domainResult = await withGuardedFocusInspection(
-    method,
-    params,
-    targetDocument,
-    readFirstPath,
-    newBridgeError,
-    () => domainRouter.tryDispatch(method, params),
-  );
-  if (domainResult.handled) return withTargetDocumentEvidence(domainResult.value, targetDocument);
+  const domainResult = await dispatchDomain(method, params, targetDocument);
+  if (domainResult.handled) return domainResult.value;
+  const gate = requestWriteGate(method, params, targetDocument);
 
   switch (method) {
     case 'schematic.placeComponent':
-      return placeComponentApi(params);
+      return placeComponentApi(params, gate);
     case 'schematic.addWire': {
       const rawPoints: Array<{ x: number; y: number }> = Array.isArray(params.points)
         ? params.points
@@ -1732,8 +1798,7 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
         : netName;
       const writeToken = schematicTransactionOperations.beginNativeWireMutation();
       const result = await callScopedDrawingNative(
-        method,
-        params,
+        gate,
         ['SCH_PrimitiveWire.create', 'sch_PrimitiveWire.create'],
         pts,
         wireNetName,
@@ -1758,6 +1823,7 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
       return callVerifiedDrawingCreate(
         method,
         params,
+        gate,
         ['SCH_PrimitiveCircle.create', 'sch_PrimitiveCircle.create'],
         params.centerX,
         params.centerY,
@@ -1777,6 +1843,7 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
       return callVerifiedDrawingCreate(
         method,
         params,
+        gate,
         ['SCH_PrimitivePolygon.create', 'sch_PrimitivePolygon.create'],
         (params.points as Array<{ x: number; y: number }>).flatMap((p) => [p.x, p.y]),
         params.color ?? '#000000',
@@ -1792,8 +1859,7 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
       const alignMode =
         params.alignMode === undefined ? undefined : requirePublicTextAlignMode(params.alignMode);
       const result = await callScopedDrawingNative(
-        method,
-        params,
+        gate,
         ['SCH_PrimitiveText.create', 'sch_PrimitiveText.create'],
         params.x,
         params.y,
@@ -1825,6 +1891,7 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
       return callVerifiedDrawingCreate(
         method,
         params,
+        gate,
         ['SCH_PrimitiveRectangle.create', 'sch_PrimitiveRectangle.create'],
         params.x,
         params.y,
@@ -1843,6 +1910,7 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
         params.primitiveId as string,
         params.pinNumber as string,
         params.noConnected !== false,
+        gate,
       );
     case 'schematic.createNetFlag': {
       const nfX = params.x as number;
@@ -1861,6 +1929,7 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
       const POWER_IDS = ['Power', 'Ground', 'AnalogGround', 'ProtectGround'];
       const nfIdentification = params.identification as string | undefined;
       let nfResult: unknown;
+      await gate();
       if (nfIdentification && POWER_IDS.includes(nfIdentification)) {
         nfResult = await callFirst(
           ['SCH_PrimitiveComponent.createNetFlag', 'sch_PrimitiveComponent.createNetFlag'],
@@ -1903,6 +1972,7 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
         passive: 'BI',
       };
       const npDirection = portTypeMap[(params.portType as string) ?? 'passive'] ?? 'BI';
+      await gate();
       const npResult = await callFirst(
         ['SCH_PrimitiveComponent.createNetPort', 'sch_PrimitiveComponent.createNetPort'],
         npDirection,
@@ -1924,6 +1994,7 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
         params.pinNumber as string,
         params.netName as string,
         stubLength,
+        gate,
       );
       return {
         connected: true,
@@ -1945,6 +2016,7 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
             pin.pinNumber,
             netName,
             stubLength,
+            gate,
           );
           createdPrimitiveIds.push(result.primitiveId);
         } catch (err) {
@@ -2024,6 +2096,7 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
       }
       const showTitleBlock =
         typeof params.showTitleBlock === 'boolean' ? params.showTitleBlock : true;
+      await gate();
       const result = await callFirst(
         [
           'DMT_Schematic.modifySchematicPageTitleBlock',
@@ -2061,6 +2134,7 @@ async function dispatch(method: string, params: Record<string, unknown> = {}): P
           'Click into the schematic document in EasyEDA Pro, then retry.',
         );
       }
+      await gate();
       const result = await callFirst(['SCH_Document.importChanges', 'sch_Document.importChanges']);
       // A missing or non-true native result does not establish that the import
       // confirmation dialog opened. It never proves the PCB sync completed.
@@ -2117,7 +2191,7 @@ export function createDispatcher(toolkit: DispatcherToolkit): Dispatcher {
     callFirst,
     readFirstPath,
     requireActivePcbContext: () => boardInspection.requireActivePcbContext(),
-    deletePrimitives: (ids) => pcbReadOperations.deletePrimitives(ids),
+    deletePrimitives: (ids, pin) => pcbReadOperations.deletePrimitives(ids, pin),
     copperWriteLatch,
   });
   pcbWriteOperations = createPcbWriteOperations({
@@ -2182,6 +2256,7 @@ export function createDispatcher(toolkit: DispatcherToolkit): Dispatcher {
     summarizeWirePrimitive,
     createBridgeError: newBridgeError,
     logRecoverableError,
+    writeGate,
   });
   const stagedFileStore = createStagedFileStore();
   domainRouter = createDispatcherDomainRouter({
@@ -2264,6 +2339,7 @@ export function createDispatcher(toolkit: DispatcherToolkit): Dispatcher {
       assertTarget: (method, params) =>
         assertExpectedDocument(method, params, readFirstPath, newBridgeError),
     }),
+    writeGate,
   });
   textAlignModeCache.clear();
   log(`dispatcher initialized (build ${BUILD_ID}, ${METHOD_LIST.length} methods)`);

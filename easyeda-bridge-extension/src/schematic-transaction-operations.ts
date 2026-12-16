@@ -10,6 +10,7 @@ import {
   type NativeGroundIsolationEvidence,
 } from './schematic-native-ground-isolation.js';
 import type { ApiRuntime } from './api-runtime.js';
+import type { NativeWriteGate } from './document-target-guard.js';
 import { createSchematicSnapshotRecreator } from './schematic-snapshot-recreation.js';
 import {
   readNativeMarkerContext,
@@ -21,6 +22,9 @@ import {
   createNativeTransactionalDeleteGuard,
   witnessedSnapshotMatches,
 } from './schematic-native-delete-guard.js';
+
+/** No pinned document: nothing to recheck before a native write. */
+const OPEN_GATE: NativeWriteGate = async () => {};
 
 export type PublicTextAlignMode = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
 
@@ -78,18 +82,26 @@ export interface SchematicTransactionOperations {
     primitiveIds: string[];
     inventoryVerified?: true;
   }>;
+  /** `gate` rechecks the request's pinned document right before each native write. */
   deletePrimitives(
     primitiveIds: unknown,
     expectedPrimitiveSnapshot?: unknown,
     expectedNativeScope?: { projectId: string; documentId: string },
+    gate?: NativeWriteGate,
   ): Promise<{ success: boolean; deleted: string[]; notFound: string[] }>;
   recreatePrimitiveSnapshot(
     snapshot: unknown,
+    gate?: NativeWriteGate,
   ): Promise<{ primitiveId: string; snapshot: SchematicPrimitiveSnapshot }>;
   restorePrimitiveSnapshot(
     snapshot: unknown,
+    gate?: NativeWriteGate,
   ): Promise<{ restored: true; snapshot: SchematicPrimitiveSnapshot }>;
-  modifyPrimitive(primitiveId: string, property: Record<string, unknown>): Promise<unknown>;
+  modifyPrimitive(
+    primitiveId: string,
+    property: Record<string, unknown>,
+    gate?: NativeWriteGate,
+  ): Promise<unknown>;
 }
 
 interface TextPrimitiveRead {
@@ -345,6 +357,7 @@ export function createSchematicTransactionOperations(
     current: unknown,
     primitiveId: string,
     property: Record<string, unknown>,
+    gate: NativeWriteGate,
   ): Promise<unknown> {
     // Net markers cannot change electrical attachment without a native
     // pin/network read-back. Reuse the component orientation guard.
@@ -354,6 +367,7 @@ export function createSchematicTransactionOperations(
     }
     const c = current as Record<string, (arg?: unknown) => unknown>;
     const applied: Record<string, unknown> = {};
+    await gate();
     if (property.net !== undefined && typeof c.setState_Net === 'function') {
       c.setState_Net(property.net);
       applied.net = property.net;
@@ -1330,6 +1344,7 @@ export function createSchematicTransactionOperations(
     primitiveIdsInput: unknown,
     expectedPrimitiveSnapshot?: unknown,
     expectedNativeScope?: { projectId: string; documentId: string },
+    gate: NativeWriteGate = OPEN_GATE,
   ): Promise<{ success: boolean; deleted: string[]; notFound: string[] }> {
     const primitiveIds = Array.isArray(primitiveIdsInput)
       ? primitiveIdsInput.filter(
@@ -1381,6 +1396,7 @@ export function createSchematicTransactionOperations(
         continue;
       }
       if (nativeGuard) await nativeGuard.assertBeforeDelete(primitiveId, kind);
+      await gate();
       if (kind === 'text') {
         await deleteAcceptedV4Text(owner, primitiveId);
       } else {
@@ -1394,9 +1410,11 @@ export function createSchematicTransactionOperations(
 
   async function recreateSchematicPrimitiveSnapshot(
     input: unknown,
+    gate: NativeWriteGate = OPEN_GATE,
   ): Promise<{ primitiveId: string; snapshot: SchematicPrimitiveSnapshot }> {
     const snapshot = parseSchematicPrimitiveSnapshot(input);
     const before = new Set((await listSchematicPrimitiveIds(snapshot.primitiveKind)).primitiveIds);
+    await gate();
     const result = await snapshotRecreator.create(snapshot);
 
     let primitiveId = extractPrimitiveId(result);
@@ -1630,6 +1648,7 @@ export function createSchematicTransactionOperations(
   async function tryModifyComponent(
     primitiveId: string,
     property: Record<string, unknown>,
+    gate: NativeWriteGate,
   ): Promise<ModifyAttempt> {
     const primitiveClass = readFirstPath<any>(COMPONENT_CLASS_PATHS);
     if (!supportsGetAndModify(primitiveClass)) return NOT_HANDLED;
@@ -1643,7 +1662,7 @@ export function createSchematicTransactionOperations(
 
     const componentType = readComponentType(current);
     if (componentType === 'netflag' || componentType === 'netport') {
-      return handled(await applyNetFlagState(current, primitiveId, property));
+      return handled(await applyNetFlagState(current, primitiveId, property, gate));
     }
 
     const { merged, oldX, oldY } = componentModificationProperties(current, property);
@@ -1678,6 +1697,7 @@ export function createSchematicTransactionOperations(
         (merged.y as number) - moveOrigin.y,
       );
     }
+    await gate();
     const result = await primitiveClass.modify(
       primitiveId,
       isPositionOnlyModification(property) ? property : merged,
@@ -1689,6 +1709,7 @@ export function createSchematicTransactionOperations(
   async function tryModifyWire(
     primitiveId: string,
     property: Record<string, unknown>,
+    gate: NativeWriteGate,
   ): Promise<ModifyAttempt> {
     const primitiveClass = readFirstPath<any>(WIRE_CLASS_PATHS);
     if (!supportsGetAndModify(primitiveClass)) return NOT_HANDLED;
@@ -1696,6 +1717,7 @@ export function createSchematicTransactionOperations(
     const current = await readModificationCurrent(primitiveClass, primitiveId, 'SCH_PrimitiveWire');
     if (!current) return NOT_HANDLED;
 
+    await gate();
     return handled(
       await primitiveClass.modify(primitiveId, {
         line: safeGetState(current, 'Line'),
@@ -1738,6 +1760,7 @@ export function createSchematicTransactionOperations(
   async function tryModifyText(
     primitiveId: string,
     property: Record<string, unknown>,
+    gate: NativeWriteGate,
   ): Promise<ModifyAttempt> {
     const primitiveClass = readFirstPath<any>(TEXT_CLASS_PATHS);
     if (!supportsTextModify(primitiveClass)) return NOT_HANDLED;
@@ -1758,6 +1781,7 @@ export function createSchematicTransactionOperations(
       );
     }
 
+    await gate();
     const result = await primitiveClass.modify(
       primitiveId,
       textModificationProperties(text, property, alignMode),
@@ -1770,6 +1794,7 @@ export function createSchematicTransactionOperations(
   async function tryModifyCircle(
     primitiveId: string,
     property: Record<string, unknown>,
+    gate: NativeWriteGate,
   ): Promise<ModifyAttempt> {
     const primitiveClass = readFirstPath<any>(CIRCLE_CLASS_PATHS);
     if (!supportsGetAndModify(primitiveClass)) return NOT_HANDLED;
@@ -1781,6 +1806,7 @@ export function createSchematicTransactionOperations(
     );
     if (!current) return NOT_HANDLED;
 
+    await gate();
     return handled(
       await primitiveClass.modify(primitiveId, {
         centerX: safeGetState(current, 'CenterX'),
@@ -1799,6 +1825,7 @@ export function createSchematicTransactionOperations(
   async function tryModifyPolygon(
     primitiveId: string,
     property: Record<string, unknown>,
+    gate: NativeWriteGate,
   ): Promise<ModifyAttempt> {
     const primitiveClass = readFirstPath<any>(POLYGON_CLASS_PATHS);
     if (!supportsGetAndModify(primitiveClass)) return NOT_HANDLED;
@@ -1810,6 +1837,7 @@ export function createSchematicTransactionOperations(
     );
     if (!current) return NOT_HANDLED;
 
+    await gate();
     return handled(
       await primitiveClass.modify(primitiveId, {
         line: safeGetState(current, 'Line'),
@@ -1825,6 +1853,7 @@ export function createSchematicTransactionOperations(
   async function modifyPrimitive(
     primitiveId: string,
     property: Record<string, unknown>,
+    gate: NativeWriteGate = OPEN_GATE,
   ): Promise<unknown> {
     for (const handler of [
       tryModifyComponent,
@@ -1833,13 +1862,14 @@ export function createSchematicTransactionOperations(
       tryModifyCircle,
       tryModifyPolygon,
     ]) {
-      const attempt = await handler(primitiveId, property);
+      const attempt = await handler(primitiveId, property, gate);
       if (attempt.handled) return attempt.value;
     }
 
     // Unknown primitive identity must not bypass component position/orientation guards.
     if (['x', 'y', 'rotation', 'mirror'].some((key) => key in property))
       failUnverifiedMove('Component position or identity unavailable; move refused.');
+    await gate();
     return callFirst(
       [
         'SCH_PrimitiveComponent.modify',
@@ -1854,6 +1884,7 @@ export function createSchematicTransactionOperations(
 
   async function restorePrimitiveSnapshot(
     input: unknown,
+    gate: NativeWriteGate = OPEN_GATE,
   ): Promise<{ restored: true; snapshot: SchematicPrimitiveSnapshot }> {
     const snapshot = parseSchematicPrimitiveSnapshot(input);
     let property = snapshot.property;
@@ -1862,7 +1893,7 @@ export function createSchematicTransactionOperations(
       if (witnessedSnapshotMatches(snapshot, current)) return { restored: true, snapshot: current };
       property = componentPositionRestore(snapshot, current) ?? property;
     }
-    await modifyPrimitive(snapshot.primitiveId, property);
+    await modifyPrimitive(snapshot.primitiveId, property, gate);
     return {
       restored: true,
       snapshot: await getSchematicPrimitiveSnapshot(snapshot.primitiveId),

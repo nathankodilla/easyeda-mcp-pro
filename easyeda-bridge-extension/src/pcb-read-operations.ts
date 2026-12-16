@@ -8,6 +8,12 @@ import { createComponentPadConnectionReader } from './pcb-pad-connection-operati
 import type { BoardInspectionOperations } from './board-inspection.js';
 import { logRecoverableError } from './utils.js';
 import {
+  currentPcbFocusPin,
+  isNativeTimeout,
+  pcbFocusHeld,
+  type PcbFocusPin,
+} from './pcb-write-continuity.js';
+import {
   documentIdentity,
   evaluateZoneOutlineEvidence,
   type ZoneRectangle,
@@ -45,18 +51,23 @@ export interface PcbReadOperations {
     expectedNet: string,
     includeViaTypeMetadata?: unknown,
   ): Promise<unknown>;
-  deletePrimitives(primitiveIds: string[]): Promise<PcbDeleteResult>;
+  /** `pin` is the dispatcher-verified PCB; without one the PCB focused at the start is held. */
+  deletePrimitives(primitiveIds: string[], pin?: PcbFocusPin): Promise<PcbDeleteResult>;
 }
 
 /**
- * deleted: proven gone by a fresh id inventory. failed: deletion attempted (or ownership
- * unverifiable) but absence not proven; read back before any retry. notFound: absent from
- * every readable class inventory, reported only when no inventory was unreadable.
+ * deleted: proven gone by a fresh, valid id inventory of the owning class on the held PCB.
+ * failed: unresolved — deletion attempted, ownership unverifiable, or the run stopped; absence
+ * is not proven, so read back before any retry. notFound: absent from the valid inventory of
+ * every deletable class, reported only when every class was available, every inventory valid,
+ * and the run finished on the held PCB. stopReason: the run stopped on a native timeout or on
+ * losing the held PCB; no native call followed.
  */
 export interface PcbDeleteResult {
   deleted: string[];
   notFound: string[];
   failed: string[];
+  stopReason?: 'timeout' | 'focus_lost';
 }
 
 interface DeletableClass {
@@ -64,38 +75,87 @@ interface DeletableClass {
   delete(ids: string[]): Promise<unknown>;
 }
 
-/** A class id inventory; undefined (never an empty set) when it cannot be read. */
-async function readOwnedIds(
-  primitiveClass: DeletableClass,
-  className: string,
-): Promise<Set<string> | undefined> {
-  try {
-    const ids = await primitiveClass.getAllPrimitiveId();
-    return Array.isArray(ids) ? new Set(ids as string[]) : undefined;
-  } catch (error) {
-    logRecoverableError(`pcb.deleteComponent: ${className}.getAllPrimitiveId failed`, error);
-    return undefined;
-  }
+/** A valid id inventory, or why there is none. Never an empty set for an unreadable list. */
+type OwnedIds = Set<string> | 'unreadable' | 'timeout';
+
+/** One deletion run on one held PCB. */
+interface DeleteRun {
+  remaining: Set<string>;
+  deleted: string[];
+  failed: string[];
+  /** A deletable class was unavailable or returned a malformed inventory. */
+  unresolvedInventory: boolean;
+  stopReason?: PcbDeleteResult['stopReason'];
+  held: () => Promise<boolean>;
 }
 
-/** Deleted only when native delete returns true AND a readable fresh id list omits the id. */
+/** Every entry a distinct, non-blank, unpadded primitive ID string; otherwise undefined. */
+function idInventory(value: unknown): Set<string> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const ids = new Set<string>();
+  for (const id of value) {
+    if (typeof id !== 'string' || !id.trim() || id.trim() !== id || ids.has(id)) return undefined;
+    if (id.startsWith('ERROR:')) return undefined;
+    ids.add(id);
+  }
+  return ids;
+}
+
+async function readOwnedIds(primitiveClass: DeletableClass, className: string): Promise<OwnedIds> {
+  let value: unknown;
+  try {
+    value = await primitiveClass.getAllPrimitiveId();
+  } catch (error) {
+    logRecoverableError(`pcb.deleteComponent: ${className}.getAllPrimitiveId failed`, error);
+    return isNativeTimeout(error) ? 'timeout' : 'unreadable';
+  }
+  return idInventory(value) ?? 'unreadable';
+}
+
+/** Called with no await between the caller's focus recheck and the native delete. Deleted
+ * only when delete returns true AND a valid fresh inventory, read while the PCB is still
+ * held, omits the id. A timeout stops the run with no further native call. */
 async function deleteOwnedIds(
+  run: DeleteRun,
   primitiveClass: DeletableClass,
   className: string,
   matches: string[],
-): Promise<{ deleted: string[]; failed: string[] }> {
+): Promise<void> {
   try {
     if ((await primitiveClass.delete(matches)) !== true) throw new Error('delete returned false');
   } catch (error) {
     logRecoverableError(`pcb.deleteComponent: ${className}.delete failed`, error);
-    return { deleted: [], failed: matches };
+    run.failed.push(...matches);
+    if (isNativeTimeout(error)) run.stopReason = 'timeout';
+    return;
   }
   const left = await readOwnedIds(primitiveClass, className);
-  if (!left) return { deleted: [], failed: matches };
+  if (left === 'timeout') run.stopReason = 'timeout';
+  else if (!(await run.held())) run.stopReason = 'focus_lost';
+  if (run.stopReason || left === 'unreadable' || left === 'timeout') {
+    run.failed.push(...matches);
+    return;
+  }
+  run.deleted.push(...matches.filter((id) => !left.has(id)));
+  run.failed.push(...matches.filter((id) => left.has(id)));
+}
+
+/** Unresolved ids are failed whenever any inventory was unresolved or the run stopped. */
+function settleDeletion(run: DeleteRun): PcbDeleteResult {
+  const unresolved = run.unresolvedInventory || run.stopReason !== undefined;
   return {
-    deleted: matches.filter((id) => !left.has(id)),
-    failed: matches.filter((id) => left.has(id)),
+    deleted: run.deleted,
+    notFound: unresolved ? [] : [...run.remaining],
+    failed: unresolved ? [...run.failed, ...run.remaining] : run.failed,
+    ...(run.stopReason ? { stopReason: run.stopReason } : {}),
   };
+}
+
+function samePcb(focused: PcbFocusPin, pin: PcbFocusPin): boolean {
+  return (
+    focused.pcbUuid === pin.pcbUuid &&
+    (pin.projectUuid === undefined || focused.projectUuid === pin.projectUuid)
+  );
 }
 
 function deletableClass(value: unknown): DeletableClass | undefined {
@@ -130,6 +190,14 @@ const PCB_DELETABLE_CLASSES = [
   'PCB_PrimitiveRegion',
   'PCB_PrimitiveString',
 ] as const;
+
+/** The via Net exactly as observed. An unobservable getter (missing, non-string, or an
+ * `ERROR:` serialization) omits `net` and sets `netUnavailable: true`; it is never ''. */
+function observedViaNet(value: unknown): { net: string } | { netUnavailable: true } {
+  return typeof value === 'string' && !value.startsWith('ERROR:')
+    ? { net: value }
+    : { netUnavailable: true };
+}
 
 function paginationEnd(limit: number | undefined, start: number): number | undefined {
   return typeof limit === 'number' ? start + Math.max(1, limit) : undefined;
@@ -553,7 +621,7 @@ export function createPcbReadOperations({
     const start = Math.max(0, offset);
     const items = all.slice(start, paginationEnd(limit, start)).map((via: any) => ({
       primitiveId: readState(via, 'PrimitiveId') ?? '',
-      net: readState(via, 'Net') ?? '',
+      ...observedViaNet(readState(via, 'Net')),
       x: readState(via, 'X'),
       y: readState(via, 'Y'),
       holeDiameter: readState(via, 'HoleDiameter'),
@@ -563,33 +631,70 @@ export function createPcbReadOperations({
     return { total: all.length, items };
   }
 
-  async function deletePrimitives(primitiveIds: string[]): Promise<PcbDeleteResult> {
-    const remaining = new Set(primitiveIds);
-    const deleted: string[] = [];
-    const failed: string[] = [];
-    let inventoryUnreadable = false;
-
-    for (const className of PCB_DELETABLE_CLASSES) {
-      if (remaining.size === 0) break;
-      const primitiveClass = deletableClass(readFirstPath<unknown>([className]));
-      if (!primitiveClass) continue;
-      const owned = await readOwnedIds(primitiveClass, className);
-      if (!owned) {
-        inventoryUnreadable = true;
-        continue;
-      }
-      const matches = [...remaining].filter((id) => owned.has(id));
-      if (matches.length === 0) continue;
-      for (const id of matches) remaining.delete(id);
-      const outcome = await deleteOwnedIds(primitiveClass, className, matches);
-      deleted.push(...outcome.deleted);
-      failed.push(...outcome.failed);
+  /** The full project+PCB identity focused now, which must be the pin when one is given.
+   * Nothing has been deleted when this refuses. */
+  async function holdDeletionTarget(pin?: PcbFocusPin): Promise<() => Promise<boolean>> {
+    const focused = await currentPcbFocusPin(readFirstPath);
+    if (!focused || (pin && !samePcb(focused, pin))) {
+      throw Object.assign(
+        new Error(
+          'pcb.deleteComponent: the focused PCB is not verifiably the pinned PCB; nothing was deleted.',
+        ),
+        {
+          code: pin ? 'TARGET_CONTEXT_CHANGED' : 'CONTEXT_UNAVAILABLE',
+          suggestion: 'Focus the intended PCB and retry.',
+          data: { nativeWriteDispatched: false },
+        },
+      );
     }
+    return () => pcbFocusHeld(readFirstPath, focused);
+  }
 
-    // An unreadable inventory may own an unmatched id, so absence is not proven.
-    return inventoryUnreadable
-      ? { deleted, notFound: [], failed: [...failed, ...remaining] }
-      : { deleted, notFound: [...remaining], failed };
+  async function deleteFromClass(run: DeleteRun, className: string): Promise<void> {
+    const primitiveClass = deletableClass(readFirstPath<unknown>([className]));
+    if (!primitiveClass) {
+      // An unavailable class may own an unmatched id: absence is unproven.
+      run.unresolvedInventory = true;
+      return;
+    }
+    const owned = await readOwnedIds(primitiveClass, className);
+    if (owned === 'timeout') {
+      run.stopReason = 'timeout';
+      return;
+    }
+    // Ownership counts only if it was read on the held PCB. This is also the recheck right
+    // before the native delete: no other await may come between it and the delete.
+    if (!(await run.held())) {
+      run.stopReason = 'focus_lost';
+      return;
+    }
+    if (owned === 'unreadable') {
+      run.unresolvedInventory = true;
+      return;
+    }
+    const matches = [...run.remaining].filter((id) => owned.has(id));
+    if (matches.length === 0) return;
+    for (const id of matches) run.remaining.delete(id);
+    await deleteOwnedIds(run, primitiveClass, className, matches);
+  }
+
+  async function deletePrimitives(
+    primitiveIds: string[],
+    pin?: PcbFocusPin,
+  ): Promise<PcbDeleteResult> {
+    if (primitiveIds.length === 0) return { deleted: [], notFound: [], failed: [] };
+    const run: DeleteRun = {
+      remaining: new Set(primitiveIds),
+      deleted: [],
+      failed: [],
+      unresolvedInventory: false,
+      held: await holdDeletionTarget(pin),
+    };
+    for (const className of PCB_DELETABLE_CLASSES) {
+      if (run.remaining.size === 0 || run.stopReason) break;
+      await deleteFromClass(run, className);
+    }
+    return settleDeletion(run);
   }
 
   const listComponentPadConnections = createComponentPadConnectionReader({

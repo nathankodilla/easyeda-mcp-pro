@@ -1086,3 +1086,32 @@ describe('createDispatcherDomainRouter', () => {
     await expect(router.tryDispatch('__proto__', {})).resolves.toEqual({ handled: false });
   });
 });
+
+// R8 sweep: pinned schematic writes receive the per-request gate; unpinned ones are unchanged.
+describe('schematic write gate routing', () => {
+  it('passes a pinned request gate to each schematic transaction write', async () => {
+    const gate = vi.fn(async () => undefined);
+    const writeGate = vi.fn(() => gate);
+    const dependencies = { ...createDependencies(), writeGate };
+    const router = createDispatcherDomainRouter(dependencies);
+    const ops = dependencies.schematicTransactionOperations;
+    const pin = { expectedSchematicPageUuid: 'page-1' };
+
+    await router.tryDispatch('schematic.modifyPrimitive', {
+      primitiveId: 'p',
+      property: {},
+      ...pin,
+    });
+    expect(ops.modifyPrimitive).toHaveBeenLastCalledWith('p', {}, gate);
+    await router.tryDispatch('schematic.restorePrimitiveSnapshot', { snapshot: 's', ...pin });
+    expect(ops.restorePrimitiveSnapshot).toHaveBeenLastCalledWith('s', gate);
+    await router.tryDispatch('schematic.recreatePrimitiveSnapshot', { snapshot: 's', ...pin });
+    expect(ops.recreatePrimitiveSnapshot).toHaveBeenLastCalledWith('s', gate);
+    await router.tryDispatch('schematic.deletePrimitive', { primitiveIds: ['w'], ...pin });
+    expect(ops.deletePrimitives).toHaveBeenLastCalledWith(['w'], undefined, undefined, gate);
+    expect(writeGate).toHaveBeenCalledWith('schematic.modifyPrimitive', expect.any(Object));
+
+    await router.tryDispatch('schematic.modifyPrimitive', { primitiveId: 'p', property: {} });
+    expect(ops.modifyPrimitive).toHaveBeenLastCalledWith('p', {});
+  });
+});

@@ -7,13 +7,32 @@ export interface PcbMutationOperationDependencies {
   callFirst: ApiRuntime['callFirst'];
   readFirstPath: ApiRuntime['readFirstPath'];
   requireActivePcbContext(): Promise<unknown>;
-  deletePrimitives(ids: string[]): Promise<{
+  /** Deletes on the pinned PCB (or the PCB focused at the start), rechecked before each step. */
+  deletePrimitives(
+    ids: string[],
+    pin?: PcbFocusPin,
+  ): Promise<{
     deleted: string[];
     notFound: string[];
     failed: string[];
+    stopReason?: 'timeout' | 'focus_lost';
   }>;
   /** Dispatcher-shared copper-write latch (also held by pcb.rebuildPours / pcb.addPour). */
   copperWriteLatch?: CopperWriteLatch;
+}
+
+/** Requested deletion ids: each a non-blank, unpadded string (a non-array is no request). */
+function deletionIds(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  if (!value.every((id) => typeof id === 'string' && id.trim() !== '' && id.trim() === id)) {
+    throw Object.assign(
+      new TypeError('pcb.deleteComponent primitiveIds must be non-blank strings'),
+      {
+        code: 'INVALID_PARAMS',
+      },
+    );
+  }
+  return value as string[];
 }
 
 const PCB_COMPONENT_TRANSFORM_FIELDS = new Set(['layer', 'x', 'y', 'rotation', 'primitiveLock']);
@@ -989,6 +1008,7 @@ export interface PcbMutationOperations {
     deleted: string[];
     notFound: string[];
     failed: string[];
+    stopReason?: 'timeout' | 'focus_lost';
   }>;
 }
 
@@ -1101,15 +1121,20 @@ export function createPcbMutationOperations({
     deleted: string[];
     notFound: string[];
     failed: string[];
+    stopReason?: 'timeout' | 'focus_lost';
   }> {
-    const ids = Array.isArray(params.primitiveIds) ? (params.primitiveIds as string[]) : [];
-    const result = await deletePrimitives(ids);
+    // The dispatcher verified the request pin; deletion holds it through every await.
+    const result = await deletePrimitives(
+      deletionIds(params.primitiveIds),
+      readPcbFocusPin(params),
+    );
     return {
       success: result.notFound.length === 0 && result.failed.length === 0,
       deletedCount: result.deleted.length,
       deleted: result.deleted,
       notFound: result.notFound,
       failed: result.failed,
+      ...(result.stopReason ? { stopReason: result.stopReason } : {}),
     };
   }
 

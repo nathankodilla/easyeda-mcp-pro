@@ -46,11 +46,14 @@ export interface ApiRuntime {
   callFirst(paths: readonly string[], ...args: unknown[]): Promise<unknown>;
   readFirstPath<T>(paths: readonly string[]): T | undefined;
   inspectApiInventory(filter?: string): JsonValue;
+  /** `beforeInvoke` runs after argument materialization and immediately before the native
+   * method, with no other await between them (the pinned-document recheck). */
   callAllowedApi(
     path: string,
     args: readonly unknown[],
     maxDepth?: number,
     includeMethods?: boolean,
+    beforeInvoke?: () => Promise<void>,
   ): Promise<unknown>;
   callReadOnlyApi(
     path: string,
@@ -269,6 +272,7 @@ export function createApiRuntime(
     args: readonly unknown[],
     maxDepth = 5,
     includeMethods = false,
+    beforeInvoke?: () => Promise<void>,
   ): Promise<unknown> {
     if (!isAllowedApiPath(path)) {
       throw createBridgeError(
@@ -290,6 +294,8 @@ export function createApiRuntime(
             await materializeApiArgument(argument, `args[${index}]`, allowFile),
           );
         }
+        // Materialization awaits native builders: focus may have moved meanwhile.
+        if (beforeInvoke) await beforeInvoke();
         const result = await fn.apply(parent, materializedArgs);
         return {
           path,
