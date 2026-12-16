@@ -264,19 +264,54 @@ export function classifySourceError(code: string): { kind: SourceErrorClass; mea
   return known ?? { kind: 'ambiguous', meaning: 'undocumented source error code' };
 }
 
-/** Inventory keyed by native class. */
+/** Inventory keyed by native class (only classes whose id list read back valid). */
 export type ClassInventory = Record<string, readonly string[]>;
+
+/**
+ * An inventory read: ids per readable class plus the reasons it is incomplete (a missing class
+ * getter, a failed read, a malformed, blank or duplicate id). Incomplete evidence never proves
+ * that nothing changed.
+ */
+export interface InventorySnapshot {
+  inventory: ClassInventory;
+  gaps: string[];
+  /** Reading stopped early (focus moved or the bridge went away). */
+  stopped?: boolean;
+}
+
+export type IdListCheck = { ok: true; ids: string[] } | { ok: false; problem: string };
+
+/** A native getAllPrimitiveId reply: an array of unique, non-blank, trimmed ids. */
+export function validateIdList(value: unknown): IdListCheck {
+  if (!Array.isArray(value)) return { ok: false, problem: 'returned no id array' };
+  const seen = new Set<string>();
+  for (const id of value) {
+    if (typeof id !== 'string' || id.trim() === '' || id.trim() !== id) {
+      return { ok: false, problem: `returned a malformed id ${JSON.stringify(id) ?? 'undefined'}` };
+    }
+    if (seen.has(id)) return { ok: false, problem: `returned id ${id} twice` };
+    seen.add(id);
+  }
+  return { ok: true, ids: [...seen] };
+}
+
+export function snapshotComplete(snapshot: InventorySnapshot): boolean {
+  return snapshot.gaps.length === 0;
+}
 
 export interface ReturnedIdCheck {
   /** Returned ids that existed in a baseline inventory: never owned, never deleted. */
   stale: string[];
   /** Fresh returned ids per native class that lists them after the write. */
   mapped: Record<string, string[]>;
-  /** Fresh returned ids no class lists after the write. */
+  /** Fresh returned ids no class with both a baseline and a post-write read lists. */
   unmapped: string[];
 }
 
-/** Classify the ids a placement returned against baseline and post-write inventories. */
+/**
+ * Classify the ids a placement returned against baseline and post-write inventories. An id is
+ * mapped only to a class read both before and after, so its freshness is proven.
+ */
 export function checkReturnedIds(
   ids: readonly string[],
   before: ClassInventory,
@@ -289,22 +324,39 @@ export function checkReturnedIds(
       result.stale.push(id);
       continue;
     }
-    const owner = Object.keys(after).find((cls) => after[cls]?.includes(id));
+    const owner = Object.keys(after).find(
+      (cls) => Object.hasOwn(before, cls) && after[cls]?.includes(id),
+    );
     if (owner === undefined) result.unmapped.push(id);
     else (result.mapped[owner] ??= []).push(id);
   }
   return result;
 }
 
-/** Exact equality of two class inventories (same classes, same id sets). */
+function sameIdSet(left: readonly string[], right: readonly string[]): boolean {
+  const a = new Set(left);
+  const b = new Set(right);
+  if (a.size !== left.length || b.size !== right.length || a.size !== b.size) return false;
+  return [...a].every((id) => b.has(id));
+}
+
+/** Exact equality of two class inventories (same classes, same unique id sets). */
 export function inventoriesEqual(before: ClassInventory, after: ClassInventory): boolean {
   const keys = Object.keys(before);
   if (keys.length !== Object.keys(after).length) return false;
   return keys.every((cls) => {
-    const left = new Set(before[cls]);
     const right = after[cls];
-    return right !== undefined && right.length === left.size && right.every((id) => left.has(id));
+    return right !== undefined && sameIdSet(before[cls] ?? [], right);
   });
+}
+
+/** Unchanged only when both snapshots are complete and exactly equal. */
+export function snapshotsUnchanged(before: InventorySnapshot, after: InventorySnapshot): boolean {
+  return (
+    snapshotComplete(before) &&
+    snapshotComplete(after) &&
+    inventoriesEqual(before.inventory, after.inventory)
+  );
 }
 
 /** Ids present after but not before, per class (classes with none are omitted). */
@@ -325,4 +377,120 @@ export function inventoryAddedByClass(
 export function inventoryAdded(before: ClassInventory, after: ClassInventory): string[] {
   const baseline = new Set(Object.values(before).flat());
   return [...new Set(Object.values(after).flat())].filter((id) => !baseline.has(id));
+}
+
+/** Baseline ids no longer listed by a class that read back after the call. */
+export function inventoryRemoved(before: ClassInventory, after: ClassInventory): string[] {
+  return Object.entries(before).flatMap(([cls, ids]) => {
+    const now = after[cls];
+    if (now === undefined) return [];
+    const present = new Set(now);
+    return ids.filter((id) => !present.has(id));
+  });
+}
+
+// ── schematic_symbol identity ───────────────────────────────────────────────
+
+export interface CbbSymbolExpectation {
+  primitiveId: string;
+  libraryUuid: string;
+  cbbUuid: string;
+  /** Resolved module symbol UUID; undefined when native picks the module default. */
+  symbolUuid?: string;
+}
+
+export type IdentityVerdict = 'match' | 'contradict' | 'unavailable';
+
+export interface IdentityCheck {
+  verdict: IdentityVerdict;
+  contradictions: string[];
+  unavailable: string[];
+}
+
+type FieldCheck = { contradiction?: string; unavailable?: string };
+
+function compareField(label: string, got: unknown, want: string): FieldCheck {
+  if (got === undefined || got === null) return { unavailable: `${label} was not reported` };
+  return got === want
+    ? {}
+    : { contradiction: `${label} is ${JSON.stringify(got) ?? 'undefined'}, expected ${want}` };
+}
+
+function referenceChecks(
+  label: string,
+  value: unknown,
+  wanted: Array<[string, string | undefined]>,
+): FieldCheck[] {
+  if (!isRecord(value)) return [{ unavailable: `${label} was not reported` }];
+  return wanted
+    .filter((entry): entry is [string, string] => entry[1] !== undefined)
+    .map(([key, want]) => compareField(`${label}.${key}`, value[key], want));
+}
+
+/**
+ * Check a CBB symbol read-back (getState_PrimitiveId, getState_Cbb, getState_CbbSymbol; d.ts
+ * ISCH_CbbInfo / ISCH_CbbSymbolInfo) against the requested placement. Any contradiction means
+ * the read-back is not provably this placement: never compensate on it.
+ */
+export function checkCbbSymbolIdentity(
+  state: Record<string, unknown>,
+  expected: CbbSymbolExpectation,
+): IdentityCheck {
+  const checks: FieldCheck[] = [
+    compareField('PrimitiveId', state.PrimitiveId, expected.primitiveId),
+    ...referenceChecks('Cbb', state.Cbb, [
+      ['libraryUuid', expected.libraryUuid],
+      ['uuid', expected.cbbUuid],
+    ]),
+    ...referenceChecks('CbbSymbol', state.CbbSymbol, [
+      ['libraryUuid', expected.libraryUuid],
+      ['cbbUuid', expected.cbbUuid],
+      ['uuid', expected.symbolUuid],
+    ]),
+  ];
+  const contradictions = checks.flatMap((c) => (c.contradiction ? [c.contradiction] : []));
+  const unavailable = checks.flatMap((c) => (c.unavailable ? [c.unavailable] : []));
+  let verdict: IdentityVerdict = 'match';
+  if (contradictions.length > 0) verdict = 'contradict';
+  else if (unavailable.length > 0) verdict = 'unavailable';
+  return { verdict, contradictions, unavailable };
+}
+
+// ── schematic_circuit result ────────────────────────────────────────────────
+
+/** ISCH_SourcePrimitiveComponentCbbCircuitResult (d.ts 0.4.33 ~52454): every field required. */
+export interface CircuitPlacement {
+  primitiveIds: string[];
+  groupId: string;
+  groupName: string;
+  moduleName: string;
+  cbbUuid: string;
+  landingLibraryUuid: string;
+}
+
+const CIRCUIT_ID_FIELDS = ['groupId', 'cbbUuid', 'landingLibraryUuid'] as const;
+const CIRCUIT_NAME_FIELDS = ['groupName', 'moduleName'] as const;
+
+function isId(value: unknown): value is string {
+  return typeof value === 'string' && value.trim() !== '' && value.trim() === value;
+}
+
+/**
+ * Validate the whole circuit result. A malformed, blank or duplicate primitive id or any
+ * missing field rejects the result; nothing is filtered out.
+ */
+export function parseCircuitPlacement(value: unknown): CircuitPlacement | undefined {
+  if (!isRecord(value)) return undefined;
+  const ids = validateIdList(value.primitiveIds);
+  if (!ids.ok || ids.ids.length === 0) return undefined;
+  if (!CIRCUIT_ID_FIELDS.every((key) => isId(value[key]))) return undefined;
+  if (!CIRCUIT_NAME_FIELDS.every((key) => text(value[key]) !== undefined)) return undefined;
+  return {
+    primitiveIds: ids.ids,
+    groupId: value.groupId as string,
+    groupName: value.groupName as string,
+    moduleName: value.moduleName as string,
+    cbbUuid: value.cbbUuid as string,
+    landingLibraryUuid: value.landingLibraryUuid as string,
+  };
 }
