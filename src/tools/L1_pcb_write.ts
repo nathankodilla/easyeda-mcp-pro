@@ -357,7 +357,7 @@ function classStrategyProblem(input: PcbRebuildCopperInput): string | undefined 
   return undefined;
 }
 
-/** Registry-added target controls; pinned separately, never part of the rebuild request. */
+/** Registry-added target controls; pinned separately, never part of a strict domain request. */
 const REBUILD_TARGET_CONTROLS = new Set([
   'expectedPcbUuid',
   'expectedSchematicPageUuid',
@@ -870,7 +870,7 @@ const REGION_MULTI_CONTOUR_UNSUPPORTED =
   'array. No write attempted.';
 
 async function handlePcbAddRegion(ctx: ToolContext, params: unknown) {
-  const result = pcbAddRegionInputSchema.safeParse(params);
+  const result = pcbAddRegionInputSchema.safeParse(withoutTargetControls(params));
   if (!result.success) return regionResult(undefined, 'not_attempted', result.error.message);
   const parsed = result.data;
   if (Array.isArray(parsed.polygon[0])) {
@@ -2747,7 +2747,7 @@ function registerPcbWriteTools(
     inputSchema: pcbBatchPlacementInputSchema,
     outputSchema: pcbBatchPlacementResultSchema,
     handler: async (ctx: ToolContext, params: unknown) =>
-      handlePcbBatch(ctx, pcbBatchPlacementInputSchema.parse(params)),
+      handlePcbBatch(ctx, pcbBatchPlacementInputSchema.parse(withoutTargetControls(params))),
   });
 
   registry.register({
@@ -2772,7 +2772,7 @@ function registerPcbWriteTools(
     inputSchema: pcbComponentTransformInputSchema,
     outputSchema: pcbComponentTransformOutputSchema,
     handler: async (ctx: ToolContext, params: unknown) => {
-      const parsed = pcbComponentTransformInputSchema.parse(params);
+      const parsed = pcbComponentTransformInputSchema.parse(withoutTargetControls(params));
       return handlePcbComponentTransform(ctx, parsed);
     },
   });

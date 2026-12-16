@@ -438,6 +438,27 @@ describe('PCB Write Tools', () => {
     });
   });
 
+  it.each([
+    [
+      'easyeda_pcb_add_region',
+      { layer: 1, polygon: ['R', 0, 0, 10, 10, 0, 0], confirmWrite: true },
+    ],
+    ['easyeda_pcb_modify_component', { primitiveId: 'c1', xMil: 10 }],
+    ['easyeda_pcb_place_batch', { placements: [{ primitiveId: 'c1', x: 1, y: 2 }] }],
+  ])('%s accepts an explicit expectedPcbUuid pin', async (name, input) => {
+    bridgeCall.mockResolvedValue(undefined);
+    const tool = registry.get(name)!;
+    let message = '';
+    try {
+      message = JSON.stringify(
+        await tool.handler(context, { ...input, expectedPcbUuid: FOCUSED_PCB }),
+      );
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).not.toMatch(/unrecognized|expectedPcbUuid/i);
+  });
+
   it('easyeda_pcb_add_region pages region read-back beyond the first 200 regions', async () => {
     const tool = registry.get('easyeda_pcb_add_region');
     const polygon = ['R', 5000, 3000, 500, 300, 0, 0];
