@@ -17,12 +17,14 @@ import { readStable, type StableReadOptions } from '../live/readback.js';
 import { operationId, type SchematicOperation } from '../transactions/operation-log.js';
 import {
   getPrimitiveSnapshot,
+  getScopedPrimitiveSnapshot,
   rollbackEasyedaTransaction,
   type TransactionBridgeCaller,
   type PrimitiveSnapshotResult,
 } from '../transactions/easyeda.js';
 import { TransactionError, type TransactionManager } from '../transactions/manager.js';
-import type { TransactionRecord } from '../transactions/model.js';
+import type { NativeSchematicScope, TransactionRecord } from '../transactions/model.js';
+import { nativeSchematicTarget } from '../transactions/schematic-scope.js';
 import { stableHash } from '../transactions/stable.js';
 import { checkPlacement, type PlacementConstraintRegion } from './placement.js';
 
@@ -110,6 +112,11 @@ export interface ApplyLayoutAutofixOptions {
   transactionManager: TransactionManager;
   bridge: TransactionBridgeCaller;
   readConnectivity: () => Promise<ConnectivityFingerprint>;
+  /**
+   * The verified schematic page the moves run on. Every snapshot, modify and restore is bound
+   * to it (the extension guard refuses another focused page), and so is a later rollback.
+   */
+  nativeSchematicScope?: NativeSchematicScope;
   operationFactory?: (move: LayoutAutofixMove, index: number) => SchematicOperation;
   batchSize?: number;
   /** Independently verify the live rendered layout before committing. */
@@ -460,7 +467,12 @@ async function readStableComponentSnapshot(
   options: ApplyLayoutAutofixOptions,
   targetId: string,
 ): Promise<PrimitiveSnapshotResult> {
-  const read = await readStable(() => getPrimitiveSnapshot(options.bridge, targetId, 'component'), {
+  const scope = options.nativeSchematicScope;
+  const readSnapshot = () =>
+    scope
+      ? getScopedPrimitiveSnapshot(options.bridge, targetId, scope, 'component')
+      : getPrimitiveSnapshot(options.bridge, targetId, 'component');
+  const read = await readStable(readSnapshot, {
     attempts: options.stableRead?.attempts,
     delayMs: options.stableRead?.delayMs,
     fingerprint: stableHash,
@@ -549,7 +561,10 @@ async function applyVerifiedMove(
   assertPositionAttributesSafe(before);
   assertMoveOrigin(before, move);
   const expected = stableHash({ ...before, property: { ...before.property, ...changes } });
+  const scope = options.nativeSchematicScope;
+  const target = scope ? nativeSchematicTarget(scope) : {};
   const result = await options.transactionManager.runModify(transactionId, targetId, {
+    ...(scope ? { nativeSchematicScope: scope } : {}),
     getSnapshot: () => readStableComponentSnapshot(options, targetId),
     apply: async () => {
       const current = await readStableComponentSnapshot(options, targetId);
@@ -559,6 +574,7 @@ async function applyVerifiedMove(
       const response = await options.bridge.call('schematic.modifyPrimitive', {
         primitiveId: targetId,
         property: changes,
+        ...target,
       });
       if (stableHash(await readStableComponentSnapshot(options, targetId)) !== expected) {
         throw new Error(
@@ -567,7 +583,8 @@ async function applyVerifiedMove(
       }
       return response;
     },
-    restore: (snapshot) => options.bridge.call('schematic.restorePrimitiveSnapshot', { snapshot }),
+    restore: (snapshot) =>
+      options.bridge.call('schematic.restorePrimitiveSnapshot', { snapshot, ...target }),
   });
   if (
     result.operation.beforeHash !== stableHash(before) ||

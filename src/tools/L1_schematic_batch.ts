@@ -5,13 +5,18 @@ import {
   deletePrimitiveExact,
   getGlobalTransactionManager,
   getPrimitiveSnapshot,
+  getScopedPrimitiveSnapshot,
   primitiveExists,
   recreatePrimitiveSnapshot,
   rollbackEasyedaTransaction,
   TransactionError,
+  withoutVerifiedTargetEvidence,
 } from '../transactions/index.js';
 import { stableHash } from '../transactions/stable.js';
-import { assertFocusedSchematicScope } from '../transactions/schematic-scope.js';
+import {
+  assertFocusedSchematicScope,
+  nativeSchematicTarget,
+} from '../transactions/schematic-scope.js';
 import type { NativeSchematicScope } from '../transactions/model.js';
 import { type ToolContext, type ToolDefinition } from './types.js';
 import {
@@ -263,10 +268,39 @@ interface DeletePreflightWitness {
   nativeScope?: NativeSchematicScope;
 }
 
+/** The verified page every live batch operation (and its rollback) is bound to. */
+function requireBatchScope(scope: NativeSchematicScope | undefined): NativeSchematicScope {
+  if (!scope) {
+    throw new TransactionError(
+      'TRANSACTION_INVALID_STATE',
+      'Batch operation has no verified native schematic page',
+    );
+  }
+  return scope;
+}
+
+/** Page-bound snapshot that must name exactly the requested primitive. */
+async function exactBatchSnapshot(
+  context: ToolContext,
+  primitiveId: string,
+  scope: NativeSchematicScope,
+): Promise<Record<string, unknown>> {
+  const snapshot = await getScopedPrimitiveSnapshot(context.bridge, primitiveId, scope);
+  if (snapshot.primitiveId !== primitiveId) {
+    throw new TransactionError(
+      'TRANSACTION_INVALID_STATE',
+      'Native snapshot identifies a different primitive than the requested target',
+      { primitiveId },
+    );
+  }
+  return snapshot;
+}
+
 async function preflightDeleteOperations(
   context: ToolContext,
   operations: BatchOperation[],
   projectId: string,
+  batchScope: NativeSchematicScope | undefined,
 ): Promise<Map<string, DeletePreflightWitness>> {
   // Private file workers are host-constructed, never enabled by request data
   // or the ordinary live/relay bridge. Keep this first increment single-target.
@@ -282,11 +316,14 @@ async function preflightDeleteOperations(
     return new Map([[operation.primitiveId, { snapshot: structuredClone(snapshot) }]]);
   }
   const snapshots = new Map<string, DeletePreflightWitness>();
-  let batchDocumentId: string | undefined;
   for (const operation of operations) {
     if (operation.action !== 'delete') continue;
+    // The primitive class alone does not prove the owning native project and focused
+    // schematic page: read it bound to the batch page and keep that page for the native
+    // write and rollback.
+    const scope = requireBatchScope(batchScope);
     const snapshot = structuredClone(
-      await getPrimitiveSnapshot(context.bridge, operation.primitiveId),
+      await exactBatchSnapshot(context, operation.primitiveId, scope),
     );
     const primitiveKind = snapshot.primitiveKind;
     if (typeof primitiveKind !== 'string' || !RECREATABLE_DELETE_KINDS.has(primitiveKind)) {
@@ -300,46 +337,33 @@ async function preflightDeleteOperations(
         },
       );
     }
-    // The primitive class alone does not prove the owning native project
-    // and focused schematic page. Recheck after the primitive read and
-    // retain this page identity for the actual native write and rollback.
-    const scope = await assertFocusedSchematicScope(context.bridge, projectId, batchDocumentId);
-    batchDocumentId = scope.documentId;
-    const scopedSnapshot = structuredClone(
-      await getPrimitiveSnapshot(context.bridge, operation.primitiveId),
-    );
-    if (
-      scopedSnapshot.primitiveId !== operation.primitiveId ||
-      stableHash(scopedSnapshot) !== stableHash(snapshot)
-    ) {
-      throw new TransactionError(
-        'TRANSACTION_INVALID_STATE',
-        'Primitive identity or properties changed while binding its native project/page',
-      );
-    }
     await assertFocusedSchematicScope(context.bridge, projectId, scope.documentId);
-    snapshots.set(operation.primitiveId, {
-      snapshot: structuredClone(scopedSnapshot),
-      nativeScope: scope,
-    });
+    snapshots.set(operation.primitiveId, { snapshot, nativeScope: scope });
   }
   return snapshots;
 }
 
+/** Transactional modify bound to the batch page: snapshots, the write and any later restore
+ * carry that page, so the extension guard refuses them on another focused page. */
 async function executeModify(
   context: ToolContext,
   transactionId: string,
   operation: z.infer<typeof modifyOperationSchema>,
+  batchScope: NativeSchematicScope | undefined,
 ) {
+  const scope = requireBatchScope(batchScope);
+  const target = nativeSchematicTarget(scope);
   return getGlobalTransactionManager().runModify(transactionId, operation.primitiveId, {
-    getSnapshot: async () => getPrimitiveSnapshot(context.bridge, operation.primitiveId),
+    nativeSchematicScope: scope,
+    getSnapshot: async () => exactBatchSnapshot(context, operation.primitiveId, scope),
     apply: async () =>
       context.bridge.call('schematic.modifyPrimitive', {
         primitiveId: operation.primitiveId,
         property: operation.property,
+        ...target,
       }),
     restore: async (snapshot) =>
-      context.bridge.call('schematic.restorePrimitiveSnapshot', { snapshot }),
+      context.bridge.call('schematic.restorePrimitiveSnapshot', { snapshot, ...target }),
   });
 }
 
@@ -364,14 +388,23 @@ async function getPinNoConnectSnapshot(
   projectId: string,
   primitiveId: string,
   pinNumber: string,
+  scope: NativeSchematicScope,
 ): Promise<PinNoConnectSnapshot> {
-  const state = (await context.bridge.call('schematic.getPinNoConnect', {
+  const response = (await context.bridge.call('schematic.getPinNoConnect', {
     projectId,
     primitiveId,
     pinNumber,
-  })) as PinNoConnectBridgeState;
+    ...nativeSchematicTarget(scope),
+  })) as Record<string, unknown>;
+  const state = withoutVerifiedTargetEvidence(response, scope) as PinNoConnectBridgeState;
   if (!state.pinPrimitiveId || typeof state.noConnected !== 'boolean') {
     throw new Error('Pin no-connect readback did not return an addressable pin and boolean state');
+  }
+  if (
+    (state.componentPrimitiveId !== undefined && state.componentPrimitiveId !== primitiveId) ||
+    (state.pinNumber !== undefined && state.pinNumber !== pinNumber)
+  ) {
+    throw new Error('Pin no-connect readback names a different component or pin');
   }
   return {
     schemaVersion: 'schematic-pin-no-connect-snapshot/v1',
@@ -388,22 +421,23 @@ async function executeSetPinNoConnect(
   transactionId: string,
   projectId: string,
   operation: z.infer<typeof setPinNoConnectOperationSchema>,
+  batchScope: NativeSchematicScope | undefined,
 ) {
-  const initial = await getPinNoConnectSnapshot(
-    context,
-    projectId,
-    operation.primitiveId,
-    operation.pinNumber,
-  );
+  const scope = requireBatchScope(batchScope);
+  const target = nativeSchematicTarget(scope);
+  const read = () =>
+    getPinNoConnectSnapshot(context, projectId, operation.primitiveId, operation.pinNumber, scope);
+  const initial = await read();
   return getGlobalTransactionManager().runModify(transactionId, initial.pinPrimitiveId, {
-    getSnapshot: async () =>
-      getPinNoConnectSnapshot(context, projectId, operation.primitiveId, operation.pinNumber),
+    nativeSchematicScope: scope,
+    getSnapshot: read,
     apply: async () =>
       context.bridge.call('schematic.setPinNoConnect', {
         projectId,
         primitiveId: operation.primitiveId,
         pinNumber: operation.pinNumber,
         noConnected: operation.noConnected,
+        ...target,
       }),
     restore: async (snapshot) => {
       const previous = snapshot as PinNoConnectSnapshot;
@@ -412,6 +446,7 @@ async function executeSetPinNoConnect(
         primitiveId: previous.componentPrimitiveId,
         pinNumber: previous.pinNumber,
         noConnected: previous.noConnected,
+        ...target,
       });
     },
   });
@@ -437,7 +472,9 @@ async function executeDelete(
       if (scope) {
         await assertFocusedSchematicScope(context.bridge, scope.projectId, scope.documentId);
       }
-      const current = await getPrimitiveSnapshot(context.bridge, operation.primitiveId);
+      const current = scope
+        ? await exactBatchSnapshot(context, operation.primitiveId, scope)
+        : await getPrimitiveSnapshot(context.bridge, operation.primitiveId);
       if (scope) {
         await assertFocusedSchematicScope(context.bridge, scope.projectId, scope.documentId);
       }
@@ -466,7 +503,7 @@ async function executeDelete(
       if (scope) {
         await assertFocusedSchematicScope(context.bridge, scope.projectId, scope.documentId);
       }
-      const exists = await primitiveExists(context.bridge, operation.primitiveId);
+      const exists = await primitiveExists(context.bridge, operation.primitiveId, undefined, scope);
       if (scope) {
         await assertFocusedSchematicScope(context.bridge, scope.projectId, scope.documentId);
       }
@@ -588,8 +625,9 @@ async function executeBatchOperation(
   projectId: string,
   operation: BatchOperation,
   preflightSnapshots: ReadonlyMap<string, DeletePreflightWitness>,
-  createScope?: NativeSchematicScope,
+  scopes: { batch?: NativeSchematicScope; create?: NativeSchematicScope },
 ): Promise<BatchItemResult> {
+  const createScope = scopes.create;
   if (operation.action === 'create') {
     if (!createScope)
       throw new TransactionError(
@@ -611,7 +649,7 @@ async function executeBatchOperation(
     };
   }
   if (operation.action === 'modify') {
-    const executed = await executeModify(context, transactionId, operation);
+    const executed = await executeModify(context, transactionId, operation, scopes.batch);
     return {
       operation_id: operation.operationId,
       action: 'modify',
@@ -621,7 +659,13 @@ async function executeBatchOperation(
     };
   }
   if (operation.action === 'setPinNoConnect') {
-    const executed = await executeSetPinNoConnect(context, transactionId, projectId, operation);
+    const executed = await executeSetPinNoConnect(
+      context,
+      transactionId,
+      projectId,
+      operation,
+      scopes.batch,
+    );
     return {
       operation_id: operation.operationId,
       action: 'setPinNoConnect',
@@ -805,6 +849,48 @@ async function failedBatchResponse(
   };
 }
 
+/**
+ * The verified focused page (and project) the whole batch is bound to: every modify,
+ * pin no-connect and delete records it, so a later rollback never runs on another page. The
+ * isolated Ground worker binds its own file.
+ */
+async function resolveBatchScope(
+  context: ToolContext,
+  parsed: BatchInput,
+): Promise<NativeSchematicScope | undefined> {
+  if (context.bridge instanceof PrivateNativeGroundSession) return undefined;
+  return assertFocusedSchematicScope(
+    context.bridge,
+    parsed.projectId,
+    parsed.expectedSchematicPageUuid,
+  );
+}
+
+/** The verified page of the batch's creates; every delete target must be on that page. */
+async function verifiedCreateScope(
+  context: ToolContext,
+  parsed: BatchInput,
+  preflightSnapshots: ReadonlyMap<string, DeletePreflightWitness>,
+): Promise<NativeSchematicScope> {
+  const createScope = await prepareBatchCreateScope(
+    context,
+    parsed.projectId,
+    parsed.expectedSchematicPageUuid,
+  );
+  for (const witness of preflightSnapshots.values()) {
+    if (
+      witness.nativeScope?.documentId !== createScope.documentId ||
+      witness.nativeScope.projectId !== createScope.projectId
+    ) {
+      throw new TransactionError(
+        'TRANSACTION_INVALID_STATE',
+        'Batch create and delete targets must share the same verified native schematic page.',
+      );
+    }
+  }
+  return createScope;
+}
+
 async function handleSchematicBatchWrite(
   context: ToolContext,
   input: unknown,
@@ -827,31 +913,23 @@ async function handleSchematicBatchWrite(
         'Schematic drawing creates cannot target a PCB.',
       );
     }
+    const deletes = parsed.operations.some((operation) => operation.action === 'delete');
+    let batchScope = deletes ? await resolveBatchScope(context, parsed) : undefined;
     const preflightSnapshots = await preflightDeleteOperations(
       context,
       parsed.operations,
       parsed.projectId,
+      batchScope,
     );
     if (parsed.dryRun) return dryRunBatchResponse(parsed);
-    const createScope = creates.length
-      ? await prepareBatchCreateScope(context, parsed.projectId, parsed.expectedSchematicPageUuid)
-      : undefined;
-    if (createScope) {
-      for (const witness of preflightSnapshots.values()) {
-        if (
-          witness.nativeScope?.documentId !== createScope.documentId ||
-          witness.nativeScope.projectId !== createScope.projectId
-        ) {
-          throw new TransactionError(
-            'TRANSACTION_INVALID_STATE',
-            'Batch create and delete targets must share the same verified native schematic page.',
-          );
-        }
-      }
-    }
+    const createScope =
+      creates.length > 0
+        ? await verifiedCreateScope(context, parsed, preflightSnapshots)
+        : undefined;
     session = openBatchSession(parsed);
     const transactionId = session.transactionId;
     if (!transactionId) throw new Error('Batch transaction was not initialized');
+    batchScope ??= createScope ?? (await resolveBatchScope(context, parsed));
     for (const operation of parsed.operations) {
       results.push(
         await executeBatchOperation(
@@ -860,7 +938,7 @@ async function handleSchematicBatchWrite(
           parsed.projectId,
           operation,
           preflightSnapshots,
-          createScope,
+          { batch: batchScope, create: createScope },
         ),
       );
     }

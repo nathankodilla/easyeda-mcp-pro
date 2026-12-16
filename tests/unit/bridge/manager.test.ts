@@ -10,7 +10,11 @@ import { EnvSchema } from '../../../src/config/env.js';
 import { BridgeManager, parsePortScanSpec } from '../../../src/bridge/manager.js';
 import { getLogger } from '../../../src/utils/logger.js';
 import { SERVER_VERSION } from '../../../src/config/version.js';
-import { withDocumentFocusLock } from '../../../src/tools/document-focus-lock.js';
+import {
+  markDocumentFocusUnconfirmed,
+  resetDocumentFocusStates,
+  withDocumentFocusLock,
+} from '../../../src/tools/document-focus-lock.js';
 import { writeOutcomeForError } from '../../../src/tools/native-call.js';
 
 const testDataDirs = new Set<string>();
@@ -1315,6 +1319,41 @@ describe('BridgeManager - call() round trip', () => {
     manager.disconnect('test complete');
   });
 
+  it('keeps the write gate dispatch flag so a gate refusal is not_attempted', async () => {
+    const { manager, socket } = await setupSecureConnection();
+    let dispatched: boolean | undefined = false;
+    socket.on('message', (raw) => {
+      const msg = JSON.parse(raw.toString()) as { id: string; type: string };
+      if (msg.type !== 'request') return;
+      socket.send(
+        JSON.stringify({
+          id: msg.id,
+          type: 'response',
+          ok: false,
+          error: {
+            code: 'TARGET_CONTEXT_CHANGED',
+            message: 'Refusing schematic.modifyComponent: focus moved.',
+            suggestion: 'Focus the intended document and retry.',
+            ...(dispatched === undefined ? {} : { data: { nativeWriteDispatched: dispatched } }),
+          },
+        }),
+      );
+    });
+    const outcome = () =>
+      manager.call('api.call', { path: 'SCH_PrimitiveComponent.modify' }).then(
+        () => 'resolved',
+        (err: unknown) => writeOutcomeForError(err),
+      );
+    await expect(outcome()).resolves.toBe('not_attempted');
+    dispatched = true;
+    await expect(outcome()).resolves.toBe('unknown');
+    dispatched = undefined;
+    await expect(outcome()).resolves.toBe('unknown');
+
+    socket.close();
+    manager.disconnect('test complete');
+  });
+
   it('rejects pending calls when the bridge disconnects before a response arrives', async () => {
     const { manager, socket } = await setupSecureConnection();
 
@@ -2001,6 +2040,72 @@ describe('BridgeManager - process ownership', () => {
       ).resolves.toEqual({});
       expect(received).toEqual(['pcb.listTracks', 'api.call']);
     } finally {
+      extension?.close();
+      follower.disconnect('test complete');
+      owner.disconnect('test complete');
+    }
+  });
+
+  it('refuses relayed implicit-target calls while the owner focus is unconfirmed', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'easyeda-bridge-follower-unconfirmed-'));
+    testDataDirs.add(dataDir);
+    const config = createTestConfig({
+      DATA_DIR: dataDir,
+      BRIDGE_HOST: '127.0.0.1',
+      BRIDGE_PORT_SCAN: await getFreePortCandidates(),
+    });
+    const owner = createTestManager(config);
+    const follower = createTestManager(config);
+    let extension: WebSocket | undefined;
+    try {
+      await owner.connect();
+      await follower.connect();
+      extension = await openSocket(owner.activePort);
+      sendHandshake(extension, { extensionVersion: SERVER_VERSION, loaderVersion: SERVER_VERSION });
+      await waitForMessage(extension); // hello
+      await follower.waitForConnection(1_000);
+      expect(follower.bridgeRole).toBe('follower');
+      const received: string[] = [];
+      extension.on('message', (raw) => {
+        const message = JSON.parse(raw.toString()) as { id?: string; type?: string };
+        if (message.type !== 'request') return;
+        received.push(JSON.stringify(message));
+        extension?.send(
+          JSON.stringify({ id: message.id, type: 'response', ok: true, result: {}, durationMs: 1 }),
+        );
+      });
+      // The owner's targeted switch could not restore and confirm focus.
+      await withDocumentFocusLock('local', 'exclusive', async () => {
+        markDocumentFocusUnconfirmed('Restoring the previous document failed.');
+      });
+
+      for (const [method, params] of [
+        ['pcb.listTracks', {}],
+        ['schematic.listNets', { scope: 'focused' }],
+        ['api.call', { path: 'SCH_PrimitiveComponent.getAll', args: [] }],
+        // An expectation the guard cannot enforce on this route does not pin it.
+        ['pcb.listTracks', { expectedSchematicPageUuid: 'page-1' }],
+      ] as const) {
+        const error = await follower.call(method, params).then(
+          () => undefined,
+          (err: unknown) => err,
+        );
+        expect(error, `${method} ${JSON.stringify(params)}`).toMatchObject({
+          code: 'BRIDGE_NOT_READY',
+          message: expect.stringContaining('FOCUS_RESTORE_FAILED'),
+        });
+        expect(writeOutcomeForError(error)).toBe('not_attempted');
+      }
+      expect(received).toEqual([]);
+
+      // Pinned requests and focus-independent methods still run.
+      await expect(follower.call('pcb.listTracks', { expectedPcbUuid: 'pcb-1' })).resolves.toEqual(
+        {},
+      );
+      await expect(follower.call('system.getStatus', {})).resolves.toEqual({});
+      expect(received).toHaveLength(2);
+    } finally {
+      resetDocumentFocusStates();
       extension?.close();
       follower.disconnect('test complete');
       owner.disconnect('test complete');

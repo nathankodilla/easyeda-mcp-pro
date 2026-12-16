@@ -4,6 +4,7 @@ import {
   LocalBridgeRelayServer,
   type SharedBridgeSnapshot,
 } from '../../../src/bridge/local-bridge-relay.js';
+import { writeOutcomeForError } from '../../../src/tools/native-call.js';
 
 function snapshot(state: SharedBridgeSnapshot['state'] = 'connected'): SharedBridgeSnapshot {
   return {
@@ -201,6 +202,37 @@ describe('local bridge follower relay', () => {
         suggestion: 'Retry after refreshing EasyEDA.',
         data: { stage: 'dispatch' },
       });
+    } finally {
+      client.disconnect();
+      server.close();
+    }
+  });
+
+  it('keeps a write gate refusal not_attempted across the follower relay', async () => {
+    let dispatched = false;
+    const server = new LocalBridgeRelayServer({
+      token: 'relay-secret',
+      maxPayloadBytes: 1024 * 1024,
+      snapshot: () => snapshot(),
+      call: async () => {
+        throw Object.assign(new Error('focus moved'), {
+          code: 'TARGET_CONTEXT_CHANGED',
+          data: { nativeWriteDispatched: dispatched },
+        });
+      },
+    });
+    const port = await server.start();
+    const client = new LocalBridgeRelayClient({ host: '127.0.0.1', port, token: 'relay-secret' });
+    const outcome = () =>
+      client.call('api.call', { path: 'SCH_PrimitiveComponent.modify' }, {}, 1_000).then(
+        () => 'resolved',
+        (err: unknown) => writeOutcomeForError(err),
+      );
+    try {
+      await client.connect();
+      await expect(outcome()).resolves.toBe('not_attempted');
+      dispatched = true;
+      await expect(outcome()).resolves.toBe('unknown');
     } finally {
       client.disconnect();
       server.close();

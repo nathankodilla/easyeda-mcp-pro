@@ -71,6 +71,12 @@ const readOverrides: Partial<ToolDefinition> = {
   inputSchema: z.object({}),
 };
 
+/** A read tool that accepts a page pin (expectedSchematicPageUuid). */
+const pinnedReadOverrides: Partial<ToolDefinition> = {
+  ...readOverrides,
+  inputSchema: z.object({ expectedSchematicPageUuid: z.string().optional() }),
+};
+
 const PCB_TIMEOUT_WRITE = 'easyeda_pcb_r8_timeout_write';
 const SCH_TXN_WRITE = 'easyeda_schematic_r8_txn_write';
 const SCH_WRITE = 'easyeda_schematic_r8_write';
@@ -80,6 +86,10 @@ const SCH_LIST = 'easyeda_schematic_r8_list';
 const SCH_LIST_ALL = 'easyeda_schematic_r8_list_all';
 const SCH_INSPECT = 'easyeda_schematic_r8_inspect';
 const SCH_NATIVE_ALL = 'easyeda_schematic_r8_native_all';
+const SCH_ERC = 'easyeda_schematic_r8_erc';
+const SCH_VALIDATE = 'easyeda_schematic_r8_validate';
+const SCH_LIST_PINNED = 'easyeda_schematic_r8_list_pinned';
+const SCH_LIST_ALL_PINNED = 'easyeda_schematic_r8_list_all_pinned';
 const ACROSS = 'easyeda_read_across_documents';
 
 let transactions: TransactionManager;
@@ -139,6 +149,31 @@ function buildRegistry(): ToolRegistry {
       'schematic',
       [native('SCH_PrimitiveComponent.getAll', [undefined, true])],
       readOverrides,
+    ),
+  );
+  registry.register(stepsTool(SCH_ERC, 'schematic', [bridge('design.erc')], pinnedReadOverrides));
+  registry.register(
+    stepsTool(
+      SCH_VALIDATE,
+      'schematic',
+      [bridge('schematic.validateNetlist')],
+      pinnedReadOverrides,
+    ),
+  );
+  registry.register(
+    stepsTool(
+      SCH_LIST_PINNED,
+      'schematic',
+      [bridge('schematic.listComponents', { limit: 5 })],
+      pinnedReadOverrides,
+    ),
+  );
+  registry.register(
+    stepsTool(
+      SCH_LIST_ALL_PINNED,
+      'schematic',
+      [bridge('schematic.listComponents', { allPages: true })],
+      pinnedReadOverrides,
     ),
   );
   registerDocumentTargetingTools(registry);
@@ -421,6 +456,37 @@ describe('#14 page-targeted inner reads are page-scoped', () => {
       );
     },
   );
+
+  it.each([SCH_ERC, SCH_VALIDATE])(
+    'refuses a schematic-wide native ERC verdict under page targeting (%s)',
+    async (name) => {
+      const method = name === SCH_ERC ? 'design.erc' : 'schematic.validateNetlist';
+      const pinned = content(await call(name, { expectedSchematicPageUuid: 'page-1' }));
+      expect(pinned.errors).toEqual([expect.stringContaining('TARGET_PAGE_AGGREGATE_READ')]);
+      const targeted = content(await call(name, { targetDocumentUuid: 'page-2' }));
+      expect(targeted.errors).toEqual([expect.stringContaining('TARGET_PAGE_AGGREGATE_READ')]);
+      expect(sent(method)).toEqual([]);
+    },
+  );
+
+  it.each([SCH_ERC, SCH_VALIDATE])('still sends %s without a page target', async (name) => {
+    const method = name === SCH_ERC ? 'design.erc' : 'schematic.validateNetlist';
+    await call(name, {});
+    expect(sent(method)).toHaveLength(1);
+  });
+
+  it('page-scopes the inner reads of a page-pinned call', async () => {
+    await call(SCH_LIST_PINNED, { expectedSchematicPageUuid: 'page-1' });
+    expect(sent('schematic.listComponents')[0]).toMatchObject({
+      scope: 'focused',
+      allPages: false,
+      expectedSchematicPageUuid: 'page-1',
+    });
+    const result = content(
+      await call(SCH_LIST_ALL_PINNED, { expectedSchematicPageUuid: 'page-1' }),
+    );
+    expect(result.errors).toEqual([expect.stringContaining('TARGET_PAGE_AGGREGATE_READ')]);
+  });
 
   it('normalizes page selectors and refuses foreign pages', () => {
     expect(

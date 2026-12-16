@@ -213,7 +213,7 @@ export function isReadOnlyBridgeRequest(method: string, params: unknown): boolea
 /**
  * A bridge request refused because an earlier request of the same invocation timed out (or
  * reported an unknown outcome). It was not sent; the invocation's outcome stays unknown.
- * Timeout-classified: isBridgeTimeout matches its message and its code contains TIMEOUT.
+ * Timeout-classified: isBridgeTimeout (native-call.ts) matches its code.
  */
 export class BridgeTimeoutLockedError extends Error {
   readonly code = 'BRIDGE_TIMEOUT_LOCKED';
@@ -1020,8 +1020,17 @@ function unguardedRouteError(method: string): Error {
 /** Schematic bridge reads whose page selector the extension honours (scope / allPages). */
 const PAGE_SELECTOR_READS = new Set(['schematic.listComponents', 'schematic.getSheetInfo']);
 
-/** Bridge reads that only return evidence aggregated over every schematic page. */
-const AGGREGATE_ONLY_READS = new Set(['system.inspectComponents']);
+/**
+ * Bridge reads that only return evidence aggregated over every schematic page. design.erc and
+ * schematic.validateNetlist carry the native SCH_Drc.check verdict, which covers the whole
+ * focused schematic (every page) and cannot be narrowed to one page, so a page-scoped call
+ * refuses them instead of presenting that verdict as the target page's.
+ */
+const AGGREGATE_ONLY_READS = new Set([
+  'system.inspectComponents',
+  'design.erc',
+  'schematic.validateNetlist',
+]);
 
 /** SCH_PrimitiveComponent.getAll / getAllPrimitiveId(componentType?, allSchematicPages?). */
 const ALL_PAGES_NATIVE = /^sch_primitivecomponent\d*\.getall(primitiveid)?$/i;
@@ -1283,7 +1292,16 @@ export async function executeGuardedHandler(
   const ctx = trackTimeouts(context).ctx;
   if (kind === undefined) return runImplicit(ctx, tool, parsed);
   await assertKindPermitted(ctx, tool, kind);
-  const run = await guardedRun(ctx, tool, controls, parsed);
+  // A page-pinned call reports page evidence: its inner reads are page-scoped like a
+  // page-targeted call's (pageScopedParams).
+  const page = kind === 'schematic' ? controls.expectedSchematicPageUuid : undefined;
+  const run = await guardedRun(
+    ctx,
+    tool,
+    controls,
+    parsed,
+    typeof page === 'string' ? { pageTarget: page } : {},
+  );
   if (run.targetDocument) confirmDocumentFocus();
   return withEvidence(run);
 }

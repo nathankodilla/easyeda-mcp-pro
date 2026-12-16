@@ -74,8 +74,8 @@ const ExtensionRpcRefusalCodeSchema = z.enum([
   'REMOTE_EXECUTION_NOT_ENABLED',
 ]);
 
-// Extension error codes that keep their meaning across the relay. Only typed timeouts are
-// carried: tools must stop and report unknown on them (native-call.ts isBridgeTimeout).
+// Extension error codes that keep their meaning across the relay. Typed timeouts are carried:
+// tools must stop and report unknown on them (native-call.ts isBridgeTimeout).
 const RelayedExtensionErrorCodeSchema = z.enum(['TIMEOUT', 'BRIDGE_TIMEOUT']);
 
 export type RemoteGatewayFailure = {
@@ -86,8 +86,11 @@ export type RemoteGatewayFailure = {
   approvalId?: string;
   approvalExpiresAt?: string;
   extensionRpcRefusalCode?: z.infer<typeof ExtensionRpcRefusalCodeSchema>;
-  /** Allowlisted structured code the extension reported (a typed timeout). */
-  extensionErrorCode?: z.infer<typeof RelayedExtensionErrorCodeSchema>;
+  /** Allowlisted structured code the extension reported: a typed timeout, or the native
+   * write gate's TARGET_CONTEXT_CHANGED (only together with nativeWriteDispatched: false). */
+  extensionErrorCode?: z.infer<typeof RelayedExtensionErrorCodeSchema> | 'TARGET_CONTEXT_CHANGED';
+  /** The extension's write gate refused before any native write of the request ran. */
+  nativeWriteDispatched?: false;
   outcomeUnknown?: true;
 };
 
@@ -356,6 +359,21 @@ function relayedTimeout(
   return risk === 'read' ? typed : { ...typed, outcomeUnknown: true };
 }
 
+/**
+ * The extension's native write gate (document-target-guard.ts) refused because focus moved and
+ * reported that no native write of this request ran: carried so the caller can report
+ * not_attempted. Without an explicit `nativeWriteDispatched: false` it stays an unknown error.
+ */
+function gateRefusal(
+  failure: RemoteGatewayFailure,
+  error: { code: string; nativeWriteDispatched?: boolean } | undefined,
+): RemoteGatewayFailure | undefined {
+  if (error?.code !== 'TARGET_CONTEXT_CHANGED' || error.nativeWriteDispatched !== false) {
+    return undefined;
+  }
+  return { ...failure, extensionErrorCode: 'TARGET_CONTEXT_CHANGED', nativeWriteDispatched: false };
+}
+
 /** Extension RPC refusals proven to precede public RPC invocation keep their code. */
 function rpcRefusal(
   failure: RemoteGatewayFailure,
@@ -370,7 +388,7 @@ function rpcRefusal(
 function relayExtensionFailure(
   method: string,
   risk: RemoteRiskLevel,
-  error?: { code: string; message: string },
+  error?: { code: string; message: string; nativeWriteDispatched?: boolean },
 ): RemoteGatewayFailure {
   if (error?.code === 'PROJECT_INACTIVE') {
     return gatewayError(
@@ -386,13 +404,28 @@ function relayExtensionFailure(
       `${error?.code}: ${error?.message ?? 'Remote extension does not support this method.'}`,
     );
   }
-  const failure = gatewayError(
-    502,
-    'REMOTE_EXTENSION_ERROR',
-    error?.message ?? 'Remote extension returned an error.',
+  return classifiedExtensionFailure(
+    gatewayError(
+      502,
+      'REMOTE_EXTENSION_ERROR',
+      error?.message ?? 'Remote extension returned an error.',
+    ),
+    method,
+    risk,
+    error,
   );
+}
+
+/** A generic extension failure keeps only the classifications proven to keep their meaning. */
+function classifiedExtensionFailure(
+  failure: RemoteGatewayFailure,
+  method: string,
+  risk: RemoteRiskLevel,
+  error: { code: string; nativeWriteDispatched?: boolean } | undefined,
+): RemoteGatewayFailure {
   return (
     relayedTimeout(failure, risk, error?.code) ??
+    gateRefusal(failure, error) ??
     rpcRefusal(failure, method, error?.code) ??
     failure
   );

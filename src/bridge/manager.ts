@@ -30,7 +30,11 @@ import {
   type LocalBridgeRelayEndpoint,
   type SharedBridgeSnapshot,
 } from './local-bridge-relay.js';
-import { withDocumentFocusLock } from '../tools/document-focus-lock.js';
+import {
+  implicitDocumentFocusRefusal,
+  withDocumentFocusLock,
+} from '../tools/document-focus-lock.js';
+import { guardSupportsRoute } from '../tools/document-targeting.js';
 import { isFocusChangingNativePath } from '../tools/document-scope.js';
 import { isPcbWriteRequest } from '../tools/pcb-writer-admission.js';
 
@@ -148,7 +152,10 @@ const FOLLOWER_RESPONSE_TIMEOUT_GRACE_MS = 1_000;
  *   requests are refused: their writer admission / exclusive focus hold cannot be coordinated
  *   with the owner's in-process state. Current followers refuse these before dispatch
  *   (registry BRIDGE_FOLLOWER_UNCOORDINATED); this also covers followers of older builds.
- * Both refusals use BRIDGE_NOT_READY, so callers classify them as not sent.
+ * - while the owner's focus is unconfirmed (document-focus-lock.ts FOCUS_RESTORE_FAILED: a
+ *   targeted switch could not restore and confirm focus), a relayed request the extension guard
+ *   does not pin to an expected document is refused, as the owner's own implicit calls are.
+ * All refusals use BRIDGE_NOT_READY, so callers classify them as not sent.
  */
 const OWNER_FOCUS_SCOPE = 'local';
 const RELAYED_FOCUS_WAIT_MS = FOLLOWER_RESPONSE_TIMEOUT_GRACE_MS / 2;
@@ -158,6 +165,42 @@ const RELAYED_FOCUS_CHANGING_METHODS = new Set([
   'project.create',
   'project.close',
 ]);
+
+/** Relayed bridge methods that never read or act on the focused document. */
+const RELAYED_FOCUS_INDEPENDENT_METHODS = new Set([
+  'system.getStatus',
+  'system.apiInventory',
+  'inventory.search',
+  'inventory.getPrice',
+]);
+
+const nonEmptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value !== '';
+
+/** The extension guard pins this relayed request to an expected PCB or schematic page. */
+function relayedRequestPinned(method: string, params: unknown): boolean {
+  if (typeof params !== 'object' || params === null || Array.isArray(params)) return false;
+  const record = params as Record<string, unknown>;
+  return (
+    (nonEmptyString(record.expectedPcbUuid) && guardSupportsRoute(method, 'pcb', record)) ||
+    (nonEmptyString(record.expectedSchematicPageUuid) &&
+      guardSupportsRoute(method, 'schematic', record))
+  );
+}
+
+/**
+ * Inside the owner's shared focus hold: the refusal for a relayed implicit-target request while
+ * the owner's focus is unconfirmed (or changed while it waited), or undefined when it may run.
+ */
+function relayedImplicitFocusRefusal(method: string, params: unknown): Error | undefined {
+  if (RELAYED_FOCUS_INDEPENDENT_METHODS.has(method)) return undefined;
+  if (relayedRequestPinned(method, params)) return undefined;
+  const refusal = implicitDocumentFocusRefusal();
+  if (refusal === undefined) return undefined;
+  return relayNotSent(
+    `${refusal.message} "${method}" was forwarded by another local MCP process; nothing was sent.`,
+  );
+}
 
 /** Run relay work in the module's root async context, never inside a held focus lock. */
 const runInRootAsyncContext = AsyncLocalStorage.snapshot();
@@ -539,6 +582,8 @@ export class BridgeManager extends EventEmitter {
     const locked = withDocumentFocusLock(OWNER_FOCUS_SCOPE, 'shared', () => {
       if (state === 'abandoned') return Promise.resolve(undefined);
       state = 'started';
+      const refusal = relayedImplicitFocusRefusal(method, params);
+      if (refusal !== undefined) return Promise.reject(refusal);
       return this.call(method, params, options);
     });
     let timer: ReturnType<typeof setTimeout> | undefined;

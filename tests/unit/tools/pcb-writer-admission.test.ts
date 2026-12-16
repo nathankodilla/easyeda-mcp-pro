@@ -154,6 +154,32 @@ describe('shared PCB writer admission for one-call PCB writers', () => {
     expect(pcbWritesIn(call.mock.calls)).toEqual([]);
   });
 
+  it.each([
+    [false, 'not_attempted', undefined],
+    [true, 'unknown', 'dangling'],
+    [undefined, 'unknown', 'dangling'],
+  ])(
+    'a write gate refusal with nativeWriteDispatched=%s is %s (marker: %s)',
+    async (dispatched, outcome, marker) => {
+      call.mockImplementation(
+        async (method: string, params?: { path?: string; args?: unknown[] }) => {
+          if (method === 'api.call' && params?.path === FOCUS_PATH) return focus();
+          if (method === 'pcb.addVia') {
+            throw Object.assign(new Error('Refusing pcb.addVia: focus moved'), {
+              code: 'TARGET_CONTEXT_CHANGED',
+              data: dispatched === undefined ? undefined : { nativeWriteDispatched: dispatched },
+            });
+          }
+          return viaReadBack(method, params) ?? {};
+        },
+      );
+      const out = await registry.get('easyeda_pcb_add_via')!.handler(ctx, viaInput);
+      expect(out).toMatchObject({ success: false, writeOutcome: outcome });
+      if (marker === undefined) expect(getOpenGroup(FOCUSED)).toBeUndefined();
+      else expect(getOpenGroup(FOCUSED)).toMatchObject({ state: marker });
+    },
+  );
+
   it('returns a structured not_attempted refusal through the registry', async () => {
     block(ADMISSION_BLOCKERS[0]![1]);
     const result = (await handleRegisteredToolCall(

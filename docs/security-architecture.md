@@ -191,19 +191,27 @@ resolved side effect rather than the broad tool group, so read-only reports in t
 not mislabeled as manufacturing exports. Actual file exporters remain `export` risk and require a
 bound human approval before relay dispatch.
 
+The Specctra DSN routing-context export (`easyeda_pcb_export_route_context`) is classified as an
+`artifact-write` export (medium risk, `export` group), not a read: it pins the PCB
+(`expectedPcbUuid`, else the focused PCB read once), writes a file only when the extension's
+`targetDocument` evidence names exactly that PCB of the requested project, and writes through the
+hardened artifact writer (confined to the real `ARTIFACT_DIR`, exclusive create, no link
+following, never overwriting). `easyeda_read_across_documents` refuses it.
+
 ### 3.3 Structured Error Handling
 
 All tools return structured errors with machine-readable codes:
 
-| Code                                | Meaning                                                               |
-| :---------------------------------- | :-------------------------------------------------------------------- |
-| `ERR_CONFIRM_WRITE_REQUIRED`        | Mutation tool called without `confirmWrite=true`                      |
-| `ERR_BRIDGE_DISCONNECTED`           | Bridge connection is not available                                    |
-| `ERR_TOOL_EXECUTION`                | Handler threw an unexpected error                                     |
-| `ERR_TOOL_NOT_FOUND`                | Tool name does not match a registered tool                            |
-| `ERR_INVALID_INPUT`                 | Zod schema validation failed on input parameters                      |
-| `ERR_TARGET_DOCUMENT_SWITCH_FAILED` | `targetDocumentUuid` could not be validated or focused; nothing ran   |
-| `ERR_DOCUMENT_FOCUS_BUSY`           | The per-session document-focus lock was not free in time; nothing ran |
+| Code                                | Meaning                                                                                   |
+| :---------------------------------- | :---------------------------------------------------------------------------------------- |
+| `ERR_CONFIRM_WRITE_REQUIRED`        | Mutation tool called without `confirmWrite=true`                                          |
+| `ERR_BRIDGE_DISCONNECTED`           | Bridge connection is not available                                                        |
+| `ERR_TOOL_EXECUTION`                | Handler threw an unexpected error                                                         |
+| `ERR_TOOL_NOT_FOUND`                | Tool name does not match a registered tool                                                |
+| `ERR_INVALID_INPUT`                 | Zod schema validation failed on input parameters                                          |
+| `ERR_TARGET_DOCUMENT_SWITCH_FAILED` | `targetDocumentUuid` could not be validated or focused; nothing ran                       |
+| `ERR_DOCUMENT_FOCUS_BUSY`           | The per-session document-focus lock was not free in time; nothing ran                     |
+| `ERR_BRIDGE_FOLLOWER_UNCOORDINATED` | A follower process refused an operation only the bridge owner can coordinate; nothing ran |
 
 ### 3.3.1 Document targeting and the focus lock
 
@@ -223,17 +231,58 @@ document takes the lock, including non-targetable ones (focused-document save, r
 API/probe tools); only reviewed server-side tools are exempt. `easyeda_api_call` is classified per
 native path after canonicalizing the class spelling (`pcb_X` = `PCB_X`, which also governs PCB
 writer admission and command-group denial): non-getter `DMT_` and `open*`/`*InEditor` methods are
-exclusive. `restoreFocus: false` is a persistent focus change equivalent to
-`easyeda_document_activate` (a local-state write), so read-only and export tools refuse it rather than let
-read authorization cover it.
+exclusive. `restoreFocus: false` leaves the editor on the target: a persistent focus change with
+the authority of `easyeda_document_activate`. It is refused before any switch
+(`persistent_focus_requires_activation`, `not_attempted`) unless the tool's remote risk tier is
+`write` or `destructive` (read- and export-tier tools always refuse it) **and** the configured tool
+scopes also allow `easyeda_document_activate`, so read or narrowly scoped authorization never
+covers it.
 
-Over the Remote Relay the registry resolves and binds every invocation, reads included, to one
-paired session (`RemoteGateway.resolveRoutableSession`, side-effect free) before taking the focus
-lock; all RPCs of the call, and its lock scope, use that session. Because the relay stamps each
-request with the session's advertised document and the extension refuses a changed focus, a
-targeted call (or a cross-document read) naming any other document is refused before switching
-(`relay_document_bound`, `not_attempted`). Cross-document targeting over the relay needs an
+On a schematic page target, and when a call pins a page with `expectedSchematicPageUuid`, the
+tool's inner page-selector reads are pinned to that page. A read that can only return evidence from
+every page (`allPages`, `system.inspectComponents`, and the native schematic DRC verdict carried by
+`design.erc` / `schematic.validateNetlist`, which covers the whole schematic) is refused unsent
+(`TARGET_PAGE_AGGREGATE_READ`) rather than reported as that page's evidence.
+
+**Unconfirmed focus.** When a targeted switch cannot restore and confirm the previous focus
+(restore failed, or was suppressed after a timeout) the session's focus epoch is marked
+unconfirmed. Untargeted document calls, including ones already queued, then refuse with
+`FOCUS_RESTORE_FAILED` (`not_attempted`) until a call with an explicit target confirms focus;
+explicit calls still run, but only their requests the extension guard pins to that document.
+
+**Timeout dispatch lock.** A native timeout (or an unknown outcome) in any call locks that
+invocation's bridge: at most one read-only diagnostic request is sent afterwards, and every later
+request, including mutations and transaction restores, is refused unsent with
+`BRIDGE_TIMEOUT_LOCKED`. The invocation's outcome stays `unknown` and focus restoration is
+suppressed (reported as `restoreSuppressed`), so nothing is replayed onto a state that is not
+known.
+
+**Native write gate.** Immediately before each native write the extension synchronously rechecks
+the pinned document and project, with no `await` between the recheck and the call. A refusal is
+`TARGET_CONTEXT_CHANGED` with `nativeWriteDispatched` saying whether an earlier native write of the
+same request already ran. Only an explicit `nativeWriteDispatched: false` is classified as not
+sent (`not_attempted`, no dangling PCB marker); `true`, or a missing flag, stays `unknown`. The flag
+is carried through the local bridge, the follower relay and the Remote Relay.
+
+**Relay document binding.** Over the Remote Relay the registry resolves and binds every
+invocation, reads included, to one paired session (`RemoteGateway.resolveRoutableSession`,
+side-effect free) before taking the focus lock; all RPCs of the call, and its lock scope, use that
+session. The relay stamps each request with the session's advertised document, the extension
+refuses a changed focus, and the binding is rechecked after the focus lock and before every RPC: a
+document that changed while the call waited is refused (`relay_document_changed`,
+`not_attempted`). A targeted call (or a cross-document read) naming any document other than the
+advertised one is refused before switching (`relay_document_bound`, `not_attempted`); a relayed
+targeted call never moves native focus. Cross-document targeting over the relay needs an
 authorized, project-bound document transition that does not exist yet.
+
+**Local follower processes.** Focus locks, focus epochs and PCB writer / command-group reservations
+live in each MCP process. A follower process (one that forwards to the local bridge owner) refuses,
+before sending anything, targeted and cross-document calls, focus-changing tools, PCB command-group
+begin/close and applied PCB writes (`ERR_BRIDGE_FOLLOWER_UNCOORDINATED`, `not_attempted`). The
+owner independently refuses relayed PCB writes and focus changes, runs every other relayed request
+under its shared focus lock with a bounded wait (a request whose wait ran out is never dispatched
+later), and while its own focus is unconfirmed refuses relayed requests the extension guard does
+not pin to a document (`FOCUS_RESTORE_FAILED`). These owner refusals are reported as not sent.
 
 ### 3.4 Tool Registration Uniqueness
 

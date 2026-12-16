@@ -129,9 +129,23 @@ function matchesActiveProject(
   });
 }
 
-function errorToRelayError(error: unknown): { code: string; message: string; suggestion?: string } {
+/** The write gate's dispatch flag (document-target-guard.ts), when it reported one. */
+function nativeWriteDispatched(record: Record<string, unknown>): {
+  nativeWriteDispatched?: boolean;
+} {
+  const flag = isRecord(record.data) ? record.data.nativeWriteDispatched : undefined;
+  return typeof flag === 'boolean' ? { nativeWriteDispatched: flag } : {};
+}
+
+function errorToRelayError(error: unknown): {
+  code: string;
+  message: string;
+  suggestion?: string;
+  nativeWriteDispatched?: boolean;
+} {
   const record = isRecord(error) ? error : {};
   return {
+    ...nativeWriteDispatched(record),
     code: typeof record.code === 'string' ? record.code : 'EASYEDA_API_ERROR',
     message:
       error instanceof Error

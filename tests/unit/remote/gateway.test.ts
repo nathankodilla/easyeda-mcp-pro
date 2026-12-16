@@ -575,6 +575,64 @@ describe('RemoteGateway', () => {
     }
   });
 
+  it('carries a native write gate refusal only when it reports no dispatched write', async () => {
+    const { gateway } = makeGateway(undefined, { toolRiskResolver: () => 'read' });
+    let reply: { code: string; message: string; nativeWriteDispatched?: boolean } = {
+      code: 'TARGET_CONTEXT_CHANGED',
+      message: 'focus moved',
+      nativeWriteDispatched: false,
+    };
+    const session = gateway.registerExtension({
+      connectionId: 'conn-ext-gate',
+      mode: 'hosted',
+      extensionVersion: '0.32.0',
+      activeProject: { projectName: 'Demo', documentType: 'schematic' },
+      dispatch: async (request) => ({
+        protocolVersion: REMOTE_RELAY_PROTOCOL_VERSION,
+        type: 'tool_response',
+        messageId: `response-${request.messageId}`,
+        sessionId: request.sessionId,
+        requestMessageId: request.messageId,
+        timestamp: new Date('2026-07-04T00:00:00.000Z').toISOString(),
+        ok: false,
+        error: reply,
+        durationMs: 1,
+      }),
+    });
+    const code = gateway.createPairingCode({
+      identity: readIdentity,
+      sessionId: session.sessionId,
+    });
+    expect(
+      gateway.completePairing({ identity: readIdentity, code, sessionId: session.sessionId }),
+    ).toBe(true);
+    const route = () =>
+      gateway.routeToolRequest({
+        identity: readIdentity,
+        sessionId: session.sessionId,
+        toolName: 'api.call',
+        riskLevel: 'read',
+      });
+    await expect(route()).resolves.toMatchObject({
+      ok: false,
+      code: 'REMOTE_EXTENSION_ERROR',
+      extensionErrorCode: 'TARGET_CONTEXT_CHANGED',
+      nativeWriteDispatched: false,
+    });
+    // A dispatched or unreported write keeps the unclassified (unknown) failure.
+    for (const flag of [true, undefined]) {
+      reply = {
+        code: 'TARGET_CONTEXT_CHANGED',
+        message: 'focus moved',
+        nativeWriteDispatched: flag,
+      };
+      const result = await route();
+      expect(result).toMatchObject({ ok: false, code: 'REMOTE_EXTENSION_ERROR' });
+      expect(result).not.toHaveProperty('extensionErrorCode');
+      expect(result).not.toHaveProperty('nativeWriteDispatched');
+    }
+  });
+
   it('keeps non-timeout dispatcher failures in the extension error category', async () => {
     const { gateway } = makeGateway();
     const session = gateway.registerExtension({
