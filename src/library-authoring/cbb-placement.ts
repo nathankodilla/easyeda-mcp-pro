@@ -4,7 +4,7 @@
  * SCH_SourcePrimitiveComponent.addCbbCircuitFromFile, PCB_PrimitiveComponent.placeCbbPcb).
  */
 
-export type CbbTarget = 'schematic_symbol' | 'schematic_circuit' | 'pcb';
+export type CbbTarget = 'schematic_symbol' | 'schematic_page' | 'schematic_circuit' | 'pcb';
 
 export interface ResolvedCbbBoard {
   name?: string;
@@ -151,29 +151,44 @@ function resolveCircuit(cbb: ResolvedCbb, explicit: string | undefined): InnerRe
       };
 }
 
-function resolvePcb(cbb: ResolvedCbb, explicit: string | undefined): InnerResolution {
-  const pcbs = unique(cbb.boards.map((board) => board.pcbUuid));
+/** A required inner UUID: the explicit one if the CBB lists it, else the single listed one. */
+function resolveRequired(
+  listed: string[],
+  label: string,
+  code: string,
+  explicit: string | undefined,
+): InnerResolution {
   if (explicit !== undefined) {
-    return pcbs.includes(explicit)
+    return listed.includes(explicit)
       ? { innerUuid: explicit, problems: [], warnings: [] }
       : {
-          problems: [`INNER_UUID_NOT_IN_CBB: PCB ${explicit} is not listed by the CBB.`],
+          problems: [`INNER_UUID_NOT_IN_CBB: ${label} ${explicit} is not listed by the CBB.`],
           warnings: [],
         };
   }
-  if (pcbs.length === 1) return { innerUuid: pcbs[0], problems: [], warnings: [] };
+  if (listed.length === 1) return { innerUuid: listed[0], problems: [], warnings: [] };
   return {
     problems: [
-      pcbs.length === 0
-        ? 'CBB_PCB_MISSING: LIB_Cbb.get lists no PCB for this CBB.'
-        : `CBB_PCB_AMBIGUOUS: the CBB lists ${pcbs.length} PCBs; pass innerUuid.`,
+      listed.length === 0
+        ? `CBB_${code}_MISSING: LIB_Cbb.get lists no ${label} for this CBB.`
+        : `CBB_${code}_AMBIGUOUS: the CBB lists ${listed.length} ${label}s; pass innerUuid.`,
     ],
     warnings: [],
   };
 }
 
+function resolvePcb(cbb: ResolvedCbb, explicit: string | undefined): InnerResolution {
+  return resolveRequired(unique(cbb.boards.map((board) => board.pcbUuid)), 'PCB', 'PCB', explicit);
+}
+
+function resolvePage(cbb: ResolvedCbb, explicit: string | undefined): InnerResolution {
+  const pages = unique(cbb.boards.flatMap((board) => board.pageUuids));
+  return resolveRequired(pages, 'schematic page', 'PAGE', explicit);
+}
+
 const RESOLVERS: Record<CbbTarget, (cbb: ResolvedCbb, explicit?: string) => InnerResolution> = {
   schematic_symbol: resolveSymbol,
+  schematic_page: resolvePage,
   schematic_circuit: resolveCircuit,
   pcb: resolvePcb,
 };
@@ -290,6 +305,20 @@ export function inventoriesEqual(before: ClassInventory, after: ClassInventory):
     const right = after[cls];
     return right !== undefined && right.length === left.size && right.every((id) => left.has(id));
   });
+}
+
+/** Ids present after but not before, per class (classes with none are omitted). */
+export function inventoryAddedByClass(
+  before: ClassInventory,
+  after: ClassInventory,
+): Record<string, string[]> {
+  const result: Record<string, string[]> = {};
+  for (const [cls, ids] of Object.entries(after)) {
+    const known = new Set(before[cls] ?? []);
+    const added = [...new Set(ids)].filter((id) => !known.has(id));
+    if (added.length > 0) result[cls] = added;
+  }
+  return result;
 }
 
 /** Ids present after but not before, across all classes. */

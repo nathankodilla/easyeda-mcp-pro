@@ -42,6 +42,7 @@ class FakeDesign {
     SCH_PrimitiveArc: [],
     SCH_PrimitivePolygon: [],
     SCH_PrimitiveGenericPort: [],
+    SCH_PrimitiveAttribute: ['a0'],
   };
   states: Record<string, Json> = { c0: { X: 0, Y: 0, ComponentType: 'part' } };
   pcb: string[] = ['u0'];
@@ -62,6 +63,12 @@ class FakeDesign {
     'SCH_PrimitiveComponent.get': ([id]) => {
       const state = this.states[id as string];
       return state ? { state } : null;
+    },
+    'SCH_PrimitiveComponent.placeCbbSchematicPage': () => {
+      this.sch.SCH_PrimitiveComponent!.push('pc1');
+      this.sch.SCH_PrimitiveWire!.push('pw1');
+      this.sch.SCH_PrimitiveAttribute!.push('pa1');
+      return true;
     },
     'SCH_PrimitiveComponent.createCbbSymbol': ([, x, y, rotation, mirror]) => {
       this.sch.SCH_PrimitiveComponent!.push('s1');
@@ -160,7 +167,7 @@ describe('easyeda_place_cbb', () => {
     design.calls.filter(
       (c) =>
         c.method === 'schematic.placeCbbCircuit' ||
-        /createCbbSymbol|placeCbbPcb|\.delete$/.test(c.path ?? ''),
+        /createCbbSymbol|placeCbbPcb|placeCbbSchematicPage|\.delete$/.test(c.path ?? ''),
     );
   const paths = (pattern: RegExp) => design.calls.filter((c) => pattern.test(c.path ?? ''));
 
@@ -227,7 +234,7 @@ describe('easyeda_place_cbb', () => {
       expect((out.errors as string[])[0]).toMatch(/^CBB_PCB_AMBIGUOUS/);
     });
 
-    it.each(['schematic_symbol', 'schematic_circuit', 'pcb'] as const)(
+    it.each(['schematic_symbol', 'schematic_page', 'schematic_circuit', 'pcb'] as const)(
       'previews %s: resolves the CBB and inner uuids without writing',
       async (target) => {
         if (target === 'pcb')
@@ -248,6 +255,7 @@ describe('easyeda_place_cbb', () => {
         });
         if (target === 'schematic_symbol') expect(out.innerUuid).toBe('sym-in');
         if (target === 'pcb') expect(out.innerUuid).toBe('pcb-in');
+        if (target === 'schematic_page') expect(out.innerUuid).toBe('pg-in');
         expect(writes()).toHaveLength(0);
         expect(design.calls.some((c) => c.method !== 'api.call')).toBe(false);
         const lib = paths(/^LIB_Cbb\.get$/)[0]!;
@@ -483,6 +491,159 @@ describe('easyeda_place_cbb', () => {
       expect(out.writeOutcome).toBe('not_attempted');
       expect((out.errors as string[])[0]).toMatch(/^PRE_STATE_UNREADABLE/);
       expect(writes()).toHaveLength(0);
+    });
+  });
+
+  describe('schematic_page', () => {
+    const page = { ...base, target: 'schematic_page', ...apply };
+    const placeIndex = () =>
+      design.calls.findIndex((c) => /placeCbbSchematicPage/.test(c.path ?? ''));
+
+    it('recommends schematic_page and marks the circuit as a native stub', () => {
+      const tool = registry.get('easyeda_place_cbb')!;
+      expect(tool.description).toMatch(/schematic page \(recommended/);
+      expect(tool.description).toMatch(/Circuit is a stub/);
+    });
+
+    it('places the page pinned, reports per-class candidates and never deletes', async () => {
+      const out = await run(page);
+      expect(out).toMatchObject({
+        writeOutcome: 'applied',
+        verified: false,
+        innerUuid: 'pg-in',
+        candidateIds: ['pc1', 'pw1', 'pa1'],
+        readBack: {
+          candidatesByClass: {
+            SCH_PrimitiveComponent: ['pc1'],
+            SCH_PrimitiveWire: ['pw1'],
+            SCH_PrimitiveAttribute: ['pa1'],
+          },
+        },
+      });
+      expect((out.warnings as string[]).join()).toMatch(/OWNERSHIP_UNPROVEN/);
+      const place = paths(/placeCbbSchematicPage/)[0]!;
+      expect(place.args).toEqual([
+        { libraryUuid: 'lib-1', cbbUuid: 'cbb-1', uuid: 'pg-in' },
+        100,
+        200,
+        { reimportWhenNameRepeated: false },
+      ]);
+      expect(place.params).toMatchObject({
+        expectedSchematicPageUuid: 'page-1',
+        expectedProjectUuid: 'proj-1',
+      });
+      expect(paths(/\.delete$/)).toHaveLength(0);
+      expect(design.calls.some((c) => c.method !== 'api.call')).toBe(false);
+    });
+
+    it('uses an explicit innerUuid only when the CBB lists that page', async () => {
+      const wrong = await run({ ...page, innerUuid: 'nope' });
+      expect((wrong.errors as string[])[0]).toMatch(/^INNER_UUID_NOT_IN_CBB: schematic page/);
+      const ok = await run({
+        ...page,
+        mode: 'preview',
+        confirmWrite: undefined,
+        innerUuid: 'pg-in',
+      });
+      expect(ok).toMatchObject({ writeOutcome: 'not_attempted', innerUuid: 'pg-in' });
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('refuses a CBB that lists several pages without innerUuid', async () => {
+      design.cbb = {
+        ...CBB_ITEM,
+        boards: [
+          {
+            ...CBB_ITEM.boards[0],
+            schematic: { uuid: 's', page: [{ uuid: 'p1' }, { uuid: 'p2' }] },
+          },
+        ],
+      };
+      const out = await run(page);
+      expect((out.errors as string[])[0]).toMatch(/^CBB_PAGE_AMBIGUOUS/);
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('reports not_applied for false with fully equal inventories', async () => {
+      design.overrides.set('SCH_PrimitiveComponent.placeCbbSchematicPage', () => false);
+      const out = await run(page);
+      expect(out).toMatchObject({ writeOutcome: 'not_applied', candidateIds: [] });
+    });
+
+    it('reports unknown for false when any class changed, without deleting', async () => {
+      design.overrides.set('SCH_PrimitiveComponent.placeCbbSchematicPage', () => {
+        design.sch.SCH_PrimitiveText!.push('t9');
+        return false;
+      });
+      const out = await run(page);
+      expect(out).toMatchObject({ writeOutcome: 'unknown', candidateIds: ['t9'] });
+      expect(paths(/\.delete$/)).toHaveLength(0);
+    });
+
+    it('reports unknown for a native undefined that hides a new primitive', async () => {
+      design.overrides.set('SCH_PrimitiveComponent.placeCbbSchematicPage', () => {
+        design.sch.SCH_PrimitiveComponent!.push('x1');
+        return null;
+      });
+      const out = await run(page);
+      expect(out).toMatchObject({ writeOutcome: 'unknown', candidateIds: ['x1'] });
+    });
+
+    it('treats a timeout as unknown with exactly one read-back and no retry', async () => {
+      design.overrides.set('SCH_PrimitiveComponent.placeCbbSchematicPage', () => {
+        throw timeoutError();
+      });
+      const out = await run(page);
+      expect(out.writeOutcome).toBe('unknown');
+      expect(paths(/placeCbbSchematicPage/)).toHaveLength(1);
+      expect(design.calls.slice(placeIndex() + 1)).toHaveLength(1);
+    });
+
+    it('reports unknown when the post-write inventory is unreadable', async () => {
+      let reads = 0;
+      design.overrides.set('SCH_PrimitiveWire.getAllPrimitiveId', () => {
+        reads += 1;
+        if (reads > 1) throw coded('NATIVE_CALL_FAILED', 'boom');
+        return [...design.sch.SCH_PrimitiveWire!];
+      });
+      const out = await run(page);
+      expect(out.writeOutcome).toBe('unknown');
+      expect((out.errors as string[])[0]).toMatch(/^INVENTORY_UNREADABLE/);
+    });
+
+    it('reports unknown when true arrives but nothing new appears', async () => {
+      design.overrides.set('SCH_PrimitiveComponent.placeCbbSchematicPage', () => true);
+      const out = await run(page);
+      expect(out.writeOutcome).toBe('unknown');
+      expect((out.errors as string[])[0]).toMatch(/^NATIVE_TRUE_NO_NEW_PRIMITIVE/);
+    });
+
+    it('maps a guard refusal or a missing native API to not_attempted', async () => {
+      design.overrides.set('SCH_PrimitiveComponent.placeCbbSchematicPage', () => {
+        throw coded('TARGET_DOCUMENT_MISMATCH', 'focus changed');
+      });
+      expect((await run(page)).writeOutcome).toBe('not_attempted');
+      design.overrides.set('SCH_PrimitiveComponent.placeCbbSchematicPage', () => {
+        throw coded('METHOD_NOT_FOUND', 'missing');
+      });
+      expect((await run(page)).writeOutcome).toBe('not_attempted');
+    });
+
+    it('refuses before writing when the baseline is unreadable or a PCB is focused', async () => {
+      design.overrides.set('SCH_PrimitiveText.getAllPrimitiveId', () => {
+        throw timeoutError();
+      });
+      expect((await run(page)).writeOutcome).toBe('not_attempted');
+      design.overrides.delete('SCH_PrimitiveText.getAllPrimitiveId');
+      design.focused = { uuid: 'board-1', documentType: 3, parentProjectUuid: 'proj-1' };
+      expect((await run(page)).writeOutcome).toBe('not_attempted');
+      expect(writes()).toHaveLength(0);
+    });
+
+    it('refuses fields that do not apply to a page', async () => {
+      const out = await run({ ...page, rotation: 90, nameConflict: 'rename' });
+      expect((out.errors as string[])[0]).toMatch(/UNSUPPORTED_FIELDS: rotation, nameConflict/);
+      expect(design.calls).toHaveLength(0);
     });
   });
 

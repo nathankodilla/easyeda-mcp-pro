@@ -6,6 +6,7 @@ import {
   classifySourceError,
   inventoriesEqual,
   inventoryAdded,
+  inventoryAddedByClass,
   resolveInnerUuid,
   type ClassInventory,
   type ResolvedCbb,
@@ -37,6 +38,7 @@ import { type ToolContext, type ToolDefinition } from './types.js';
 const READ_TIMEOUT_MS = 30_000;
 const SYMBOL_TIMEOUT_MS = 60_000;
 const PCB_TIMEOUT_MS = 120_000;
+const PAGE_TIMEOUT_MS = 120_000;
 /** Above the extension's own CBB file fetch deadline, so a slow fetch refuses cleanly. */
 const CIRCUIT_TIMEOUT_MS = 180_000;
 const CBB_READ_DEPTH = 8;
@@ -63,6 +65,9 @@ const CIRCUIT_CLASSES = [
   'SCH_PrimitiveGenericPort',
 ] as const;
 
+/** Classes a placed CBB page can add to the pinned page; attributes carry net labels. */
+const PAGE_CLASSES = [...CIRCUIT_CLASSES, 'SCH_PrimitiveAttribute'] as const;
+
 /** Extension refusals raised before addCbbCircuitFromFile runs. */
 const CIRCUIT_PRE_WRITE_CODES = new Set([
   'CBB_FILE_UNAVAILABLE',
@@ -72,7 +77,7 @@ const CIRCUIT_PRE_WRITE_CODES = new Set([
 // ── schemas ─────────────────────────────────────────────────────────────────
 
 const uuidField = z.string().trim().min(1).max(128);
-const targetSchema = z.enum(['schematic_symbol', 'schematic_circuit', 'pcb']);
+const targetSchema = z.enum(['schematic_symbol', 'schematic_page', 'schematic_circuit', 'pcb']);
 
 const placeCbbInput = z.object({
   mode: z
@@ -82,7 +87,7 @@ const placeCbbInput = z.object({
       'preview resolves the CBB and reads state only; apply writes and needs confirmWrite.',
     ),
   target: targetSchema.describe(
-    'schematic_symbol: module symbol; schematic_circuit: module circuit (source API); pcb: module PCB.',
+    'schematic_page (recommended): module page; schematic_symbol: module symbol; schematic_circuit: not implemented natively in API 0.4.33; pcb: module PCB.',
   ),
   cbbUuid: uuidField.describe(
     'CBB (reuse module) UUID, e.g. from easyeda_library_search kind cbb.',
@@ -230,6 +235,7 @@ function unsupported(input: PlaceCbbInput, keys: Array<keyof PlaceCbbInput>): st
 
 const TARGET_ONLY_FIELDS: Record<CbbTarget, Array<keyof PlaceCbbInput>> = {
   schematic_symbol: ['nameConflict', 'expectedPcbUuid'],
+  schematic_page: ['rotation', 'mirror', 'nameConflict', 'expectedPcbUuid'],
   schematic_circuit: ['rotation', 'mirror', 'expectedPcbUuid'],
   pcb: ['rotation', 'mirror', 'nameConflict', 'expectedSchematicPageUuid'],
 };
@@ -527,9 +533,9 @@ interface InventoryRead {
 }
 
 /** Baseline: a class whose getter is missing in this runtime is skipped (its ids stay unmapped). */
-async function readCircuitBaseline(run: Run): Promise<InventoryRead> {
+async function readClassBaseline(run: Run, classes: readonly string[]): Promise<InventoryRead> {
   const result: InventoryRead = { inventory: {}, unavailable: [] };
-  for (const cls of CIRCUIT_CLASSES) {
+  for (const cls of classes) {
     try {
       result.inventory[cls] = await readIds(run, cls);
     } catch (error) {
@@ -810,6 +816,81 @@ async function applyCircuit(run: Run, base: InventoryRead): Promise<PlaceCbbOutp
   return verifyCircuit(run, base, parsed.placement);
 }
 
+// ── schematic_page ──────────────────────────────────────────────────────────
+
+function pageArgs(input: PlaceCbbInput, inner: string | undefined): unknown[] {
+  // reimportWhenNameRepeated defaults to true natively and can re-import over the project's
+  // existing module copy: always false.
+  return [
+    { libraryUuid: input.libraryUuid, cbbUuid: input.cbbUuid, uuid: inner ?? '' },
+    input.x,
+    input.y,
+    { reimportWhenNameRepeated: false },
+  ];
+}
+
+const PAGE_UNOWNED =
+  'OWNERSHIP_UNPROVEN: placeCbbSchematicPage returns only a boolean; candidateIds are new ids seen on the pinned page after the call, not proven to be this placement, and are never deleted.';
+
+async function acknowledgedPage(run: Run, base: InventoryRead): Promise<PlaceCbbOutput> {
+  const after = await tryReadCircuitAfter(run, Object.keys(base.inventory));
+  if (!after.inventory) {
+    return output(run.frame, {
+      writeOutcome: 'unknown',
+      errors: [
+        `INVENTORY_UNREADABLE: ${after.error ?? 'inventory unreadable.'} placeCbbSchematicPage returned true.`,
+      ],
+    });
+  }
+  const byClass = inventoryAddedByClass(base.inventory, after.inventory);
+  const candidateIds = inventoryAdded(base.inventory, after.inventory);
+  if (candidateIds.length === 0) {
+    return output(run.frame, {
+      writeOutcome: 'unknown',
+      readBack: { candidatesByClass: byClass },
+      errors: [
+        'NATIVE_TRUE_NO_NEW_PRIMITIVE: placeCbbSchematicPage returned true but no new primitive id appeared.',
+      ],
+    });
+  }
+  run.frame.warnings.push(PAGE_UNOWNED);
+  return output(
+    run.frame,
+    {
+      writeOutcome: 'applied',
+      verified: false,
+      readBack: { candidatesByClass: byClass },
+      errors: [],
+    },
+    { candidateIds },
+  );
+}
+
+async function applyPage(run: Run, base: InventoryRead): Promise<PlaceCbbOutput> {
+  const [step] = run.frame.plan;
+  if (!step) throw new Error('PLAN_MISSING: no native step was planned.');
+  let reply: unknown;
+  try {
+    reply = await callNative(run.ctx, step.path, step.args, {
+      ...run.opts,
+      timeoutMs: PAGE_TIMEOUT_MS,
+    });
+  } catch (error) {
+    const message = describeError(error, step.path);
+    if (refusedBeforeNative(error)) return refuse(run.frame, [message]);
+    // A timeout gets at most one single-call read: the component list.
+    if (isBridgeTimeout(error)) {
+      return probeSingle(run, SYMBOL_CLASS, base.inventory[SYMBOL_CLASS] ?? [], message, false);
+    }
+    return probeCircuit(run, base, [message], false);
+  }
+  if (reply !== true) {
+    const message = `NATIVE_REJECTED: ${step.path} returned ${JSON.stringify(reply) ?? 'undefined'}.`;
+    return probeCircuit(run, base, [message], true);
+  }
+  return acknowledgedPage(run, base);
+}
+
 // ── pcb ─────────────────────────────────────────────────────────────────────
 
 function pcbArgs(input: PlaceCbbInput, inner: string | undefined): unknown[] {
@@ -889,6 +970,15 @@ interface TargetSpec<B> {
   apply: (run: Run, baseline: B) => Promise<PlaceCbbOutput>;
 }
 
+function inventorySummary(base: InventoryRead): unknown {
+  return {
+    counts: Object.fromEntries(
+      Object.entries(base.inventory).map(([cls, ids]) => [cls, ids.length]),
+    ),
+    ...(base.unavailable.length > 0 ? { unavailableClasses: base.unavailable } : {}),
+  };
+}
+
 const SYMBOL_SPEC: TargetSpec<string[]> = {
   kind: 'schematic',
   plan: (input, inner) => ({
@@ -914,14 +1004,20 @@ const CIRCUIT_SPEC: TargetSpec<InventoryRead> = {
       },
     ],
   }),
-  baseline: readCircuitBaseline,
-  summary: (base) => ({
-    counts: Object.fromEntries(
-      Object.entries(base.inventory).map(([cls, ids]) => [cls, ids.length]),
-    ),
-    ...(base.unavailable.length > 0 ? { unavailableClasses: base.unavailable } : {}),
-  }),
+  baseline: (run) => readClassBaseline(run, CIRCUIT_CLASSES),
+  summary: inventorySummary,
   apply: applyCircuit,
+};
+
+const PAGE_SPEC: TargetSpec<InventoryRead> = {
+  kind: 'schematic',
+  plan: (input, inner) => ({
+    path: `${SYMBOL_CLASS}.placeCbbSchematicPage`,
+    args: pageArgs(input, inner),
+  }),
+  baseline: (run) => readClassBaseline(run, PAGE_CLASSES),
+  summary: inventorySummary,
+  apply: applyPage,
 };
 
 const PCB_SPEC: TargetSpec<string[]> = {
@@ -940,6 +1036,7 @@ const PCB_SPEC: TargetSpec<string[]> = {
 
 const SPECS: Record<CbbTarget, TargetSpec<never>> = {
   schematic_symbol: SYMBOL_SPEC as unknown as TargetSpec<never>,
+  schematic_page: PAGE_SPEC as unknown as TargetSpec<never>,
   schematic_circuit: CIRCUIT_SPEC as unknown as TargetSpec<never>,
   pcb: PCB_SPEC as unknown as TargetSpec<never>,
 };
@@ -1003,9 +1100,9 @@ export function registerPlaceCbbTools(
     name: 'easyeda_place_cbb',
     title: 'Place a reusable circuit block (CBB)',
     description:
-      'Preview or place a CBB module symbol, module circuit or module PCB on the pinned page or PCB. ' +
-      'Preview resolves the CBB and its inner UUIDs without writing. Apply needs confirmWrite. ' +
-      'PCB placement always sends reimportWhenNameRepeated false and only reports candidate ids.',
+      'Place a CBB symbol, schematic page (recommended schematic target), PCB or circuit on the pinned ' +
+      'page or PCB; preview resolves inner UUIDs without writing. Circuit is a stub until EasyEDA ' +
+      'implements it. Page and PCB send reimportWhenNameRepeated false and only report candidate ids.',
     profile: 'full',
     evidence: ['pro-api-types', 'inferred'],
     risk: 'medium',
