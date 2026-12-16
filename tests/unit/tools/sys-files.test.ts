@@ -287,7 +287,7 @@ describe('easyeda_library_import', () => {
       if (method === 'sys.importLibrary') return importReply;
       if (method === 'api.call') {
         const id = params.args[0];
-        return { result: found.has(id) ? { uuid: id } : null };
+        return { result: found.has(id) ? { uuid: id, libraryUuid: params.args[1] } : null };
       }
       throw new Error(method);
     });
@@ -387,7 +387,7 @@ describe('easyeda_library_import', () => {
   });
 
   it.each([
-    ['overwrite mode with every new item resolved', 'overwrite', [{ uuid: 'd1' }]],
+    ['overwrite mode with every new item resolved', 'overwrite', [{ uuid: 'd1', name: 'D' }]],
     ['overwrite mode where every item collided', 'overwrite', []],
     ['an empty create result', 'create', []],
   ])('never reports %s as verified (review M2)', async (_label, mode, devices) => {
@@ -395,7 +395,9 @@ describe('easyeda_library_import', () => {
       result: { ...importReply.result, mode, devices, symbols: [] as Array<{ uuid: string }> },
     };
     const call = vi.fn(async (method: string, params: Record<string, any>) =>
-      method === 'sys.importLibrary' ? reply : { result: { uuid: params.args[0] } },
+      method === 'sys.importLibrary'
+        ? reply
+        : { result: { uuid: params.args[0], libraryUuid: params.args[1] } },
     );
     const { run } = setup(call);
     const out = await run(NAME, {
@@ -410,6 +412,65 @@ describe('easyeda_library_import', () => {
       writeOutcome: 'unknown',
       verified: false,
       errorCode: 'READBACK_UNCONFIRMED',
+    });
+  });
+
+  it.each([
+    ['a missing mode', { mode: undefined }],
+    ['an unknown mode', { mode: 'merge' }],
+    ['a missing libraryName', { libraryName: undefined }],
+    ['a missing item array', { footprints: undefined }],
+    ['a null item array', { cbbs: null }],
+    ['an item without a name', { devices: [{ uuid: 'd1' }] }],
+  ])('treats an import result with %s as unknown (R4 #18)', async (_label, patch) => {
+    const reply = { result: { ...importReply.result, ...patch } };
+    const call = vi.fn(async (method: string, params: Record<string, any>) =>
+      method === 'sys.importLibrary'
+        ? reply
+        : { result: { uuid: params.args[0], libraryUuid: params.args[1] } },
+    );
+    const { run } = setup(call);
+    const out = await run(NAME, {
+      filePath: 'lib.elibz',
+      libraryUuid: 'L',
+      mode: 'apply',
+      confirmWrite: true,
+    });
+    expect(out).toMatchObject({
+      success: false,
+      status: 'unknown',
+      writeOutcome: 'unknown',
+      verified: false,
+      errorCode: 'IMPORT_REPLY_INVALID',
+    });
+  });
+
+  it.each([
+    ['a different library', 'OTHER'],
+    ['no library', undefined],
+  ])('does not verify an item whose getter claims %s (R4 #18)', async (_label, owner) => {
+    const call = vi.fn(async (method: string, params: Record<string, any>) =>
+      method === 'sys.importLibrary'
+        ? importReply
+        : { result: { uuid: params.args[0], libraryUuid: owner } },
+    );
+    const { run } = setup(call);
+    const out = await run(NAME, {
+      filePath: 'lib.elibz',
+      libraryUuid: 'L',
+      mode: 'apply',
+      confirmWrite: true,
+    });
+    expect(out).toMatchObject({
+      success: false,
+      writeOutcome: 'unknown',
+      verified: false,
+      library: {
+        unresolved: [
+          { kind: 'devices', uuid: 'd1' },
+          { kind: 'symbols', uuid: 's1' },
+        ],
+      },
     });
   });
 

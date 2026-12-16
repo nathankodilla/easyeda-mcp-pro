@@ -119,6 +119,19 @@ async function readRouteCounts(ctx: ToolContext, pin: PinnedTargetDocument): Pro
   return { tracks: listTotal(tracks, 'pcb.listTracks'), vias: listTotal(vias, 'pcb.listVias') };
 }
 
+/**
+ * Rows of an unpaged component listing. An inventory is evidence only when complete: a reply
+ * without an items array (the extension reports an unreadable native inventory that way, or
+ * throws), an explicit incomplete marker, or a total that disagrees with the rows is unreadable,
+ * never an empty board or page. Rows are validated by placementMap.
+ */
+function componentRows(reply: unknown, method: string): unknown[] {
+  if (!isRecord(reply) || !Array.isArray(reply.items)) throw invalidResult(method);
+  if (reply.complete === false || reply.readable === false) throw invalidResult(method);
+  if (reply.total !== undefined && reply.total !== reply.items.length) throw invalidResult(method);
+  return reply.items;
+}
+
 async function readPcbPlacements(
   ctx: ToolContext,
   pin: PinnedTargetDocument,
@@ -127,9 +140,7 @@ async function readPcbPlacements(
   const reply = await ctx.bridge.call('pcb.listComponents', withPinnedTarget({ projectId }, pin), {
     timeoutMs: LIST_TIMEOUT_MS,
   });
-  const items = (reply as { items?: unknown } | null)?.items;
-  if (!Array.isArray(items)) throw invalidResult('pcb.listComponents');
-  return placementMap(items);
+  return placementMap(componentRows(reply, 'pcb.listComponents'));
 }
 
 async function readBaseline(
@@ -428,9 +439,10 @@ async function readSchematicInventory(
     withPinnedTarget({ scope: 'focused' }, pin),
     { timeoutMs: LIST_TIMEOUT_MS },
   );
-  const items = (reply as { items?: unknown } | null)?.items;
-  if (!Array.isArray(items)) throw invalidResult('schematic.listComponents');
-  return { wires: wires as string[], components: placementMap(items) };
+  return {
+    wires: wires as string[],
+    components: placementMap(componentRows(reply, 'schematic.listComponents')),
+  };
 }
 
 function inventoryDiff(before: SchematicInventory, after: SchematicInventory) {
@@ -440,15 +452,19 @@ function inventoryDiff(before: SchematicInventory, after: SchematicInventory) {
   };
 }
 
-function inventoryUnchanged(before: SchematicInventory, after: SchematicInventory): boolean {
+/**
+ * Auto-arrange moves components but never adds or removes them, so a component identity set
+ * that differs before/after means the read-back is inconsistent (for example an unreadable
+ * component listed as absent), not that the layout changed.
+ */
+function componentsConsistent(before: SchematicInventory, after: SchematicInventory): boolean {
+  const diff = placementDiff(before.components, after.components);
+  return diff.added.length === 0 && diff.removed.length === 0;
+}
+
+function inventoryChanged(before: SchematicInventory, after: SchematicInventory): boolean {
   const diff = inventoryDiff(before, after);
-  return (
-    diff.wires.added.length === 0 &&
-    diff.wires.removed.length === 0 &&
-    diff.components.moved === 0 &&
-    diff.components.added.length === 0 &&
-    diff.components.removed.length === 0
-  );
+  return diff.wires.added.length > 0 || diff.wires.removed.length > 0 || diff.components.moved > 0;
 }
 
 function summarizeInventory(s: SchematicInventory): unknown {
@@ -633,11 +649,20 @@ function arrangeOutcome(
     };
   }
   const acknowledged = run.result !== undefined && run.result !== null && run.result !== false;
-  const changed = after !== undefined && !inventoryUnchanged(before, after);
-  // An observed change proves a write. Without one, the partial inventory (wire ids + BOM
-  // positions) proves neither an acknowledged no-op nor an unapplied write: unknown.
+  const changed =
+    after !== undefined && componentsConsistent(before, after) && inventoryChanged(before, after);
+  // An observed change in a consistent inventory proves a write. Without one, the partial
+  // inventory (wire ids + BOM positions) proves neither an acknowledged no-op nor an
+  // unapplied write: unknown.
   if (acknowledged && changed) return { writeOutcome: 'applied', verified: true };
   return { writeOutcome: 'unknown', verified: false };
+}
+
+function inconsistentAfter(
+  before: SchematicInventory,
+  after: SchematicInventory | undefined,
+): boolean {
+  return after !== undefined && !componentsConsistent(before, after);
 }
 
 function arrangeErrors(
@@ -645,6 +670,7 @@ function arrangeErrors(
   run: ArrangeRun,
   outcome: { writeOutcome: string; verified: boolean },
   afterError: string | undefined,
+  inconsistent = false,
 ): string[] {
   const errors: string[] = [];
   if (run.error !== undefined) errors.push(describeError(run.error, step.path));
@@ -654,7 +680,11 @@ function arrangeErrors(
     );
   }
   if (afterError) errors.push(afterError);
-  if (outcome.writeOutcome === 'unknown' && run.error === undefined && !afterError) {
+  if (inconsistent) {
+    errors.push(
+      'INVENTORY_INCONSISTENT: components were added or removed between the reads; auto-arrange only moves components, so the read-back is not trusted.',
+    );
+  } else if (outcome.writeOutcome === 'unknown' && run.error === undefined && !afterError) {
     errors.push(
       'NO_CHANGE_OBSERVED: wire ids and BOM component positions are unchanged.',
       PARTIAL_INVENTORY_NOTE,
@@ -711,7 +741,11 @@ async function applyArrange(
   const outcome = arrangeOutcome(run, before, after.state);
   return {
     ...buildOpOutput(frame, [], {
-      ...withBackupMutation(backup, outcome, arrangeErrors(step, run, outcome, after.error)),
+      ...withBackupMutation(
+        backup,
+        outcome,
+        arrangeErrors(step, run, outcome, after.error, inconsistentAfter(before, after.state)),
+      ),
       readBack: {
         before: summarizeInventory(before),
         ...(after.state ? { after: summarizeInventory(after.state) } : {}),

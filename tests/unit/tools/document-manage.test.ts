@@ -38,6 +38,9 @@ const common: Handlers = {
   'DMT_Project.getCurrentProjectInfo': () => ({ uuid: 'proj' }),
   'DMT_Project.waitForReady': () => true,
   'DMT_SelectControl.getCurrentDocumentInfo': () => ({ documentType: 1, uuid: 'other-page' }),
+  // Delete resolves possible reuse-module counterparts from the other listing.
+  'DMT_Schematic.getAllSchematicsInfo': () => [],
+  'DMT_Pcb.getAllPcbsInfo': () => [],
 };
 
 function pcbHandlers(
@@ -709,5 +712,84 @@ describe('R3 review: inventory identity, copy freshness and timeout budget', () 
     const out = await run(deleteP1);
     expect(out).toMatchObject({ writeOutcome: 'unknown', errorCode: 'BRIDGE_TIMEOUT' });
     expect(paths.slice(paths.indexOf('DMT_Pcb.deletePcb') + 1)).toEqual([]);
+  });
+});
+
+describe('R4 review #1: reuse-module linked deletion set', () => {
+  const schematics = [
+    {
+      uuid: 's1',
+      name: 'Module',
+      parentBoardName: 'B1',
+      page: [{ uuid: 'pg1' }],
+      cbbSymbol: { uuid: 'sym1' },
+    },
+    { uuid: 's2', name: 'Other', parentBoardName: 'B2', page: [{ uuid: 'pg2' }] },
+  ];
+  const pcbs = [
+    { uuid: 'p1', name: 'Module', parentBoardName: 'B1' },
+    { uuid: 'p2', name: 'Other', parentBoardName: 'B2' },
+  ];
+  const deleteS1 = {
+    kind: 'schematic',
+    action: 'delete',
+    uuid: 's1',
+    confirmName: 'Module',
+    ...APPLY,
+  };
+  const deleteP1 = { kind: 'pcb', action: 'delete', uuid: 'p1', confirmName: 'Module', ...APPLY };
+  const focusOn = (documentType: number, uuid: string) => ({
+    ...common,
+    'DMT_Schematic.getAllSchematicsInfo': () => schematics,
+    'DMT_Pcb.getAllPcbsInfo': () => pcbs,
+    'DMT_SelectControl.getCurrentDocumentInfo': () => ({ documentType, uuid }),
+    'DMT_Schematic.deleteSchematic': () => true,
+    'DMT_Pcb.deletePcb': () => true,
+  });
+
+  it('refuses deleting a schematic whose linked PCB is focused', async () => {
+    const { run, writes } = setup(focusOn(3, 'p1'));
+    const out = await run(deleteS1);
+    expect(out).toMatchObject({ writeOutcome: 'not_attempted', errorCode: 'TARGET_IS_FOCUSED' });
+    expect(writes()).toEqual([]);
+  });
+
+  it('refuses deleting a PCB whose linked schematic page or module symbol is focused', async () => {
+    for (const focus of [focusOn(1, 'pg1'), focusOn(2, 'sym1'), focusOn(17, 'sym-unknown')]) {
+      const { run, writes } = setup(focus);
+      const out = await run(deleteP1);
+      expect(out).toMatchObject({ writeOutcome: 'not_attempted', errorCode: 'TARGET_IS_FOCUSED' });
+      expect(writes()).toEqual([]);
+    }
+  });
+
+  it('refuses when the counterpart listing cannot be read', async () => {
+    const { run, writes } = setup({
+      ...focusOn(1, 'pg2'),
+      'DMT_Pcb.getAllPcbsInfo': () => [{ name: 'no uuid' }],
+    });
+    const out = await run(deleteS1);
+    expect(out).toMatchObject({
+      writeOutcome: 'not_attempted',
+      errorCode: 'LINKED_DOCUMENTS_UNKNOWN',
+    });
+    expect(writes()).toEqual([]);
+  });
+
+  it('refuses a linked schematic with a malformed module symbol', async () => {
+    const { run, writes } = setup({
+      ...focusOn(3, 'p2'),
+      'DMT_Schematic.getAllSchematicsInfo': () => [{ ...schematics[0], cbbSymbol: { name: 'x' } }],
+    });
+    const out = await run(deleteP1);
+    expect(out.errorCode).toBe('FOCUSED_DOCUMENT_UNKNOWN');
+    expect(writes()).toEqual([]);
+  });
+
+  it('still deletes when only unrelated documents are focused', async () => {
+    const { run, writes } = setup(focusOn(3, 'p2'));
+    const out = await run(deleteS1);
+    expect(writes()).toEqual(['DMT_Schematic.deleteSchematic']);
+    expect(out.errorCode).not.toBe('TARGET_IS_FOCUSED');
   });
 });

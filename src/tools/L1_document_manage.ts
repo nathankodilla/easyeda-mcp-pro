@@ -285,7 +285,8 @@ const KIND_SPECS: Record<Kind, KindSpec> = {
   schematic: {
     listPath: 'DMT_Schematic.getAllSchematicsInfo',
     idOf: (item) => str(item.uuid),
-    protectedIds: (item) => allIds(uuidOf(item), pageIds(item)),
+    // A reuse-module schematic also takes its module symbol with it (d.ts 3006).
+    protectedIds: (item) => allIds(uuidOf(item), pageIds(item), childUuid(item, 'cbbSymbol')),
     rename: (id, name) => ({ path: 'DMT_Schematic.modifySchematicName', args: [id, name] }),
     copy: (id, input) => ({
       path: 'DMT_Schematic.copySchematic',
@@ -410,37 +411,95 @@ interface Context extends Base {
 
 type Check = { code: string; text: string } | undefined;
 
-async function focusedCheck(ctx: ToolContext, kind: Kind, target: Rec): Promise<Check> {
+type Refusal = NonNullable<Check>;
+type Focus = { uuid: string; documentType: unknown } | { check: Refusal };
+
+const focusUnknown = (text: string): Refusal => ({ code: 'FOCUSED_DOCUMENT_UNKNOWN', text });
+
+async function readFocus(ctx: ToolContext): Promise<Focus> {
   let info: unknown;
   try {
     info = await callNative(ctx, 'DMT_SelectControl.getCurrentDocumentInfo', [], { maxDepth: 2 });
   } catch (error) {
+    return { check: focusUnknown(`Focused document unreadable: ${message(error)}`) };
+  }
+  const uuid = isRec(info) ? str(info.uuid) : undefined;
+  if (!isRec(info) || uuid === undefined) {
     return {
-      code: 'FOCUSED_DOCUMENT_UNKNOWN',
-      text: `Focused document unreadable: ${message(error)}`,
+      check: focusUnknown(
+        'The focused document has no readable UUID, so it cannot be compared with the target; focus another document and retry.',
+      ),
     };
   }
-  if (!isRec(info)) {
+  return { uuid, documentType: info.documentType };
+}
+
+/**
+ * Native deleteSchematic/deletePcb also delete the linked counterpart and the reuse-module
+ * symbol when the document belongs to a reuse module (d.ts 2079, 3006). The link is the
+ * same-name module symbol in the project library, which no listing proves absent, so every
+ * counterpart that *could* be linked (same name, or same parent board) is protected too.
+ */
+const REUSE_COUNTERPART: Partial<Record<Kind, Kind>> = { schematic: 'pcb', pcb: 'schematic' };
+
+/** EDMT_EditorDocumentType.SYMBOL_CBB: a reuse-module symbol editor tab. */
+const SYMBOL_CBB_DOCUMENT = 17;
+
+function sameNameIgnoringCase(left: unknown, right: unknown): boolean {
+  return (
+    typeof left === 'string' &&
+    typeof right === 'string' &&
+    left.toLowerCase() === right.toLowerCase()
+  );
+}
+
+function mayBeLinked(target: Rec, other: Rec): boolean {
+  const board = str(target.parentBoardName);
+  return (
+    sameNameIgnoringCase(target.name, other.name) ||
+    (board !== undefined && other.parentBoardName === board)
+  );
+}
+
+/** Every UUID a delete may remove; undefined when any involved record is malformed. */
+async function deletionSet(
+  ctx: ToolContext,
+  kind: Kind,
+  target: Rec,
+): Promise<string[] | undefined> {
+  const own = KIND_SPECS[kind].protectedIds(target);
+  const other = REUSE_COUNTERPART[kind];
+  if (other === undefined || own === undefined) return own;
+  const rows = await listItems(ctx, KIND_SPECS[other].listPath);
+  const linked = rows.filter((row) => mayBeLinked(target, row));
+  return allIds(own, ...linked.map((row) => KIND_SPECS[other].protectedIds(row)));
+}
+
+async function focusedCheck(ctx: ToolContext, kind: Kind, target: Rec): Promise<Check> {
+  const focus = await readFocus(ctx);
+  if ('check' in focus) return focus.check;
+  if (REUSE_COUNTERPART[kind] && focus.documentType === SYMBOL_CBB_DOCUMENT)
     return {
-      code: 'FOCUSED_DOCUMENT_UNKNOWN',
-      text: 'The focused document could not be read; focus another document and retry.',
+      code: 'TARGET_IS_FOCUSED',
+      text: 'A reuse-module symbol is focused and deleting this document may delete it; focus another document first.',
+    };
+  let protectedIds: string[] | undefined;
+  try {
+    protectedIds = await deletionSet(ctx, kind, target);
+  } catch (error) {
+    return {
+      code: 'LINKED_DOCUMENTS_UNKNOWN',
+      text: `Documents this delete may also remove could not be listed: ${message(error)}`,
     };
   }
-  const focused = str(info.uuid);
-  const protectedIds = KIND_SPECS[kind].protectedIds(target);
-  if (focused === undefined || protectedIds === undefined) {
-    return {
-      code: 'FOCUSED_DOCUMENT_UNKNOWN',
-      text:
-        focused === undefined
-          ? 'The focused document has no UUID, so it cannot be compared with the target; focus another document and retry.'
-          : 'The target record lists malformed children, so focus protection cannot be checked.',
-    };
-  }
-  return protectedIds.includes(focused)
+  if (protectedIds === undefined)
+    return focusUnknown(
+      'The target or a possibly linked document lists malformed children, so focus protection cannot be checked.',
+    );
+  return protectedIds.includes(focus.uuid)
     ? {
         code: 'TARGET_IS_FOCUSED',
-        text: 'The target (or one of its pages) is the focused document; focus another document first.',
+        text: 'The target, one of its pages, or a document its delete may also remove (reuse-module counterpart) is focused; focus another document first.',
       }
     : undefined;
 }

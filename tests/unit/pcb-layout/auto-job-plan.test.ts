@@ -87,8 +87,6 @@ describe('auto-job-plan', () => {
     const before = placementMap([
       { primitiveId: 'a', x: 0, y: 0 },
       { primitiveId: 'b', x: 1, y: 1, rotation: 0 },
-      { primitiveId: '', x: 0, y: 0 },
-      { primitiveId: 'bad', x: 'no' },
     ]);
     expect(Object.keys(before)).toEqual(['a', 'b']);
     const after = placementMap([
@@ -105,5 +103,32 @@ describe('auto-job-plan', () => {
     });
     expect(idDiff(['w1', 'w2'], ['w2', 'w3'])).toMatchObject({ added: ['w3'], removed: ['w1'] });
     expect(newIds(['a'], ['a', 'b'])).toEqual(['b']);
+  });
+
+  it('refuses an incomplete component inventory instead of dropping rows (R4 #17)', () => {
+    const malformed: unknown[] = [
+      null,
+      { x: 0, y: 0 },
+      { primitiveId: '', x: 0, y: 0 },
+      { primitiveId: 'bad', x: 'no', y: 0 },
+      { primitiveId: 'U1', x: 0, y: Number.NaN },
+      { primitiveId: 'U1', x: 0, y: null },
+      { primitiveId: 'U1', x: 0, y: 0, rotation: 'r' },
+      { primitiveId: 'U1', x: 0, y: 0, layer: Number.POSITIVE_INFINITY },
+    ];
+    for (const row of malformed) {
+      expect(() => placementMap([{ primitiveId: 'ok', x: 0, y: 0 }, row])).toThrow(
+        /INVENTORY_UNREADABLE/,
+      );
+    }
+    expect(() =>
+      placementMap([
+        { primitiveId: 'U1', x: 0, y: 0 },
+        { primitiveId: 'U1', x: 1, y: 1 },
+      ]),
+    ).toThrow(/more than once/);
+    expect(Object.keys(placementMap([{ primitiveId: '__proto__', x: 0, y: 0 }]))).toEqual([
+      '__proto__',
+    ]);
   });
 });

@@ -26,6 +26,9 @@ class FakeEda {
   pageRows: unknown[] | undefined;
   parentOf: (id: string) => string = () => 'sch-1';
   faults = new Map<string, Fault>();
+  /** Overrides the component listing replies (incomplete-inventory tests). */
+  pcbReply: unknown;
+  schReply: unknown;
   calls: Array<{ method: string; params: Json; timeoutMs?: number }> = [];
   arrangeEffect: () => void = () => {
     this.wires.push('w2');
@@ -105,8 +108,10 @@ class FakeEda {
     this.fault(method);
     if (method === 'pcb.listTracks') return { total: this.tracks, items: [] };
     if (method === 'pcb.listVias') return { total: this.vias, items: [] };
-    if (method === 'pcb.listComponents') return { total: 2, items: this.components };
-    if (method === 'schematic.listComponents') return { total: 1, items: this.schComponents };
+    if (method === 'pcb.listComponents')
+      return this.pcbReply ?? { total: this.components.length, items: this.components };
+    if (method === 'schematic.listComponents')
+      return this.schReply ?? { total: this.schComponents.length, items: this.schComponents };
     throw new Error(`unexpected bridge method ${method}`);
   }
 
@@ -218,6 +223,32 @@ describe('PCB auto job and schematic auto-arrange tools (stream F)', () => {
       (eda.components[1] as Json).x = 300;
       const done = await job({ action: 'status', jobId: 'job-2' });
       expect(done.diff).toMatchObject({ kind: 'layout', moved: 1, movedIds: ['c2'] });
+    });
+
+    it('refuses a layout baseline with a malformed or duplicate component (R4 #17)', async () => {
+      for (const components of [
+        [{ primitiveId: '', x: 0, y: 0 }],
+        [
+          { primitiveId: 'c1', x: 0, y: 0 },
+          { primitiveId: 'c1', x: 1, y: 1 },
+        ],
+      ]) {
+        eda = new FakeEda();
+        ctx = contextFor(eda);
+        eda.components = components;
+        const out = await job({ action: 'start_layout', ...apply });
+        expect(out.writeOutcome).toBe('not_attempted');
+        expect(eda.nativePaths()).not.toContain('PCB_Document.startAutoLayout');
+      }
+    });
+
+    it('does not diff a finished layout whose after-inventory is incomplete (R4 #17)', async () => {
+      await job({ action: 'start_layout', ...apply });
+      eda.jobs['job-2'] = { jobId: 'job-2', state: 'completed', progress: 100 };
+      (eda.components[1] as Json).y = undefined;
+      const done = await job({ action: 'status', jobId: 'job-2' });
+      expect(done.diff).toBeUndefined();
+      expect(done.warnings).toEqual([expect.stringMatching(/DIFF_UNAVAILABLE/)]);
     });
 
     it('warns instead of diffing a job this server did not start', async () => {
@@ -481,6 +512,48 @@ describe('PCB auto job and schematic auto-arrange tools (stream F)', () => {
       const index = eda.calls.findIndex((c) => c.params.path === 'SCH_Document.autoRouting');
       expect(eda.calls.slice(index + 1)).toEqual([]);
       expect((out.errors as string[]).join(' ')).toMatch(/READ_BACK_SKIPPED/);
+    });
+
+    it('never verifies an arrange from an incomplete component read-back (R4 #17)', async () => {
+      const afterStates: Array<() => void> = [
+        // The same component becomes unreadable (the old code dropped it as "removed").
+        () => {
+          (eda.schComponents[0] as Json).y = null;
+        },
+        // The extension's legacy shape: an unreadable native inventory reported as [].
+        () => {
+          eda.schReply = { total: 0, items: [] };
+        },
+        // The new shape: an unreadable inventory stays unreadable.
+        () => {
+          eda.schReply = { items: null };
+        },
+        () => {
+          eda.schComponents.push({ ...eda.schComponents[0] });
+        },
+        () => {
+          eda.schReply = { total: 5, items: eda.schComponents };
+        },
+      ];
+      for (const corrupt of afterStates) {
+        eda = new FakeEda();
+        ctx = contextFor(eda);
+        eda.focused = { uuid: 'page-1', documentType: 1, parentProjectUuid: 'proj-1' };
+        // A wire change alongside: an incomplete component read-back still cannot verify.
+        eda.arrangeEffect = () => {
+          eda.wires.push('w2');
+          corrupt();
+        };
+        const out = await arrange({ action: 'route', backupPage: false, ...apply });
+        expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      }
+    });
+
+    it('refuses to arrange when the pre-write component inventory is incomplete (R4 #17)', async () => {
+      eda.schComponents = [{ primitiveId: 'u1', x: 10, y: 'n/a' }];
+      const out = await arrange({ action: 'route', backupPage: false, ...apply });
+      expect(out.writeOutcome).toBe('not_attempted');
+      expect(eda.nativePaths()).not.toContain('SCH_Document.autoRouting');
     });
 
     it('refuses when the focused document is a PCB', async () => {
