@@ -152,20 +152,50 @@ export interface Placement {
 
 export type PlacementMap = Record<string, Placement>;
 
-/** id → placement from pcb.listComponents / schematic.listComponents rows. */
+function finite(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/** An optional numeric field: absent is fine, present must be a finite number. */
+function optionalFinite(value: unknown): boolean {
+  return value === undefined || value === null || finite(value);
+}
+
+function placementOf(item: unknown): { id: string; placement: Placement } | undefined {
+  if (!isRecord(item) || typeof item.primitiveId !== 'string' || item.primitiveId.trim() === '')
+    return undefined;
+  const { x, y, rotation, layer } = item;
+  if (!finite(x) || !finite(y) || !optionalFinite(rotation) || !optionalFinite(layer))
+    return undefined;
+  return {
+    id: item.primitiveId,
+    placement: {
+      x,
+      y,
+      ...(finite(rotation) ? { rotation } : {}),
+      ...(finite(layer) ? { layer } : {}),
+    },
+  };
+}
+
+/**
+ * id → placement from pcb.listComponents / schematic.listComponents rows. The inventory is
+ * evidence only when complete: a row without an identity or finite coordinates, or a repeated
+ * identity, makes the whole inventory unreadable (throws) instead of silently dropping the row,
+ * which a diff would otherwise read as a removed component.
+ */
 export function placementMap(items: readonly unknown[]): PlacementMap {
-  const map: PlacementMap = {};
-  for (const item of items) {
-    if (!isRecord(item) || typeof item.primitiveId !== 'string' || item.primitiveId === '')
-      continue;
-    if (typeof item.x !== 'number' || typeof item.y !== 'number') continue;
-    map[item.primitiveId] = {
-      x: item.x,
-      y: item.y,
-      ...(typeof item.rotation === 'number' ? { rotation: item.rotation } : {}),
-      ...(typeof item.layer === 'number' ? { layer: item.layer } : {}),
-    };
-  }
+  const map: PlacementMap = Object.create(null) as PlacementMap;
+  items.forEach((item, index) => {
+    const row = placementOf(item);
+    if (!row)
+      throw new Error(
+        `INVENTORY_UNREADABLE: component row ${index} has no identity or finite coordinates.`,
+      );
+    if (Object.hasOwn(map, row.id))
+      throw new Error(`INVENTORY_UNREADABLE: component ${row.id} is listed more than once.`);
+    map[row.id] = row.placement;
+  });
   return map;
 }
 

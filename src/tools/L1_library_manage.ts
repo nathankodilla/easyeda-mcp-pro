@@ -524,7 +524,10 @@ interface ManageContext {
   input: ManageInput;
   before: Rec;
   warnings: string[];
-  /** copy: identities a well-formed target-library search listed before the write. */
+  /**
+   * copy: identities a well-formed target-library search listed before the write. Positive
+   * evidence only (a returned UUID listed here is not fresh); never a complete baseline.
+   */
   preTargetIds?: Set<string>;
   /** delete apply: whether a well-formed name search listed the item before the write. */
   preDeleteListed?: boolean;
@@ -632,7 +635,7 @@ async function copyTargetCheck(ctx: ToolContext, c: ManageContext): Promise<Verd
     ? await searchIdentities(ctx, c.input.kind, c.input.targetLibraryUuid ?? '', name)
     : undefined;
   if (hits === undefined) {
-    c.warnings.push('The target library could not be searched; copy freshness cannot be shown.');
+    c.warnings.push('The target library could not be searched; name clashes were not checked.');
     return undefined;
   }
   c.preTargetIds = new Set(hits.map((item) => item.uuid));
@@ -772,6 +775,9 @@ async function stillListed(ctx: ToolContext, c: ManageContext): Promise<boolean 
   return hits && hits.length > 0 ? hits.some((item) => item.uuid === c.input.uuid) : undefined;
 }
 
+const COPY_FRESHNESS_UNPROVEN =
+  'COPY_FRESHNESS_UNPROVEN: the target library has no complete inventory, so the returned UUID cannot be shown to be a new item rather than an existing one; inspect it before relying on the copy.';
+
 async function copyVerdict(ctx: ToolContext, c: ManageContext, attempt: ItemAttempt) {
   const target = c.input.targetLibraryUuid ?? '';
   const label = nativeLabel(attempt.value, attempt.error);
@@ -799,16 +805,16 @@ async function copyVerdict(ctx: ToolContext, c: ManageContext, attempt: ItemAtte
   }
   const name = str(after.item.name);
   const nameOk = c.input.newName === undefined || name === c.input.newName;
-  const fresh = c.preTargetIds !== undefined;
+  // No native API lists a library's complete inventory: search is keyed, paged and may lag its
+  // index, so a pre-copy search that missed the returned UUID does not prove it is new. The
+  // returned UUID stays as evidence, but freshness (and therefore verification) is unproven.
   const verdict: Verdict = {
     writeOutcome: 'applied',
-    verified: nameOk && fresh,
+    verified: false,
     readBack,
     errors: [
       ...(nameOk ? [] : [`Copy is named ${String(name)}, not ${c.input.newName}.`]),
-      ...(fresh
-        ? []
-        : ['COPY_FRESHNESS_UNPROVEN: the target library was not searchable before the copy.']),
+      COPY_FRESHNESS_UNPROVEN,
     ],
   };
   return { verdict, extras: { result: { ...result, ...(name ? { name } : {}) } } };

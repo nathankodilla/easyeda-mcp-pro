@@ -557,7 +557,8 @@ const libraryImportInput = z
 
 type LibraryImportInput = z.infer<typeof libraryImportInput>;
 
-const libraryItem = z.object({ uuid: z.string().min(1), name: z.unknown().optional() });
+/** ILIB_LibraryInfo (d.ts 7100): both fields are declared, so both are required. */
+const libraryItem = z.object({ uuid: z.string().min(1), name: z.string() });
 const LIBRARY_KINDS = {
   devices: 'LIB_Device',
   symbols: 'LIB_Symbol',
@@ -568,16 +569,21 @@ const LIBRARY_KINDS = {
 } as const;
 type LibraryKind = keyof typeof LIBRARY_KINDS;
 
+/**
+ * ILIB_LibraryFileImportResult (d.ts 55608-55636). Every field is declared as required: a reply
+ * missing `mode` or any item array gives no evidence about overwritten or omitted items, so it
+ * fails this schema and the outcome is unknown rather than defaulted to "nothing of that kind".
+ */
 const importResultSchema = z.object({
   libraryUuid: z.string().min(1),
-  libraryName: z.unknown().optional(),
-  mode: z.unknown().optional(),
-  devices: z.array(libraryItem).default([]),
-  symbols: z.array(libraryItem).default([]),
-  footprints: z.array(libraryItem).default([]),
-  models3D: z.array(libraryItem).default([]),
-  cbbs: z.array(libraryItem).default([]),
-  panelLibraries: z.array(libraryItem).default([]),
+  libraryName: z.string(),
+  mode: z.enum(['create', 'overwrite']),
+  devices: z.array(libraryItem),
+  symbols: z.array(libraryItem),
+  footprints: z.array(libraryItem),
+  models3D: z.array(libraryItem),
+  cbbs: z.array(libraryItem),
+  panelLibraries: z.array(libraryItem),
 });
 type ImportResult = z.infer<typeof importResultSchema>;
 
@@ -598,10 +604,16 @@ const LIBRARY_HINT =
   'Search the target library (easyeda_library_list_libraries / easyeda_api_call LIB_*.search) ' +
   'for the imported items before any retry. No automatic retry was made.';
 
+/**
+ * The getter must return the item itself, owned by the import's library: every ILIB_*Item
+ * declares libraryUuid, so a missing or different one is a conflicting ownership claim.
+ */
 async function resolves(ctx: ToolContext, kind: LibraryKind, id: string, lib: string) {
   try {
     const item = await callNative(ctx, `${LIBRARY_KINDS[kind]}.get`, [id, lib], { maxDepth: 2 });
-    return typeof item === 'object' && item !== null && (item as { uuid?: unknown }).uuid === id;
+    if (typeof item !== 'object' || item === null) return false;
+    const record = item as { uuid?: unknown; libraryUuid?: unknown };
+    return record.uuid === id && record.libraryUuid === lib;
   } catch {
     return false;
   }

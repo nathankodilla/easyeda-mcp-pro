@@ -403,8 +403,11 @@ describe('easyeda_library_manage_item', () => {
       [],
       'Body2',
     ]);
+    // R4 #12: an empty keyed search is not a complete baseline, so freshness stays unproven.
     expect(out).toMatchObject({
-      success: true,
+      success: false,
+      writeOutcome: 'applied',
+      verified: false,
       result: { uuid: 'm2', libraryUuid: 'mine', name: 'Body2' },
     });
     const plain = setup({ 'LIB_Cbb.get': () => ({ uuid: 'c1', name: 'M' }) });
@@ -513,6 +516,31 @@ describe('easyeda_library_manage_item', () => {
         errorCode: 'COPY_NOT_FRESH',
       });
     }
+  });
+
+  it('never verifies copy freshness from an incomplete name search (R4 #12)', async () => {
+    // The destination already holds `existing`, but the keyed search does not list it.
+    const { run } = setup({
+      'LIB_Footprint.get': (args) => ({ ...footprint, uuid: args[0], libraryUuid: args[1] }),
+      'LIB_Footprint.search': () => [],
+      'LIB_Footprint.copy': () => 'existing',
+    });
+    const out = await run(MANAGE, {
+      kind: 'footprint',
+      action: 'copy',
+      uuid: 'f1',
+      libraryUuid: 'lib',
+      targetLibraryUuid: 'mine',
+      ...APPLY,
+    });
+    expect(out).toMatchObject({
+      success: false,
+      status: 'unverified',
+      writeOutcome: 'applied',
+      verified: false,
+      result: { uuid: 'existing', libraryUuid: 'mine' },
+    });
+    expect(out.errors.join(' ')).toMatch(/COPY_FRESHNESS_UNPROVEN/);
   });
 
   it('keeps a copy unverified when the target library could not be captured first', async () => {
