@@ -200,6 +200,97 @@ function writeExportPayload(
   };
 }
 
+const PIN_DESCRIPTION =
+  ' The export is refused, and no file is written or returned, unless the EasyEDA extension ' +
+  'verifies that this document of projectId was focused before and after the native export.';
+
+/** Optional focused-document pins of a focus-dependent export (one of them at a time). */
+const EXPORT_PIN_CONTROLS = {
+  expectedPcbUuid: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe('Expected focused PCB document UUID.' + PIN_DESCRIPTION),
+  expectedSchematicPageUuid: z
+    .string()
+    .trim()
+    .min(1)
+    .optional()
+    .describe('Expected focused schematic page UUID.' + PIN_DESCRIPTION),
+};
+const PCB_EXPORT_PIN = { expectedPcbUuid: EXPORT_PIN_CONTROLS.expectedPcbUuid };
+
+interface ExportPin {
+  key: 'expectedPcbUuid' | 'expectedSchematicPageUuid';
+  uuid: string;
+  documentType: 'pcb' | 'schematic';
+}
+
+function exportPin(input: unknown): ExportPin | undefined {
+  const { expectedPcbUuid: pcb, expectedSchematicPageUuid: page } = (input ?? {}) as {
+    expectedPcbUuid?: unknown;
+    expectedSchematicPageUuid?: unknown;
+  };
+  if (pcb === undefined && page === undefined) return undefined;
+  const uuid = pcb ?? page;
+  if ((pcb !== undefined && page !== undefined) || typeof uuid !== 'string' || !uuid.trim()) {
+    throw new Error(
+      'INVALID_PARAMS: specify exactly one non-empty expectedPcbUuid or expectedSchematicPageUuid. Nothing was exported.',
+    );
+  }
+  return pcb !== undefined
+    ? { key: 'expectedPcbUuid', uuid, documentType: 'pcb' }
+    : { key: 'expectedSchematicPageUuid', uuid, documentType: 'schematic' };
+}
+
+function provesPin(result: unknown, pin: ExportPin, projectId: unknown): boolean {
+  const evidence =
+    result && typeof result === 'object'
+      ? (result as { targetDocument?: Record<string, unknown> }).targetDocument
+      : undefined;
+  return (
+    !!evidence &&
+    typeof evidence === 'object' &&
+    evidence.uuid === pin.uuid &&
+    evidence.documentType === pin.documentType &&
+    typeof projectId === 'string' &&
+    evidence.projectUuid === projectId &&
+    typeof evidence.name === 'string' &&
+    evidence.name.trim() !== ''
+  );
+}
+
+/**
+ * Native exports read whatever document is focused. With a pin (direct, or injected by
+ * targetDocumentUuid) the extension must return targetDocument evidence for exactly the pinned
+ * document of projectId; anything else (mismatch, missing evidence from an older extension, an
+ * unguarded route) throws before a byte reaches ARTIFACT_DIR or the response.
+ */
+async function pinnedExportCall(
+  ctx: ToolContext,
+  input: unknown,
+  method: string,
+  params: Record<string, unknown>,
+  opts?: { timeoutMs?: number },
+): Promise<unknown> {
+  const call = (sent: Record<string, unknown>) =>
+    opts ? ctx.bridge.call(method, sent, opts) : ctx.bridge.call(method, sent);
+  const pin = exportPin(input);
+  if (!pin) return call(params);
+  const result = await call({
+    ...params,
+    [pin.key]: pin.uuid,
+    expectedProjectUuid: params.projectId,
+  });
+  if (!provesPin(result, pin, params.projectId)) {
+    throw new Error(
+      'TARGET_DOCUMENT_EVIDENCE_MISMATCH: the export was not verified as coming from the pinned document of the project; no file was written.',
+    );
+  }
+  return result;
+}
+
 type DesignFileDelivery = 'file' | 'inline';
 type Failure = { error: string };
 interface DesignFilePayload {
@@ -726,6 +817,7 @@ function registerExportTools(
     },
     inputSchema: z.object({
       projectId: z.string().trim().min(1),
+      ...PCB_EXPORT_PIN,
       filePath: z.string().optional(),
       drillFormat: z
         .enum(['excellon', 'millimeter', 'inch'])
@@ -799,7 +891,7 @@ function registerExportTools(
           };
         }
 
-        const result = await ctx.bridge.call('board.exportGerbers', {
+        const result = await pinnedExportCall(ctx, params, 'board.exportGerbers', {
           projectId,
           drillFormat,
           excludeLayer,
@@ -856,6 +948,7 @@ function registerExportTools(
     },
     inputSchema: z.object({
       projectId: z.string().trim().min(1),
+      ...PCB_EXPORT_PIN,
       format: z.enum(['csv', 'txt']).default('csv'),
       filePath: z.string().optional(),
     }),
@@ -876,7 +969,7 @@ function registerExportTools(
         filePath?: string;
       };
       try {
-        const result = await ctx.bridge.call('export.pickPlace', {
+        const result = await pinnedExportCall(ctx, params, 'export.pickPlace', {
           projectId,
           format,
         });
@@ -933,6 +1026,7 @@ function registerExportTools(
     },
     inputSchema: z.object({
       projectId: z.string().trim().min(1),
+      ...EXPORT_PIN_CONTROLS,
       scope: z
         .enum(['schematic', 'board', 'both'])
         .default('board')
@@ -968,7 +1062,11 @@ function registerExportTools(
         return { project_id: projectId, scope, orientation, exported: false, error: unsupported };
       }
       try {
-        const result = await ctx.bridge.call('export.pdf', { projectId, scope, what: scope });
+        const result = await pinnedExportCall(ctx, params, 'export.pdf', {
+          projectId,
+          scope,
+          what: scope,
+        });
         const pdfError = validatePdfPayload(result);
         if (pdfError) {
           return {
@@ -1031,6 +1129,7 @@ function registerExportTools(
     },
     inputSchema: z.object({
       projectId: z.string(),
+      ...EXPORT_PIN_CONTROLS,
       format: z.enum(['pads', 'allegro', 'altium']).default('pads'),
       filePath: z.string().optional(),
     }),
@@ -1051,7 +1150,7 @@ function registerExportTools(
         filePath?: string;
       };
       try {
-        const result = await ctx.bridge.call('export.netlist', {
+        const result = await pinnedExportCall(ctx, params, 'export.netlist', {
           projectId,
           format,
         });
@@ -1110,6 +1209,7 @@ function registerExportTools(
     },
     inputSchema: z.object({
       projectId: z.string().trim().min(1),
+      ...PCB_EXPORT_PIN,
       filePath: z.string().optional(),
       fileType: z.enum(['step', 'obj']).default('step'),
       elements: z
@@ -1139,7 +1239,9 @@ function registerExportTools(
       };
       try {
         // Generating the 3D model takes longer than an ordinary bridge call.
-        const result = await ctx.bridge.call(
+        const result = await pinnedExportCall(
+          ctx,
+          params,
           'board.export3d',
           {
             projectId,
@@ -1214,6 +1316,7 @@ function registerExportTools(
     },
     inputSchema: z.object({
       projectId: z.string().trim().min(1),
+      ...PCB_EXPORT_PIN,
       filePath: z.string().optional(),
       platedHoles: z.boolean().default(true),
       nonPlatedHoles: z.boolean().default(true),
@@ -1235,7 +1338,7 @@ function registerExportTools(
         nonPlatedHoles: boolean;
       };
       try {
-        const result = await ctx.bridge.call('export.odb', {
+        const result = await pinnedExportCall(ctx, params, 'export.odb', {
           projectId,
           fileName: `${projectId}-odb`,
           platedHoles,
@@ -1305,6 +1408,7 @@ function registerExportTools(
     },
     inputSchema: z.object({
       projectId: z.string().trim().min(1),
+      ...EXPORT_PIN_CONTROLS,
       kind: z.enum(DESIGN_FILE_KIND_IDS),
       filePath: z
         .string()
@@ -1380,7 +1484,9 @@ function registerExportTools(
       const target = resolveDesignFileDelivery(ctx, delivery, filePath);
       if ('error' in target) return failure(target.error);
       try {
-        const result = await ctx.bridge.call(
+        const result = await pinnedExportCall(
+          ctx,
+          params,
           'export.designFile',
           {
             projectId,

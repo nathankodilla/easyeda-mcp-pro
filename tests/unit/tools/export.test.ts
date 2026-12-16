@@ -1045,4 +1045,96 @@ describe('Export Tools', () => {
       ).toBe(false);
     });
   });
+
+  describe('pinned focus-dependent exports (codex-r7 #8)', () => {
+    const ipcText =
+      'C  IPC-D-356A netlist\nP  JOB   proj-123\n317GND     U1 -1 PA0300D0  PA X+001000Y+002000X0600Y0600R000 S0\n999\n';
+    const b64 = (data: string | Buffer) => Buffer.from(data).toString('base64');
+    // tool, extra input, bridge method, valid payload, pin key
+    const cases = [
+      ['easyeda_export_gerbers', {}, 'board.exportGerbers', b64('gerber zip'), 'expectedPcbUuid'],
+      ['easyeda_export_pick_place', {}, 'export.pickPlace', b64('ref,x\nR1,1'), 'expectedPcbUuid'],
+      ['easyeda_export_pdf', { scope: 'board' }, 'export.pdf', b64('%PDF-1.4'), 'expectedPcbUuid'],
+      [
+        'easyeda_export_pdf',
+        { scope: 'schematic' },
+        'export.pdf',
+        b64('%PDF-1.4'),
+        'expectedSchematicPageUuid',
+      ],
+      ['easyeda_export_netlist', {}, 'export.netlist', b64('netlist'), 'expectedSchematicPageUuid'],
+      ['easyeda_export_3d', {}, 'board.export3d', b64('step model'), 'expectedPcbUuid'],
+      ['easyeda_export_odb', {}, 'export.odb', VALID_TGZ.toString('base64'), 'expectedPcbUuid'],
+      [
+        'easyeda_export_design_file',
+        { kind: 'ipc_d356' },
+        'export.designFile',
+        b64(ipcText),
+        'expectedPcbUuid',
+      ],
+    ] as const;
+    const run = (name: string, input: Record<string, unknown>) => {
+      const tool = registry.get(name)!;
+      return tool.handler(context, tool.inputSchema.parse({ projectId: 'proj-123', ...input }));
+    };
+    const evidence = (uuid: string, documentType: string, projectUuid = 'proj-123') => ({
+      uuid,
+      name: 'Doc A',
+      documentType,
+      projectUuid,
+    });
+    const artifacts = () => fs.readdirSync(tmpArtifactDir);
+
+    it.each(cases)(
+      '%s %o refuses missing or wrong target evidence and writes nothing',
+      async (name, extra, method, base64, key) => {
+        const type = key === 'expectedPcbUuid' ? 'pcb' : 'schematic';
+        const input = { ...extra, [key]: 'doc-a' };
+        for (const targetDocument of [
+          undefined,
+          evidence('doc-b', type),
+          evidence('doc-a', type === 'pcb' ? 'schematic' : 'pcb'),
+          evidence('doc-a', type, 'other-project'),
+          { ...evidence('doc-a', type), name: ' ' },
+        ]) {
+          bridgeCall.mockResolvedValueOnce({ base64, fileName: 'x.bin', targetDocument });
+          const result = await run(name, input);
+          expect(result).toMatchObject({ exported: false });
+          expect(String(result?.error)).toContain('TARGET_DOCUMENT_EVIDENCE_MISMATCH');
+        }
+        expect(artifacts()).toEqual([]);
+        expect(bridgeCall).toHaveBeenLastCalledWith(
+          method,
+          expect.objectContaining({ [key]: 'doc-a', expectedProjectUuid: 'proj-123' }),
+          ...(name === 'easyeda_export_3d' || name === 'easyeda_export_design_file'
+            ? [expect.anything()]
+            : []),
+        );
+      },
+    );
+
+    it.each(cases)(
+      '%s %o writes only after the extension proves the pinned document',
+      async (name, extra, _method, base64, key) => {
+        const type = key === 'expectedPcbUuid' ? 'pcb' : 'schematic';
+        bridgeCall.mockResolvedValueOnce({
+          base64,
+          fileName: 'x.bin',
+          targetDocument: evidence('doc-a', type),
+        });
+        const result = await run(name, { ...extra, [key]: 'doc-a' });
+        expect(result).toMatchObject({ exported: true });
+        expect(artifacts()).toHaveLength(1);
+      },
+    );
+
+    it('refuses two pins before asking EasyEDA for anything', async () => {
+      const result = await run('easyeda_export_pdf', {
+        expectedPcbUuid: 'doc-a',
+        expectedSchematicPageUuid: 'doc-b',
+      });
+      expect(result).toMatchObject({ exported: false });
+      expect(bridgeCall).not.toHaveBeenCalled();
+    });
+  });
 });

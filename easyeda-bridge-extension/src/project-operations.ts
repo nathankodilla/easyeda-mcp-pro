@@ -543,16 +543,49 @@ export function createProjectOperations({
     return schematicId ? { pcbId, schematicId } : { pcbId, status: 'pcb_has_no_schematic' };
   }
 
+  // The pinned PCB (expectedPcbUuid/expectedProjectUuid) or why the request cannot name one.
+  function importPin(
+    params: Record<string, unknown>,
+    projectId: string,
+  ): { pcbId?: string; status?: string } {
+    const { expectedPcbUuid, expectedProjectUuid } = params;
+    if (expectedProjectUuid !== undefined && id(expectedProjectUuid) !== projectId)
+      return { status: 'target_project_mismatch' };
+    if (expectedPcbUuid === undefined) return {};
+    const pcbId = id(expectedPcbUuid);
+    return pcbId ? { pcbId } : { status: 'invalid_expected_pcb' };
+  }
+
+  // The focused tab is still the resolved PCB of the project (no await may follow before import).
+  async function stillFocused(projectId: string, pcbId: string): Promise<boolean> {
+    const focused = await focusedDocument().catch(() => undefined);
+    return (
+      id(focused?.uuid) === pcbId &&
+      focused?.documentType === 3 &&
+      id(focused?.parentProjectUuid) === projectId
+    );
+  }
+
   // Schematic -> PCB update without the confirmation dialog. SCH_Document.importChanges imports
   // in the other direction (PCB -> schematic). PCB_Document.importChanges(schematicUuid, true)
   // skips the dialog and waits for the import (live-verified on EasyEDA Pro 4.1.105).
+  // importChanges acts on the focused PCB, so the PCB resolved here must be the pinned one and
+  // focus is read again immediately before the native call: a focus change after the
+  // dispatcher guard (or during the project read) is refused before anything is imported.
   async function importSchematicToPcb(params: Record<string, unknown>): Promise<unknown> {
     const projectId = id(params.projectId);
     if (!projectId) return { success: false, status: 'invalid_project_id' };
     if (params.confirmWrite !== true)
       return { success: false, status: 'confirm_write_required', projectId };
+    const pin = importPin(params, projectId);
+    if (pin.status) return { success: false, status: pin.status, projectId };
     const { pcbId, schematicId, status } = await focusedPcbWithSchematic(projectId);
-    if (!schematicId) return { success: false, status, projectId, ...(pcbId ? { pcbId } : {}) };
+    if (pcbId && pin.pcbId && pcbId !== pin.pcbId)
+      return { success: false, status: 'target_document_changed', projectId };
+    if (!schematicId || !pcbId)
+      return { success: false, status, projectId, ...(pcbId ? { pcbId } : {}) };
+    if (!(await stillFocused(projectId, pcbId)))
+      return { success: false, status: 'target_document_changed', projectId, pcbId };
     const imported = await native('pcb_Document.importChanges', schematicId, true);
     return {
       success: imported === true,

@@ -313,6 +313,8 @@ describe('pcb.addPour verification and rollback', () => {
       pourAbsent: true,
       baselineIntact: true,
       layerCopperMatchesBaseline: true,
+      copperMatchesBaseline: true,
+      sourceCopperAbsent: true,
     });
   });
 
@@ -1432,6 +1434,43 @@ describe('copper evidence identity (review r6 #12-#14)', () => {
       expect(result.outcome).not.toBe('created_filled');
       expect(result.rebuild[0]).toMatchObject({ matched: false, evidence: 'wrong-layer' });
     });
+
+    it.each([true, false])(
+      'wrong-layer copper left after compensation is never a verified rollback (group %s)',
+      async (commandGroup) => {
+        const latch = createCopperWriteLatch();
+        const world = makeWorld({ latch, commandGroup });
+        mocked(world.pour.rebuildCopperRegions).mockImplementationOnce(async () => {
+          const wrong = pouredFake('f-p-new1', 'p-new1', 2);
+          world.setPoured([...world.getPoured(), wrong]);
+          return [wrong];
+        });
+        // The native group rollback (or exact-id delete) removes the pour but not the copper
+        // rebuilt on layer 2: the requested layer 1 reads back exactly as the baseline.
+        const removePourOnly = async (ids: string[]) => {
+          ids.forEach((id) => world.pours.delete(id));
+          return true;
+        };
+        if (commandGroup) {
+          mocked(world.document.rollbackCommandGroup).mockImplementationOnce(async () =>
+            removePourOnly(['p-new1']),
+          );
+        }
+        mocked(world.pour.delete).mockImplementationOnce(removePourOnly);
+        const result = (await world.operations.addPour(PARAMS)) as PourResult;
+        expect(world.pours.has('p-new1')).toBe(false);
+        expect(result.rollbackReadBack).toMatchObject({
+          pourAbsent: true,
+          baselineIntact: true,
+          layerCopperMatchesBaseline: true,
+          copperMatchesBaseline: false,
+          sourceCopperAbsent: false,
+        });
+        expect(result.rollback).toBe('partial');
+        expect(result.outcome).toBe('unknown');
+        expect(latch.requiresReconciliation).toBe(true);
+      },
+    );
 
     it('copper that moved layers with the same id and geometry is a change', async () => {
       const world = makeWorld();

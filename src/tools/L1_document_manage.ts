@@ -997,25 +997,109 @@ function sameMembers(left: readonly string[] | undefined, right: readonly string
 }
 
 /** Fields the counterpart and parent relationships are discovered from (d.ts IDMT_*Item). */
-const RELATION_FIELDS = ['name', 'parentBoardName', 'parentSchematicUuid'] as const;
+const RELATION_FIELDS = [
+  'itemType',
+  'name',
+  'parentProjectUuid',
+  'parentBoardName',
+  'parentSchematicUuid',
+] as const;
 
-function sameRelations(before: Rec, now: Rec): boolean {
-  return RELATION_FIELDS.every((key) => (before[key] ?? null) === (now[key] ?? null));
+/** An observed relationship value: an absent optional field is null; an `ERROR: ...`,
+ * truncated, blank or structured value is unobservable (undefined), never "unchanged". */
+function observedField(value: unknown): string | null | undefined {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'number' || typeof value === 'boolean') return JSON.stringify(value);
+  return observedId(value);
 }
 
-/** The row is still listed with the same relationship fields and exactly the same protected
- * children (pages, module symbol, board members). */
+type Relation = [role: string, id: string, fields: Array<string | null>];
+
+/** One typed identity with its relationship fields; a page must name its parent schematic. */
+function relationOf(role: string, item: unknown, idKey = 'uuid'): Relation | undefined {
+  if (!isRec(item)) return undefined;
+  const id = observedId(item[idKey]);
+  const fields = RELATION_FIELDS.map((key) => observedField(item[key]));
+  if (id === undefined || fields.some((field) => field === undefined)) return undefined;
+  if (role === 'page' && fields[RELATION_FIELDS.indexOf('parentSchematicUuid')] === null)
+    return undefined;
+  return [role, id, fields as Array<string | null>];
+}
+
+function joinRelations(...parts: Array<Relation[] | undefined>): Relation[] | undefined {
+  return parts.every((part) => part !== undefined) ? parts.flat() : undefined;
+}
+
+/** An absent optional child contributes nothing; a present one must be readable. */
+function optionalChild(item: Rec, key: string, read: (child: unknown) => Relation[] | undefined) {
+  const child = item[key];
+  return child === undefined || child === null ? [] : read(child);
+}
+
+function one(role: string, item: unknown): Relation[] | undefined {
+  const relation = relationOf(role, item);
+  return relation && [relation];
+}
+
+/** A schematic, every page with its parent schematic, and its reuse-module symbol. */
+function schematicRelations(item: unknown): Relation[] | undefined {
+  if (!isRec(item) || !Array.isArray(item.page)) return undefined;
+  return joinRelations(
+    one('schematic', item),
+    ...item.page.map((page) => one('page', page)),
+    optionalChild(item, 'cbbSymbol', (symbol) => one('cbbSymbol', symbol)),
+  );
+}
+
+/** Typed child identities and parent relationships of one listed row, recursively. */
+const RELATIONS: Record<Kind, (item: Rec) => Relation[] | undefined> = {
+  schematic: schematicRelations,
+  schematic_page: (item) => one('page', item),
+  pcb: (item) => one('pcb', item),
+  // Board members keep their roles: a PCB and schematic swapping places is a change.
+  board: (item) => {
+    const board = relationOf('board', item, 'name');
+    return joinRelations(
+      board && [board],
+      optionalChild(item, 'pcb', (pcb) => one('pcb', pcb)),
+      optionalChild(item, 'schematic', schematicRelations),
+    );
+  },
+};
+
+/** Readable, with unique typed identities, and exactly the same relations on both sides. */
+function sameRelationTree(kind: Kind, before: Rec, now: Rec): boolean {
+  const keys = (row: Rec) => {
+    const relations = RELATIONS[kind](row);
+    if (!relations) return undefined;
+    const ids = relations.map(([role, id]) => JSON.stringify([role, id]));
+    return new Set(ids).size === ids.length ? relations.map((r) => JSON.stringify(r)) : undefined;
+  };
+  return sameMembers(keys(before), keys(now));
+}
+
+/** The row is still listed with the same relationship fields and exactly the same typed
+ * children and their parent relationships (pages, module symbol, board members). */
 function rowPreserved(kind: Kind, before: Rec, after: readonly Rec[] | undefined): boolean {
   const spec = KIND_SPECS[kind];
   const id = spec.idOf(before);
   const now = id === undefined ? undefined : findById(kind, after, id);
-  if (now === undefined || !sameRelations(before, now)) return false;
-  return sameMembers(spec.protectedIds(before), spec.protectedIds(now));
+  return now !== undefined && sameRelationTree(kind, before, now);
+}
+
+/** The counterpart rows that may be linked to the target now, recomputed from the post-delete
+ * listing; undefined when a row cannot be ruled out (missing relationship fields). */
+function linkedNow(target: Rec, rows: readonly Rec[]): Rec[] | undefined {
+  return rows.every(relationFieldsValid)
+    ? rows.filter((row) => mayBeLinked(target, row))
+    : undefined;
 }
 
 /**
- * Every affected inventory equals its pre-delete state: the target with its children and
- * every possibly linked counterpart. Unreadable or unresolved evidence is never preservation.
+ * Every affected inventory equals its pre-delete state: the target with its children, and the
+ * possibly linked counterpart set recomputed after the delete equals the pre-delete set in both
+ * directions with every member unchanged. Unreadable or unresolved evidence is never
+ * preservation.
  */
 function deletionPreserved(c: Context, obs: Observation): boolean | null {
   if (obs.items === undefined || !c.deletion) return null;
@@ -1023,7 +1107,11 @@ function deletionPreserved(c: Context, obs: Observation): boolean | null {
   const other = c.deletion.counterpartKind;
   if (other === undefined) return true;
   if (obs.linked === undefined) return null;
-  return c.deletion.linked.every((row) => rowPreserved(other, row, obs.linked));
+  const now = linkedNow(c.target, obs.linked);
+  if (now === undefined) return null;
+  const idsOf = (rows: readonly Rec[]) => rows.map((row) => KIND_SPECS[other].idOf(row) ?? '');
+  if (!sameMembers(idsOf(c.deletion.linked), idsOf(now))) return false;
+  return c.deletion.linked.every((row) => rowPreserved(other, row, now));
 }
 
 function deleteVerdict(c: Context, attempt: Attempt, obs: Observation): Verdict {

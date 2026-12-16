@@ -1,6 +1,6 @@
 import type { ApiRuntime, BridgeErrorFactory } from './api-runtime.js';
+import { DESIGN_FILE_SPECS } from './export-operations.js';
 import { isRecord } from './utils.js';
-import { documentIdentity } from './zone-outline-evidence.js';
 
 export interface TargetDocumentEvidence {
   uuid: string;
@@ -77,17 +77,58 @@ function parseExpectedDocument(
   return { ...document, ...(project !== undefined ? { projectUuid: project } : {}) };
 }
 
+type FocusRoute = (
+  params: Record<string, unknown>,
+) => TargetDocumentEvidence['documentType'] | 'either';
+
+const pcbRoute: FocusRoute = () => 'pcb';
+
+/** Board reads and exports whose native call acts on whatever document is focused. Each one
+ * accepts an expectation of the listed kind, is rechecked around the native call, and its
+ * result carries the verified targetDocument evidence. */
+const FOCUS_DEPENDENT_ROUTES: Readonly<Record<string, FocusRoute>> = {
+  'board.getDimensions': pcbRoute,
+  'board.getDesignRules': pcbRoute,
+  'board.getFeatures': pcbRoute,
+  'board.getStackup': pcbRoute,
+  'board.listLayers': pcbRoute,
+  'board.exportGerbers': pcbRoute,
+  'board.export3d': pcbRoute,
+  'board.preview3d': pcbRoute,
+  'export.pickPlace': pcbRoute,
+  'export.odb': pcbRoute,
+  'export.pdf': (params) => (params.what === 'schematic' ? 'schematic' : 'pcb'),
+  'export.netlist': () => 'either',
+  'export.designFile': (params) => {
+    const kind = typeof params.kind === 'string' ? params.kind : '';
+    return Object.prototype.hasOwnProperty.call(DESIGN_FILE_SPECS, kind) &&
+      DESIGN_FILE_SPECS[kind].documentType === 1
+      ? 'schematic'
+      : 'pcb';
+  },
+  'pcb.exportBom': pcbRoute,
+  'pcb.exportRouteContext': pcbRoute,
+  'pcb.zonePreflight': pcbRoute,
+};
+
+function focusRoute(method: string): FocusRoute | undefined {
+  return Object.prototype.hasOwnProperty.call(FOCUS_DEPENDENT_ROUTES, method)
+    ? FOCUS_DEPENDENT_ROUTES[method]
+    : undefined;
+}
+
 function assertTargetSupportsMethod(
   method: string,
   params: Record<string, unknown>,
   expected: ExpectedDocument,
   createBridgeError: BridgeErrorFactory,
 ): void {
+  const routed = focusRoute(method)?.(params);
   const accepted =
     method === 'api.call' ||
-    method.startsWith(`${expected.documentType}.`) ||
-    (['board.getDimensions', 'board.exportGerbers', 'export.pickPlace'].includes(method) &&
-      expected.documentType === 'pcb');
+    (routed === undefined
+      ? method.startsWith(`${expected.documentType}.`)
+      : routed === 'either' || routed === expected.documentType);
   if (!accepted) {
     throw createBridgeError(
       'INVALID_PARAMS',
@@ -277,24 +318,46 @@ export function withTargetDocumentEvidence(
     : value;
 }
 
-const GUARDED_PCB_INSPECTIONS = new Set([
-  'pcb.zonePreflight',
-  'board.getDimensions',
-  'pcb.exportBom',
-  'board.exportGerbers',
-  'export.pickPlace',
-]);
+/** Private project+document+type key of the focused PCB or schematic page, or undefined. */
+async function focusIdentity(
+  readFirstPath: ApiRuntime['readFirstPath'],
+): Promise<string | undefined> {
+  const project = readFirstPath<Record<string, unknown>>(['DMT_Project', 'dmt_Project']);
+  const selection = readFirstPath<Record<string, unknown>>([
+    'DMT_SelectControl',
+    'dmt_SelectControl',
+  ]);
+  if (
+    typeof project?.getCurrentProjectInfo !== 'function' ||
+    typeof selection?.getCurrentDocumentInfo !== 'function'
+  )
+    return undefined;
+  const p = (await project.getCurrentProjectInfo()) as { uuid?: unknown } | undefined;
+  const d = (await selection.getCurrentDocumentInfo()) as Record<string, unknown> | undefined;
+  if (
+    typeof p?.uuid !== 'string' ||
+    !p.uuid ||
+    typeof d?.uuid !== 'string' ||
+    !d.uuid ||
+    (d.documentType !== 1 && d.documentType !== 3) ||
+    d.parentProjectUuid !== p.uuid
+  )
+    return undefined;
+  return JSON.stringify([p.uuid, d.uuid, d.documentType]);
+}
 
 function matchesTargetIdentity(identity: string, target: TargetDocumentEvidence): boolean {
-  const [project, pcb] = JSON.parse(identity) as [string, string];
+  const [project, uuid, type] = JSON.parse(identity) as [string, string, number];
   return (
-    pcb === target.uuid && (target.projectUuid === undefined || project === target.projectUuid)
+    uuid === target.uuid &&
+    type === (target.documentType === 'pcb' ? 3 : 1) &&
+    (target.projectUuid === undefined || project === target.projectUuid)
   );
 }
 
-/** Recheck the same private project+PCB key after awaiting a native PCB read-only
- * inspection. This is focus continuity evidence, never a saved PCB revision. */
-export async function withGuardedPcbInspection<T>(
+/** Recheck the same private project+document key after awaiting a focus-dependent native
+ * board read or export. This is focus continuity evidence, never a saved revision. */
+export async function withGuardedFocusInspection<T>(
   method: string,
   params: Record<string, unknown>,
   target: TargetDocumentEvidence | undefined,
@@ -302,17 +365,17 @@ export async function withGuardedPcbInspection<T>(
   createBridgeError: BridgeErrorFactory,
   inspect: () => Promise<T>,
 ): Promise<T> {
-  if (!GUARDED_PCB_INSPECTIONS.has(method) || !target) return inspect();
+  if (!focusRoute(method) || !target) return inspect();
   const failedFocus = () =>
     createBridgeError(
       'TARGET_CONTEXT_CHANGED',
-      'The focused PCB/project changed or could not be verified during inspection.',
-      'Focus the intended PCB and repeat the read-only preview. No write attempted.',
+      'The focused document/project changed or could not be verified during inspection.',
+      'Focus the intended document and repeat the read-only call. No write attempted.',
     );
-  const before = await documentIdentity(readFirstPath).catch(() => undefined);
+  const before = await focusIdentity(readFirstPath).catch(() => undefined);
   if (!before || !matchesTargetIdentity(before, target)) throw failedFocus();
   const response = await inspect();
-  const after = await documentIdentity(readFirstPath).catch(() => undefined);
+  const after = await focusIdentity(readFirstPath).catch(() => undefined);
   if (!after || before !== after) throw failedFocus();
   let verified: TargetDocumentEvidence | undefined;
   try {
