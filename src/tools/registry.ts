@@ -16,6 +16,19 @@ import { requiredScopeForRisk, type RemoteIdentity } from '../remote/scope.js';
 import { type RemoteRiskLevel } from '../remote/protocol.js';
 import { type RemoteGatewayToolResult } from '../remote/gateway.js';
 import { remoteCommandGroupScope, runInCommandGroupScope } from './pcb-command-group.js';
+import {
+  DOCUMENT_SWITCH_RESULT,
+  DOCUMENT_TARGET_RESULT,
+  TARGET_CONTROL_SHAPE,
+  documentSwitchReportFor,
+  executeGuardedHandler,
+  executeTargeted,
+  isTargetDocumentSwitchError,
+  targetDocumentUuidOf,
+  withoutTargetControls,
+} from './document-targeting.js';
+import { documentDomainForTool, focusLockModeFor } from './document-scope.js';
+import { isDocumentFocusBusyError, withDocumentFocusLock } from './document-focus-lock.js';
 
 // ── Structured error codes ────────────────────────────────────────────────
 
@@ -28,6 +41,8 @@ export const ErrorCodes = {
   TOOL_OUTPUT_INVALID: 'ERR_TOOL_OUTPUT_INVALID',
   FORBIDDEN_SCOPE: 'ERR_FORBIDDEN_SCOPE',
   REMOTE_RELAY: 'ERR_REMOTE_RELAY',
+  TARGET_DOCUMENT_SWITCH_FAILED: 'ERR_TARGET_DOCUMENT_SWITCH_FAILED',
+  DOCUMENT_FOCUS_BUSY: 'ERR_DOCUMENT_FOCUS_BUSY',
 } as const;
 
 export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes];
@@ -56,35 +71,6 @@ const DOCUMENT_TARGET_CONTROLS = {
     ),
 };
 
-const DOCUMENT_TARGET_RESULT = z.object({
-  uuid: z.string(),
-  name: z.string(),
-  documentType: z.enum(['pcb', 'schematic']),
-  projectUuid: z.string().trim().min(1).optional(),
-});
-
-/** Guarded native evidence must never identify a different document than the caller selected. */
-function verifiedTargetDocumentEvidence(
-  value: unknown,
-  expectedPcbUuid: unknown,
-  expectedSchematicPageUuid: unknown,
-  expectedProjectUuid: unknown,
-) {
-  const parsed = DOCUMENT_TARGET_RESULT.safeParse(value);
-  const expectedType = expectedPcbUuid !== undefined ? 'pcb' : 'schematic';
-  const expectedUuid = expectedPcbUuid ?? expectedSchematicPageUuid;
-  if (
-    !parsed.success ||
-    parsed.data.uuid !== expectedUuid ||
-    parsed.data.documentType !== expectedType ||
-    (expectedProjectUuid !== undefined && parsed.data.projectUuid !== expectedProjectUuid) ||
-    !parsed.data.name.trim()
-  ) {
-    throw new Error('TARGET_DOCUMENT_EVIDENCE_MISMATCH: selected document could not be verified.');
-  }
-  return parsed.data;
-}
-
 function isDocumentWriteTool(tool: ToolDefinition): boolean {
   return (
     tool.confirmWrite &&
@@ -92,6 +78,44 @@ function isDocumentWriteTool(tool: ToolDefinition): boolean {
       tool.name.startsWith('easyeda_schematic_') ||
       tool.name === 'easyeda_api_call')
   );
+}
+
+/**
+ * Registry-owned document controls: document write tools get expectedPcbUuid /
+ * expectedSchematicPageUuid and verified targetDocument evidence; every document-scoped
+ * tool (document-scope.ts) gets targetDocumentUuid/restoreFocus and a documentSwitch report.
+ */
+function withDocumentControls(tool: ToolDefinition): ToolDefinition {
+  const guarded = isDocumentWriteTool(tool);
+  const scoped = documentDomainForTool(tool) !== undefined;
+  const input = tool.inputSchema;
+  const output = tool.outputSchema;
+  if ((!guarded && !scoped) || !(input instanceof z.ZodObject)) return tool;
+  const outputSchema =
+    output instanceof z.ZodObject
+      ? output.safeExtend({
+          ...(guarded || !('targetDocument' in output.shape)
+            ? { targetDocument: DOCUMENT_TARGET_RESULT.optional() }
+            : {}),
+          ...(scoped ? { documentSwitch: DOCUMENT_SWITCH_RESULT.optional() } : {}),
+        })
+      : output;
+  return {
+    ...tool,
+    inputSchema: input.safeExtend({
+      ...(guarded
+        ? {
+            expectedPcbUuid:
+              input.shape.expectedPcbUuid ?? DOCUMENT_TARGET_CONTROLS.expectedPcbUuid,
+            expectedSchematicPageUuid:
+              input.shape.expectedSchematicPageUuid ??
+              DOCUMENT_TARGET_CONTROLS.expectedSchematicPageUuid,
+          }
+        : {}),
+      ...(scoped ? TARGET_CONTROL_SHAPE : {}),
+    }),
+    outputSchema,
+  };
 }
 
 const READ_ALL_SCOPE = 'easyeda:read';
@@ -193,6 +217,9 @@ const NAMED_TOOL_SCOPES: Readonly<Record<string, string[]>> = {
   easyeda_api_read: ['api:read'],
   easyeda_api_inventory: ['api:read'],
   easyeda_component_probe: ['api:read'],
+  // Runs read-only document tools on several pages/PCBs; each inner tool's own scope is
+  // checked again per call.
+  easyeda_read_across_documents: ['pcb:read', 'schematic:read'],
 };
 
 function specialToolScopes(tool: ToolDefinition): string[] | undefined {
@@ -664,6 +691,16 @@ function assertNoTerminalRelayFailure(prepared: PreparedToolContext): void {
   if (failure) throw failure;
 }
 
+/** Targeted calls switch focus (caller holds the exclusive lock); others run guarded in place. */
+function runToolHandler(context: ToolContext, tool: ToolDefinition, parsed: unknown) {
+  if (targetDocumentUuidOf(parsed) !== undefined && documentDomainForTool(tool) !== undefined) {
+    return executeTargeted(context, tool, parsed, {
+      restoreFocus: rawRecord(parsed).restoreFocus !== false,
+    });
+  }
+  return executeGuardedHandler(context, tool, withoutTargetControls(parsed));
+}
+
 async function executeToolWithMetrics(
   context: ToolContext,
   tool: ToolDefinition,
@@ -675,72 +712,16 @@ async function executeToolWithMetrics(
   let prepared: PreparedToolContext | undefined;
   try {
     prepared = await contextForRemoteRelay(context, tool, raw, extra, parsed);
-    const controls = rawRecord(parsed);
-    const expectedPcbUuid = controls.expectedPcbUuid;
-    const expectedSchematicPageUuid = controls.expectedSchematicPageUuid;
-    const expectedProjectUuid = controls.expectedProjectUuid;
-    const bridge = prepared.context.bridge;
-    if (expectedPcbUuid !== undefined || expectedSchematicPageUuid !== undefined) {
-      const status = rawRecord(await bridge.call('system.getStatus', {}));
-      if (status.documentTargetGuard !== true) {
-        throw new Error(
-          'TARGET_DOCUMENT_GUARD_UNAVAILABLE: active extension does not support focused-document write guards; update and restart the EasyEDA extension. No write attempted.',
-        );
-      }
-      if (expectedProjectUuid !== undefined && status.documentProjectGuard !== true) {
-        throw new Error(
-          'TARGET_PROJECT_GUARD_UNAVAILABLE: active extension does not support focused-project guards; update and restart it. No write attempted.',
-        );
-      }
-    }
-    let targetDocument: unknown;
-    const wrappedContext: ToolContext =
-      expectedPcbUuid !== undefined || expectedSchematicPageUuid !== undefined
-        ? {
-            ...prepared.context,
-            bridge: {
-              ...prepared.context.bridge,
-              call: async <TParams, TResult>(
-                method: string,
-                params?: TParams,
-                opts?: { timeoutMs?: number; traceparent?: string },
-              ): Promise<TResult> => {
-                const bridgeParams = rawRecord(params);
-                const pcbMatches = method.startsWith('pcb.') || method === 'api.call';
-                const schematicMatches = method.startsWith('schematic.') || method === 'api.call';
-                const result = await bridge.call<Record<string, unknown>, TResult>(
-                  method,
-                  {
-                    ...bridgeParams,
-                    ...(pcbMatches && expectedPcbUuid !== undefined ? { expectedPcbUuid } : {}),
-                    ...(expectedProjectUuid !== undefined ? { expectedProjectUuid } : {}),
-                    ...(schematicMatches && expectedSchematicPageUuid !== undefined
-                      ? { expectedSchematicPageUuid }
-                      : {}),
-                  },
-                  opts,
-                );
-                if (result && typeof result === 'object' && 'targetDocument' in result) {
-                  targetDocument = verifiedTargetDocumentEvidence(
-                    result.targetDocument,
-                    expectedPcbUuid,
-                    expectedSchematicPageUuid,
-                    expectedProjectUuid,
-                  );
-                }
-                return result;
-              },
-            },
-          }
-        : prepared.context;
-    const result = await runInCommandGroupScope(prepared.commandGroupScope, () =>
-      tool.handler(wrappedContext, parsed),
-    );
+    const ready = prepared;
+    const run = () =>
+      runInCommandGroupScope(ready.commandGroupScope, () =>
+        runToolHandler(ready.context, tool, parsed),
+      );
+    const lockMode = focusLockModeFor(tool, targetDocumentUuidOf(parsed) !== undefined);
+    const resultWithTarget = lockMode
+      ? await withDocumentFocusLock(ready.commandGroupScope ?? 'local', lockMode, run)
+      : await run();
     assertNoTerminalRelayFailure(prepared);
-    const resultWithTarget =
-      targetDocument && result && typeof result === 'object' && !Array.isArray(result)
-        ? { ...result, targetDocument }
-        : result;
     getGlobalMetricsCollector().recordTimed({
       category: categoryForTool(tool),
       name: tool.name,
@@ -810,6 +791,30 @@ function hostedOAuthMetadataUrl(context: ToolContext): string | undefined {
   }
 }
 
+/** Target switch and focus-lock refusals: nothing was attempted. */
+function documentFocusFailureResponse(tool: ToolDefinition, err: unknown) {
+  if (isDocumentFocusBusyError(err)) {
+    return structuredErrorResponse({
+      errorCode: ErrorCodes.DOCUMENT_FOCUS_BUSY,
+      message: err.message,
+      details: { toolName: tool.name, writeOutcome: 'not_attempted', lockMode: err.mode },
+    });
+  }
+  if (!isTargetDocumentSwitchError(err)) return undefined;
+  const documentSwitch = documentSwitchReportFor(err);
+  return structuredErrorResponse({
+    errorCode: ErrorCodes.TARGET_DOCUMENT_SWITCH_FAILED,
+    message: err.message,
+    details: {
+      toolName: tool.name,
+      code: err.code,
+      reason: err.reason,
+      writeOutcome: err.writeOutcome,
+      ...(documentSwitch ? { documentSwitch } : {}),
+    },
+  });
+}
+
 function toolFailureResponse(tool: ToolDefinition, context: ToolContext, err: unknown) {
   if (err instanceof ZodError) {
     return structuredErrorResponse({
@@ -848,15 +853,19 @@ function toolFailureResponse(tool: ToolDefinition, context: ToolContext, err: un
     };
   }
 
+  const focusError = documentFocusFailureResponse(tool, err);
+  if (focusError) return focusError;
+
   const msg = err instanceof Error ? err.message : String(err);
   if (msg.includes('Bridge not connected') || msg.includes('Bridge disconnected')) {
     return bridgeDisconnectedResponse(context.config.bridgeHost, String(context.config.bridgePort));
   }
 
+  const documentSwitch = documentSwitchReportFor(err);
   return structuredErrorResponse({
     errorCode: ErrorCodes.TOOL_EXECUTION,
     message: `Tool "${tool.name}" failed: ${msg}`,
-    details: { toolName: tool.name },
+    details: { toolName: tool.name, ...(documentSwitch ? { documentSwitch } : {}) },
   });
 }
 
@@ -922,30 +931,7 @@ export class ToolRegistry {
     if (this.tools.has(definition.name)) {
       throw new Error(`Tool "${definition.name}" is already registered.`);
     }
-    const normalized = definition as unknown as ToolDefinition;
-    const guarded =
-      isDocumentWriteTool(normalized) && normalized.inputSchema instanceof z.ZodObject;
-    const inputSchema = normalized.inputSchema;
-    const outputSchema = normalized.outputSchema;
-    this.tools.set(
-      definition.name,
-      guarded && inputSchema instanceof z.ZodObject
-        ? {
-            ...normalized,
-            inputSchema: inputSchema.safeExtend({
-              expectedPcbUuid:
-                inputSchema.shape.expectedPcbUuid ?? DOCUMENT_TARGET_CONTROLS.expectedPcbUuid,
-              expectedSchematicPageUuid:
-                inputSchema.shape.expectedSchematicPageUuid ??
-                DOCUMENT_TARGET_CONTROLS.expectedSchematicPageUuid,
-            }),
-            outputSchema:
-              outputSchema instanceof z.ZodObject
-                ? outputSchema.safeExtend({ targetDocument: DOCUMENT_TARGET_RESULT.optional() })
-                : outputSchema,
-          }
-        : normalized,
-    );
+    this.tools.set(definition.name, withDocumentControls(definition as unknown as ToolDefinition));
   }
 
   get(name: string): ToolDefinition | undefined {

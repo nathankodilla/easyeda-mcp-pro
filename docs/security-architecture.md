@@ -115,9 +115,9 @@ Tools are organized into hierarchical profiles: `core` < `pro` < `full` < `dev` 
 | -------------- | ---------------: |
 | `core`         |               84 |
 | `pro`          |              119 |
-| `full`         |              193 |
-| `dev`          |              198 |
-| `experimental` |              200 |
+| `full`         |              194 |
+| `dev`          |              199 |
+| `experimental` |              201 |
 
 <!-- capability-counts:end -->
 
@@ -195,13 +195,28 @@ bound human approval before relay dispatch.
 
 All tools return structured errors with machine-readable codes:
 
-| Code                         | Meaning                                          |
-| :--------------------------- | :----------------------------------------------- |
-| `ERR_CONFIRM_WRITE_REQUIRED` | Mutation tool called without `confirmWrite=true` |
-| `ERR_BRIDGE_DISCONNECTED`    | Bridge connection is not available               |
-| `ERR_TOOL_EXECUTION`         | Handler threw an unexpected error                |
-| `ERR_TOOL_NOT_FOUND`         | Tool name does not match a registered tool       |
-| `ERR_INVALID_INPUT`          | Zod schema validation failed on input parameters |
+| Code                                | Meaning                                                               |
+| :---------------------------------- | :-------------------------------------------------------------------- |
+| `ERR_CONFIRM_WRITE_REQUIRED`        | Mutation tool called without `confirmWrite=true`                      |
+| `ERR_BRIDGE_DISCONNECTED`           | Bridge connection is not available                                    |
+| `ERR_TOOL_EXECUTION`                | Handler threw an unexpected error                                     |
+| `ERR_TOOL_NOT_FOUND`                | Tool name does not match a registered tool                            |
+| `ERR_INVALID_INPUT`                 | Zod schema validation failed on input parameters                      |
+| `ERR_TARGET_DOCUMENT_SWITCH_FAILED` | `targetDocumentUuid` could not be validated or focused; nothing ran   |
+| `ERR_DOCUMENT_FOCUS_BUSY`           | The per-session document-focus lock was not free in time; nothing ran |
+
+### 3.3.1 Document targeting and the focus lock
+
+Document-scoped tools (classified explicitly in `src/tools/document-scope.ts`) accept
+`targetDocumentUuid`. The registry validates that the UUID is a schematic page or PCB of the open
+project and matches the tool's domain, opens and activates its tab, waits for it to load, and
+re-reads the focus before the tool runs. The tool then runs with the existing
+`expectedPcbUuid`/`expectedSchematicPageUuid` guard pinned to the target, so a focus change refuses
+each guarded call in the extension. The previous tab is re-activated afterwards (reported in
+`documentSwitch`); tabs are never closed. A temporary focus switch does not change the tool's
+risk: a read-only tool stays `read`, and remote approval of a write binds the input hash, which
+includes the target. A per-bridge-session readers/writer lock keeps untargeted document calls
+(shared) from running while a targeted call or a focus-changing tool (exclusive) holds the focus.
 
 ### 3.4 Tool Registration Uniqueness
 
