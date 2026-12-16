@@ -9,12 +9,20 @@ import { AsyncLocalStorage } from 'node:async_hooks';
  * Waiters are served in FIFO order (a queued writer blocks later readers), each with a
  * bounded wait. A call nested inside a holder (same async context, same scope) reuses the
  * held lock instead of deadlocking on itself.
+ *
+ * Focus epoch: when a targeted switch cannot restore AND confirm the previous focus (restore
+ * failed, or was suppressed after a timeout), the scope is marked unconfirmed and its epoch
+ * advances. A shared (implicit-target) call then refuses with FOCUS_RESTORE_FAILED while the
+ * scope is unconfirmed, or when it was queued under an older epoch, instead of running on
+ * whichever document happens to be focused. Calls with an explicit target (targeted calls,
+ * expectedPcbUuid / expectedSchematicPageUuid, exclusive focus-changing tools) still run, and
+ * a call that confirms focus clears the state (advancing the epoch again).
  */
 
 export type FocusLockMode = 'shared' | 'exclusive';
 
 export class DocumentFocusBusyError extends Error {
-  readonly code = 'DOCUMENT_FOCUS_BUSY';
+  readonly code: 'DOCUMENT_FOCUS_BUSY' | 'FOCUS_RESTORE_FAILED' = 'DOCUMENT_FOCUS_BUSY';
 
   constructor(
     readonly mode: FocusLockMode,
@@ -30,6 +38,20 @@ export class DocumentFocusBusyError extends Error {
 
 export function isDocumentFocusBusyError(err: unknown): err is DocumentFocusBusyError {
   return err instanceof DocumentFocusBusyError;
+}
+
+/** Implicit-target call refused because editor focus is unconfirmed: nothing was attempted. */
+export class DocumentFocusUnconfirmedError extends DocumentFocusBusyError {
+  override readonly code = 'FOCUS_RESTORE_FAILED';
+
+  constructor(
+    mode: FocusLockMode,
+    readonly reason: string,
+  ) {
+    super(mode, 0, reason);
+    this.message = `FOCUS_RESTORE_FAILED: ${reason} This call has no explicit target document, so it was refused instead of running on whichever document is focused. Nothing was attempted; pass targetDocumentUuid (or expectedPcbUuid / expectedSchematicPageUuid) to confirm focus, then retry.`;
+    this.name = 'DocumentFocusUnconfirmedError';
+  }
 }
 
 interface Waiter {
@@ -68,7 +90,33 @@ class FocusLock {
 }
 
 const locks = new Map<string, FocusLock>();
-const held = new AsyncLocalStorage<{ scope: string; mode: FocusLockMode }>();
+
+interface FocusState {
+  epoch: number;
+  /** Why focus is unconfirmed; undefined once a call confirmed it again. */
+  unconfirmed?: string;
+}
+
+/** Per-scope focus epoch; kept while unconfirmed even when the lock itself is idle. */
+const focusStates = new Map<string, FocusState>();
+
+interface Hold {
+  scope: string;
+  mode: FocusLockMode;
+  /** Focus epoch of the scope when this call asked for the lock. */
+  epoch: number;
+}
+
+const held = new AsyncLocalStorage<Hold>();
+
+function focusEpoch(scope: string): number {
+  return focusStates.get(scope)?.epoch ?? 0;
+}
+
+function dropIdleState(scope: string): void {
+  if (locks.has(scope)) return;
+  if (focusStates.get(scope)?.unconfirmed === undefined) focusStates.delete(scope);
+}
 
 let lockTimeoutMs = 60_000;
 
@@ -97,6 +145,7 @@ function acquire(scope: string, mode: FocusLockMode): Promise<() => void> {
       released = true;
       lock.release(mode);
       if (lock.idle()) locks.delete(scope);
+      dropIdleState(scope);
     };
     const timeoutMs = lockTimeoutMs;
     const waiter: Waiter = {
@@ -136,9 +185,10 @@ export async function withDocumentFocusLock<T>(
     }
     return fn();
   }
+  const epoch = focusEpoch(scope);
   const release = await acquire(scope, mode);
   try {
-    return await held.run({ scope, mode }, fn);
+    return await held.run({ scope, mode, epoch }, fn);
   } finally {
     release();
   }
@@ -148,4 +198,58 @@ export async function withDocumentFocusLock<T>(
 export function holdsExclusiveDocumentFocus(scope: string): boolean {
   const current = held.getStore();
   return current?.scope === scope && current.mode === 'exclusive';
+}
+
+/**
+ * Mark the held scope's focus as unconfirmed: a temporary switch could not restore and confirm
+ * the previous focus. Later implicit-target calls refuse until a call confirms focus.
+ */
+export function markDocumentFocusUnconfirmed(reason: string): void {
+  const hold = held.getStore();
+  if (hold === undefined) return;
+  const state = focusStates.get(hold.scope) ?? { epoch: 0 };
+  state.epoch += 1;
+  state.unconfirmed = reason;
+  focusStates.set(hold.scope, state);
+}
+
+/** A call explicitly confirmed the focused document: clear an unconfirmed state. */
+export function confirmDocumentFocus(): void {
+  const hold = held.getStore();
+  const state = hold === undefined ? undefined : focusStates.get(hold.scope);
+  if (hold === undefined || state?.unconfirmed === undefined) return;
+  state.unconfirmed = undefined;
+  state.epoch += 1;
+  hold.epoch = state.epoch;
+}
+
+/** Why the held scope's focus is unconfirmed, if it is. */
+export function documentFocusUnconfirmedReason(): string | undefined {
+  const hold = held.getStore();
+  return hold === undefined ? undefined : focusStates.get(hold.scope)?.unconfirmed;
+}
+
+/**
+ * Refuse an implicit-target call (shared hold, no explicit document) when focus is unconfirmed
+ * or changed state while it was queued. Exclusive holders choose their own focus.
+ */
+export function assertImplicitDocumentFocusUsable(): void {
+  const hold = held.getStore();
+  if (hold?.mode !== 'shared') return;
+  const state = focusStates.get(hold.scope);
+  if (state === undefined) return;
+  if (state.unconfirmed !== undefined) {
+    throw new DocumentFocusUnconfirmedError(hold.mode, state.unconfirmed);
+  }
+  if (state.epoch !== hold.epoch) {
+    throw new DocumentFocusUnconfirmedError(
+      hold.mode,
+      'Editor focus was lost and re-confirmed by another call while this call waited.',
+    );
+  }
+}
+
+/** Test hook: forget every focus epoch and unconfirmed state. */
+export function resetDocumentFocusStates(): void {
+  focusStates.clear();
 }

@@ -16,6 +16,8 @@ import {
   DOCUMENT_SWITCH_RESULT,
   type FocusSnapshot,
   type ProjectDocument,
+  type TimeoutTracker,
+  documentScopePermitted,
   documentSwitchReportFor,
   executeTargeted,
   isTargetDocumentSwitchError,
@@ -23,7 +25,9 @@ import {
   listProjectSchematicPages,
   readCurrentProjectUuid,
   readFocusedDocument,
-  restorePreviousFocus,
+  settleSwitchedFocus,
+  targetDomainPermitted,
+  trackTimeouts,
 } from './document-targeting.js';
 import { isDocumentFocusBusyError } from './document-focus-lock.js';
 
@@ -81,6 +85,8 @@ const outputSchema = z.object({
     previousDocumentUuid: z.string().optional(),
     restored: z.boolean(),
     restoreError: z.string().optional(),
+    /** Restoration was owed but suppressed after a timed-out native call. */
+    restoreSuppressed: z.boolean().optional(),
   }),
 });
 
@@ -132,13 +138,30 @@ function scopeDomain(scope: Input['scope']): 'pcb' | 'schematic' {
   return scope === 'all_pcbs' ? 'pcb' : 'schematic';
 }
 
-async function projectCatalog(ctx: ToolContext): Promise<ProjectDocument[]> {
+/** Document kinds the configured TOOL_SCOPES may read; others are never listed or named. */
+interface ReadableKinds {
+  pcb: boolean;
+  schematic: boolean;
+}
+
+async function readableKinds(ctx: ToolContext, input: Input): Promise<ReadableKinds> {
+  const kinds = {
+    pcb: await documentScopePermitted(ctx, 'pcb:read'),
+    schematic: await documentScopePermitted(ctx, 'schematic:read'),
+  };
+  if (input.scope !== undefined && !kinds[scopeDomain(input.scope)]) {
+    refuse(`${input.scope} is not allowed by the configured tool scopes.`);
+  }
+  return kinds;
+}
+
+async function projectCatalog(ctx: ToolContext, kinds: ReadableKinds): Promise<ProjectDocument[]> {
   try {
     const projectUuid = await readCurrentProjectUuid(ctx);
     if (projectUuid === undefined) refuse('no EasyEDA project is open.');
     return [
-      ...(await listProjectSchematicPages(ctx)),
-      ...(await listProjectPcbs(ctx, projectUuid)),
+      ...(kinds.schematic ? await listProjectSchematicPages(ctx) : []),
+      ...(kinds.pcb ? await listProjectPcbs(ctx, projectUuid) : []),
     ];
   } catch (err) {
     if (err instanceof Error && err.message.startsWith('READ_ACROSS_REFUSED')) throw err;
@@ -172,28 +195,35 @@ function entryFor(uuid: string, doc: ProjectDocument | undefined): DocumentResul
   };
 }
 
-function precheck(doc: ProjectDocument | undefined, uuid: string, domain: DocumentDomain) {
+/** Catalog entries exist only for readable kinds, so a miss names nothing it may not read. */
+async function precheck(
+  ctx: ToolContext,
+  tool: ToolDefinition,
+  doc: ProjectDocument | undefined,
+  uuid: string,
+  domain: DocumentDomain,
+) {
   if (!doc) {
     return {
       code: 'not_found',
-      message: `${uuid} is not a schematic page or PCB of the open project.`,
+      message: `${uuid} is not a schematic page or PCB of the open project that this server may read.`,
     };
   }
   if (!domainAccepts(domain, doc.documentType)) {
     return { code: 'domain_mismatch', message: `${uuid} is a ${KIND[doc.documentType]} document.` };
   }
+  if (!(await targetDomainPermitted(ctx, tool, doc.documentType))) {
+    return {
+      code: 'not_permitted',
+      message: `The configured tool scopes do not allow ${tool.name} on ${uuid}.`,
+    };
+  }
   return undefined;
 }
 
-function innerArguments(tool: ToolDefinition, input: Input, doc: ProjectDocument) {
-  const key = doc.documentType === 3 ? 'expectedPcbUuid' : 'expectedSchematicPageUuid';
-  const declares = tool.inputSchema instanceof z.ZodObject && key in tool.inputSchema.shape;
-  return {
-    ...input.arguments,
-    ...(declares ? { [key]: doc.uuid } : {}),
-    targetDocumentUuid: doc.uuid,
-    restoreFocus: false,
-  };
+/** The target pin, selectors and expected UUIDs are reconciled centrally by executeTargeted. */
+function innerArguments(input: Input, doc: ProjectDocument) {
+  return { ...input.arguments, targetDocumentUuid: doc.uuid, restoreFocus: false };
 }
 
 interface RunOutcome {
@@ -201,7 +231,11 @@ interface RunOutcome {
   switched: boolean;
   /** Switching or lock failure: focus is in an unknown state, stop switching. */
   fatal?: string;
+  /** A native call timed out or reported an unknown outcome. */
+  timedOut?: boolean;
 }
+
+const TIMEOUT_STOP = 'a native call timed out; no further native call was made.';
 
 async function runOnDocument(
   ctx: ToolContext,
@@ -210,7 +244,7 @@ async function runOnDocument(
   doc: ProjectDocument,
 ): Promise<RunOutcome> {
   const entry = entryFor(doc.uuid, doc);
-  const parsed = tool.inputSchema.safeParse(innerArguments(tool, input, doc));
+  const parsed = tool.inputSchema.safeParse(innerArguments(input, doc));
   if (!parsed.success) {
     return {
       entry: { ...entry, error: { code: 'INVALID_INPUT', message: parsed.error.message } },
@@ -226,14 +260,16 @@ async function runOnDocument(
       (raw as Record<string, unknown> | undefined)?.documentSwitch,
     );
     const switched = report.success && report.data.switched;
+    const timedOut = report.success && report.data.timedOut === true;
     return output.success
-      ? { entry: { ...entry, ok: true, result: output.data }, switched }
+      ? { entry: { ...entry, ok: true, result: output.data }, switched, timedOut }
       : {
           entry: {
             ...entry,
             error: { code: 'TOOL_OUTPUT_INVALID', message: output.error.message },
           },
           switched,
+          timedOut,
         };
   } catch (err) {
     return failedRun(entry, err);
@@ -257,68 +293,81 @@ function failedRun(entry: DocumentResult, err: unknown): RunOutcome {
     (isTargetDocumentSwitchError(err) && err.switchAttempted) || isDocumentFocusBusyError(err)
       ? `${code} on ${entry.documentUuid}; further switching is unsafe.`
       : undefined;
-  return { entry: failed, switched, ...(fatal ? { fatal } : {}) };
+  return {
+    entry: failed,
+    switched,
+    ...(fatal ? { fatal } : {}),
+    ...(documentSwitch?.timedOut === true ? { timedOut: true } : {}),
+  };
 }
 
-async function runAll(
-  ctx: ToolContext,
-  tool: ToolDefinition,
-  domain: DocumentDomain,
-  input: Input,
-  uuids: string[],
-  catalog: ProjectDocument[],
-) {
-  const documents: DocumentResult[] = [];
-  let switched = false;
-  let stoppedReason: string | undefined;
+interface Plan {
+  tool: ToolDefinition;
+  domain: DocumentDomain;
+  input: Input;
+  catalog: ProjectDocument[];
+}
+
+interface RunState {
+  documents: DocumentResult[];
+  switched: boolean;
+  stoppedReason?: string;
+}
+
+async function runAll(tracker: TimeoutTracker, plan: Plan, uuids: string[], run: RunState) {
   for (const uuid of uuids) {
-    const doc = catalog.find((entry) => entry.uuid === uuid);
-    const blocked = stoppedReason
-      ? { code: 'skipped', message: `Not run: ${stoppedReason}` }
-      : precheck(doc, uuid, domain);
+    if (tracker.timedOut) run.stoppedReason ??= TIMEOUT_STOP;
+    const doc = plan.catalog.find((entry) => entry.uuid === uuid);
+    const blocked = run.stoppedReason
+      ? { code: 'skipped', message: `Not run: ${run.stoppedReason}` }
+      : await precheck(tracker.ctx, plan.tool, doc, uuid, plan.domain);
     if (blocked || !doc) {
-      documents.push({ ...entryFor(uuid, doc), error: blocked });
+      run.documents.push({ ...entryFor(uuid, doc), error: blocked });
       continue;
     }
-    const outcome = await runOnDocument(ctx, tool, input, doc);
-    documents.push(outcome.entry);
-    switched ||= outcome.switched;
-    stoppedReason ??= outcome.fatal;
+    const outcome = await runOnDocument(tracker.ctx, plan.tool, plan.input, doc);
+    run.documents.push(outcome.entry);
+    run.switched ||= outcome.switched;
+    if (outcome.timedOut) tracker.noteTimeout();
+    run.stoppedReason ??= outcome.fatal ?? (tracker.timedOut ? TIMEOUT_STOP : undefined);
   }
-  return { documents, switched, stoppedReason };
 }
 
+/** Restore the original focus once (suppressed after a timeout; unconfirmed on failure). */
 async function restoreOnce(
-  ctx: ToolContext,
+  tracker: TimeoutTracker,
   previous: FocusSnapshot | undefined,
   switched: boolean,
 ) {
-  if (!switched) {
-    return {
-      switched,
-      ...(previous ? { previousDocumentUuid: previous.uuid } : {}),
-      restored: false,
-    };
+  const base = { switched, ...(previous ? { previousDocumentUuid: previous.uuid } : {}) };
+  if (!switched) return { ...base, restored: false };
+  return { ...base, ...(await settleSwitchedFocus(tracker, previous)) };
+}
+
+async function readPreviousFocus(tracker: TimeoutTracker): Promise<FocusSnapshot | undefined> {
+  try {
+    return await readFocusedDocument(tracker.ctx);
+  } catch (err) {
+    if (tracker.timedOut) refuse(`reading the focused document timed out (${errorMessage(err)}).`);
+    return undefined;
   }
-  return {
-    switched,
-    ...(previous ? { previousDocumentUuid: previous.uuid } : {}),
-    ...(await restorePreviousFocus(ctx, previous)),
-  };
 }
 
 async function readAcrossDocuments(registry: ToolRegistry, ctx: ToolContext, input: Input) {
   const { tool, domain } = resolveInnerTool(registry, ctx, input);
-  const previous = await readFocusedDocument(ctx).catch(() => undefined);
-  const catalog = await projectCatalog(ctx);
+  const kinds = await readableKinds(ctx, input);
+  const tracker = trackTimeouts(ctx);
+  const previous = await readPreviousFocus(tracker);
+  const catalog = await projectCatalog(tracker.ctx, kinds);
   const requested = requestedDocuments(input, domain, catalog);
   const uuids = requested.slice(0, MAX_DOCUMENTS);
-  let run: Awaited<ReturnType<typeof runAll>>;
+  const run: RunState = { documents: [], switched: false };
   try {
-    run = await runAll(ctx, tool, domain, input, uuids, catalog);
+    await runAll(tracker, { tool, domain, input, catalog }, uuids, run);
   } catch (err) {
     // Unexpected failure mid-run: focus may be parked on another document.
-    await restorePreviousFocus(ctx, previous);
+    tracker.noteError(err);
+    await restoreOnce(tracker, previous, true);
     throw err;
   }
   return {
@@ -328,7 +377,7 @@ async function readAcrossDocuments(registry: ToolRegistry, ctx: ToolContext, inp
     totalDocuments: requested.length,
     truncated: requested.length > uuids.length,
     documents: run.documents,
-    focusRestore: await restoreOnce(ctx, previous, run.switched),
+    focusRestore: await restoreOnce(tracker, previous, run.switched),
   };
 }
 
