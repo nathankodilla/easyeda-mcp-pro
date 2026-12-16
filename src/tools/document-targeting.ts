@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { ToolContext, ToolDefinition } from './types.js';
-import { callNative, isBridgeTimeout } from './native-call.js';
+import { bridgeErrorCode, callNative, isBridgeTimeout } from './native-call.js';
 import {
   type DocumentDomain,
   type TargetDocumentType,
@@ -10,6 +10,7 @@ import {
 import {
   assertImplicitDocumentFocusUsable,
   confirmDocumentFocus,
+  implicitDocumentFocusRefusal,
   isDocumentFocusBusyError,
   markDocumentFocusUnconfirmed,
 } from './document-focus-lock.js';
@@ -86,7 +87,8 @@ export type TargetSwitchReason =
   | 'ready_timeout'
   | 'focus_not_confirmed'
   | 'artifact_guard_unavailable'
-  | 'not_document_scoped';
+  | 'not_document_scoped'
+  | 'no_restorable_previous_tab';
 
 /** Refusal before the tool ran: writeOutcome is always not_attempted. */
 export class TargetDocumentSwitchError extends Error {
@@ -127,11 +129,20 @@ function nonEmpty(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value : undefined;
 }
 
+/**
+ * A native identity (uuid, tab id) read from EasyEDA. The extension serializes a throwing
+ * getter as an `ERROR: ...` string, which is never an observed identity.
+ */
+function observedId(value: unknown): string | undefined {
+  const id = nonEmpty(value);
+  return id === undefined || id.startsWith('ERROR:') ? undefined : id;
+}
+
 function message(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-// ── Typed timeout tracking ──────────────────────────────────────────────────
+// ── Typed timeout tracking and the post-timeout dispatch gate ───────────────
 
 function isTimeoutCode(value: unknown): boolean {
   return typeof value === 'string' && /TIMEOUT/.test(value);
@@ -153,8 +164,78 @@ function errorSignalsUnknownOutcome(err: unknown): boolean {
   return isRecord(err) && err.writeOutcome === 'unknown';
 }
 
+/** A bridge failure that is a typed timeout (bridge deadline or a native *TIMEOUT code). */
+function isTypedTimeout(err: unknown): boolean {
+  return isBridgeTimeout(err) || isTimeoutCode(bridgeErrorCode(err));
+}
+
+/** A bridge answer that carries a native structured timeout (e.g. PERSIST_TIMEOUT). */
+function bridgeResultTimedOut(value: unknown): boolean {
+  if (!isRecord(value)) return false;
+  if (isTimeoutCode(value.code) || isTimeoutCode(value.errorCode)) return true;
+  if (isRecord(value.error) && isTimeoutCode(value.error.code)) return true;
+  return isRecord(value.result) && isTimeoutCode(value.result.code);
+}
+
+/** Getter / list names: the only requests that may be sent as a post-timeout diagnostic. */
+const READ_ONLY_NAME = /^(get|list|is|has)(?![a-z])/;
+
+/**
+ * Read-only bridge methods without a getter name (subset of the bridge manager's read-only
+ * version-drift allowlist; checks, exports and captures are excluded).
+ */
+const READ_ONLY_BRIDGE_METHODS = new Set([
+  'library.editorState',
+  'system.inspectComponents',
+  'system.inspectWires',
+  'system.loaderStatus',
+  'system.apiInventory',
+  'schematic.searchDevice',
+  'schematic.primitiveBounds',
+  'schematic.validateNetlist',
+  'bom.validate',
+  'inventory.search',
+  'pcb.zonePreflight',
+]);
+
+/**
+ * Whether a bridge request is read-only: a get*, list*, is* or has* bridge method (or one of
+ * READ_ONLY_BRIDGE_METHODS), or an api.call whose native path names such a getter. Everything
+ * else counts as a mutation.
+ */
+export function isReadOnlyBridgeRequest(method: string, params: unknown): boolean {
+  if (READ_ONLY_BRIDGE_METHODS.has(method)) return true;
+  const path = method === 'api.call' ? (isRecord(params) ? params.path : undefined) : method;
+  if (typeof path !== 'string') return false;
+  return READ_ONLY_NAME.test(path.split('.').at(-1) ?? '');
+}
+
+/**
+ * A bridge request refused because an earlier request of the same invocation timed out (or
+ * reported an unknown outcome). It was not sent; the invocation's outcome stays unknown.
+ * Timeout-classified: isBridgeTimeout matches its message and its code contains TIMEOUT.
+ */
+export class BridgeTimeoutLockedError extends Error {
+  readonly code = 'BRIDGE_TIMEOUT_LOCKED';
+  readonly writeOutcome = 'unknown';
+
+  constructor(
+    readonly method: string,
+    readonly readOnly: boolean,
+  ) {
+    super(
+      `BRIDGE_TIMEOUT_LOCKED: an earlier native call of this invocation timed out, so ${method} was not sent (${readOnly ? 'only one diagnostic read is allowed after a timeout' : 'no mutation is allowed after a timeout'}). The outcome is unknown; read the state back in a new call before any retry.`,
+    );
+    this.name = 'BridgeTimeoutLockedError';
+  }
+}
+
+export function isBridgeTimeoutLocked(err: unknown): err is BridgeTimeoutLockedError {
+  return err instanceof BridgeTimeoutLockedError;
+}
+
 export interface TimeoutTracker {
-  /** Context whose bridge records every typed timeout. */
+  /** Context whose bridge records every typed timeout and enforces the post-timeout gate. */
   readonly ctx: ToolContext;
   readonly timedOut: boolean;
   noteError(err: unknown): void;
@@ -162,44 +243,86 @@ export interface TimeoutTracker {
   noteTimeout(): void;
 }
 
+type BridgeCallOptions = { timeoutMs?: number; traceparent?: string };
+/** Remaining call arguments exactly as the caller passed them (`opts` or nothing). */
+type ExtraArgs = [] | [BridgeCallOptions | undefined];
+type BridgeCall = (method: string, params: unknown, extra: ExtraArgs) => Promise<unknown>;
+
 /**
- * Track typed timeouts across one invocation: every bridge timeout through `ctx`, plus caught
- * handler failures and structured unknown-outcome results reported via note*.
+ * `ctx` with its bridge's `call` replaced. Every other bridge member (getters such as the
+ * relay's live `connected`, methods) is read from the original bridge on access, not copied.
+ */
+function withBridgeCall(ctx: ToolContext, call: BridgeCall): ToolContext {
+  const bridge = new Proxy(ctx.bridge, {
+    get(target, property) {
+      if (property === 'call') {
+        return (method: string, params?: unknown, ...extra: ExtraArgs) =>
+          call(method, params, extra);
+      }
+      const value: unknown = Reflect.get(target, property, target);
+      return typeof value === 'function' ? (value as () => unknown).bind(target) : value;
+    },
+  });
+  return { ...ctx, bridge };
+}
+
+/** Forward a request with the caller's remaining arguments unchanged. */
+function forwardCall(
+  bridge: ToolContext['bridge'],
+  method: string,
+  params: unknown,
+  extra: ExtraArgs,
+): Promise<unknown> {
+  return bridge.call(method, params, ...extra);
+}
+
+interface GateState {
+  timedOut: boolean;
+  diagnosticSent: boolean;
+}
+
+/** Post-timeout gate: at most one read-only diagnostic request, never a mutation. */
+function admitRequest(state: GateState, method: string, params: unknown): void {
+  if (!state.timedOut) return;
+  const readOnly = isReadOnlyBridgeRequest(method, params);
+  if (!readOnly || state.diagnosticSent) throw new BridgeTimeoutLockedError(method, readOnly);
+  state.diagnosticSent = true;
+}
+
+/**
+ * Track typed timeouts across one invocation and enforce them at its bridge dispatch
+ * boundary: every bridge timeout through `ctx` (thrown, or a native *TIMEOUT answer), plus
+ * caught handler failures and structured unknown-outcome results reported via note*. Once
+ * timed out, the wrapped bridge sends at most one read-only diagnostic request; every other
+ * request (any mutation, a second read) throws BridgeTimeoutLockedError without being sent.
  */
 export function trackTimeouts(ctx: ToolContext): TimeoutTracker {
-  let timedOut = false;
+  const state: GateState = { timedOut: false, diagnosticSent: false };
   const bridge = ctx.bridge;
-  const tracked: ToolContext = {
-    ...ctx,
-    bridge: {
-      ...bridge,
-      call: async <TParams, TResult>(
-        method: string,
-        params?: TParams,
-        opts?: { timeoutMs?: number; traceparent?: string },
-      ): Promise<TResult> => {
-        try {
-          return await bridge.call<TParams, TResult>(method, params, opts);
-        } catch (err) {
-          if (isBridgeTimeout(err)) timedOut = true;
-          throw err;
-        }
-      },
-    },
-  };
+  const tracked = withBridgeCall(ctx, async (method, params, extra) => {
+    admitRequest(state, method, params);
+    try {
+      const result = await forwardCall(bridge, method, params, extra);
+      if (bridgeResultTimedOut(result)) state.timedOut = true;
+      return result;
+    } catch (err) {
+      if (isTypedTimeout(err)) state.timedOut = true;
+      throw err;
+    }
+  });
   return {
     ctx: tracked,
     get timedOut() {
-      return timedOut;
+      return state.timedOut;
     },
     noteError: (err) => {
-      if (errorSignalsUnknownOutcome(err)) timedOut = true;
+      if (errorSignalsUnknownOutcome(err)) state.timedOut = true;
     },
     noteResult: (value) => {
-      if (resultSignalsUnknownOutcome(value)) timedOut = true;
+      if (resultSignalsUnknownOutcome(value)) state.timedOut = true;
     },
     noteTimeout: () => {
-      timedOut = true;
+      state.timedOut = true;
     },
   };
 }
@@ -216,20 +339,20 @@ export interface FocusSnapshot {
 /** DMT_SelectControl.getCurrentDocumentInfo, or undefined when nothing is focused. */
 export async function readFocusedDocument(ctx: ToolContext): Promise<FocusSnapshot | undefined> {
   const focused = await callNative(ctx, 'DMT_SelectControl.getCurrentDocumentInfo', []);
-  const uuid = isRecord(focused) ? nonEmpty(focused.uuid) : undefined;
+  const uuid = isRecord(focused) ? observedId(focused.uuid) : undefined;
   if (!isRecord(focused) || uuid === undefined) return undefined;
   return {
     uuid,
     documentType: focused.documentType,
-    tabId: nonEmpty(focused.tabId),
-    projectUuid: nonEmpty(focused.parentProjectUuid),
+    tabId: observedId(focused.tabId),
+    projectUuid: observedId(focused.parentProjectUuid),
   };
 }
 
 /** UUID of the open project (DMT_Project.getCurrentProjectInfo). */
 export async function readCurrentProjectUuid(ctx: ToolContext): Promise<string | undefined> {
   const project = await callNative(ctx, 'DMT_Project.getCurrentProjectInfo', []);
-  return isRecord(project) ? nonEmpty(project.uuid) : undefined;
+  return isRecord(project) ? observedId(project.uuid) : undefined;
 }
 
 export interface ProjectDocument {
@@ -246,7 +369,7 @@ function inventoryRows(value: unknown, source: string): Array<Record<string, unk
   if (!Array.isArray(value)) throw new Error(`${source} returned no list.`);
   const seen = new Set<string>();
   for (const row of value) {
-    const uuid = isRecord(row) ? nonEmpty(row.uuid) : undefined;
+    const uuid = isRecord(row) ? observedId(row.uuid) : undefined;
     if (uuid === undefined || seen.has(uuid)) {
       throw new Error(`${source} returned an incomplete inventory (blank or duplicate uuid).`);
     }
@@ -375,6 +498,8 @@ interface TargetRequest {
   expectedPcbUuid?: unknown;
   expectedSchematicPageUuid?: unknown;
   expectedProjectUuid?: unknown;
+  /** The previous tab is re-activated afterwards: refuse a switch it could not restore. */
+  restoreFocus?: boolean;
   /** Permission and selector checks on the resolved target, before any switch. */
   vet?: (target: ProjectDocument) => Promise<void>;
 }
@@ -434,7 +559,10 @@ function focusedTarget(
 }
 
 export interface SwitchState {
+  /** Previous focus, kept private for restoration. */
   previous?: FocusSnapshot;
+  /** The configured scopes may see the previous document, so reports may name it. */
+  previousVisible?: boolean;
   /** openDocument was called: the previous tab must be re-activated. */
   attempted: boolean;
   target?: ProjectDocument;
@@ -457,7 +585,7 @@ async function openActivateAndWait(ctx: ToolContext, uuid: string): Promise<void
   await step(
     'open_failed',
     async () => {
-      tabId = nonEmpty(await callNative(ctx, 'DMT_EditorControl.openDocument', [uuid]));
+      tabId = observedId(await callNative(ctx, 'DMT_EditorControl.openDocument', [uuid]));
       return tabId !== undefined;
     },
     'DMT_EditorControl.openDocument returned no tab id',
@@ -518,6 +646,31 @@ async function confirmSwitched(
 }
 
 /**
+ * Whether the configured scopes may see a document of this type (read or write scope of its
+ * domain). Reports name a previously focused document only when it is visible.
+ */
+export async function documentTypeVisible(
+  ctx: ToolContext,
+  documentType: unknown,
+): Promise<boolean> {
+  if (documentType !== 1 && documentType !== 3) return false;
+  const kind = KIND[documentType];
+  return (
+    (await documentScopePermitted(ctx, `${kind}:read`)) ||
+    documentScopePermitted(ctx, `${kind}:write`)
+  );
+}
+
+/** A switch whose previous tab could not be re-activated afterwards is refused up front. */
+function assertRestorable(request: TargetRequest, focus: FocusSnapshot | undefined): void {
+  if (request.restoreFocus !== true || focus?.tabId !== undefined) return;
+  throw new TargetDocumentSwitchError(
+    'no_restorable_previous_tab',
+    'The previously focused tab could not be read, so it could not be re-activated afterwards; nothing was switched. Activate the document explicitly (easyeda_document_activate) instead.',
+  );
+}
+
+/**
  * Validate the target and focus it. Fills `state` as it goes so the caller can restore the
  * previous tab even when this throws. Throws TargetDocumentSwitchError on any failure.
  */
@@ -529,6 +682,7 @@ export async function focusTargetDocument(
   assertNoConflictingExpectation(request);
   const focus = await readFocusOrRefuse(ctx);
   state.previous = focus;
+  state.previousVisible = await documentTypeVisible(ctx, focus?.documentType);
   const projectUuid = await projectOrRefuse(ctx, request);
   const target = await targetFromFocus(ctx, request, focus, projectUuid);
   await request.vet?.(target);
@@ -544,6 +698,7 @@ export async function focusTargetDocument(
     state.targetTabId = focus?.tabId;
     return target;
   }
+  assertRestorable(request, focus);
   state.attempted = true;
   await openActivateAndWait(ctx, request.uuid);
   await confirmSwitched(ctx, target, projectUuid, state);
@@ -686,6 +841,10 @@ function registryInjectedControls(): Promise<Record<string, unknown>> {
     return schema instanceof z.ZodObject ? { ...schema.shape } : {};
   });
   return injectedControls;
+}
+
+function declaresKey(tool: ToolDefinition, key: string): boolean {
+  return tool.inputSchema instanceof z.ZodObject && key in tool.inputSchema.shape;
 }
 
 /** True when the tool's original (pre-registry) input schema declares `key`. */
@@ -833,6 +992,8 @@ function guardedParams(
 interface GuardedRunOptions {
   /** Refuse every bridge route the extension cannot guard (artifact-writing tools). */
   guardedRoutesOnly?: boolean;
+  /** Page-targeted call: inner schematic reads are normalized to this page (pageScopedParams). */
+  pageTarget?: string;
 }
 
 interface GuardedRun {
@@ -842,6 +1003,8 @@ interface GuardedRun {
   refusedRoute?: string;
   /** Any bridge request was sent (beyond the guard capability check). */
   dispatched: boolean;
+  /** A request that is not read-only (isReadOnlyBridgeRequest) was sent. */
+  mutationDispatched: boolean;
   /** The handler threw after a route was refused (settled by the artifact check). */
   thrown?: unknown;
 }
@@ -850,6 +1013,96 @@ function unguardedRouteError(method: string): Error {
   return new Error(
     `TARGET_ROUTE_UNGUARDED: ${method} cannot carry the target-document guard, so it was not sent.`,
   );
+}
+
+// ── Page-targeted inner reads (aggregate schematic selectors) ────────────────
+
+/** Schematic bridge reads whose page selector the extension honours (scope / allPages). */
+const PAGE_SELECTOR_READS = new Set(['schematic.listComponents', 'schematic.getSheetInfo']);
+
+/** Bridge reads that only return evidence aggregated over every schematic page. */
+const AGGREGATE_ONLY_READS = new Set(['system.inspectComponents']);
+
+/** SCH_PrimitiveComponent.getAll / getAllPrimitiveId(componentType?, allSchematicPages?). */
+const ALL_PAGES_NATIVE = /^sch_primitivecomponent\d*\.getall(primitiveid)?$/i;
+
+function aggregateReadError(method: string, detail: string): Error {
+  return Object.assign(
+    new Error(
+      `TARGET_PAGE_AGGREGATE_READ: ${method} ${detail}; a page-targeted call reads only the target page, so it was not sent.`,
+    ),
+    { code: 'TARGET_PAGE_AGGREGATE_READ' },
+  );
+}
+
+function assertPageScopedNative(params: unknown): void {
+  const base = rawRecord(params);
+  const args = Array.isArray(base.args) ? (base.args as unknown[]) : [];
+  if (typeof base.path === 'string' && ALL_PAGES_NATIVE.test(base.path) && args[1] === true) {
+    throw aggregateReadError(base.path, 'asks for every schematic page (allSchematicPages)');
+  }
+}
+
+/**
+ * Inner request of a page-targeted call: page-selector reads are pinned to the focused target
+ * page (scope 'focused', listComponents also allPages:false, whose native default is every
+ * page); a read that names another page, asks for every page, or can only return aggregate
+ * evidence is refused before it is sent.
+ */
+export function pageScopedParams(method: string, params: unknown, page?: string): unknown {
+  if (page === undefined) return params;
+  if (AGGREGATE_ONLY_READS.has(method)) {
+    throw aggregateReadError(method, 'only returns evidence from every schematic page');
+  }
+  if (method === 'api.call') assertPageScopedNative(params);
+  if (!PAGE_SELECTOR_READS.has(method)) return params;
+  const { pageUuid, ...rest } = rawRecord(params);
+  if (rest.scope === 'all_pages' || rest.allPages === true) {
+    throw aggregateReadError(method, 'asks for every schematic page');
+  }
+  if (pageUuid !== undefined && pageUuid !== page) {
+    throw aggregateReadError(method, 'names a different page than the target');
+  }
+  const allPages = method === 'schematic.listComponents' ? { allPages: false } : {};
+  return { ...rest, scope: 'focused', ...allPages };
+}
+
+// ── Guarded run ──────────────────────────────────────────────────────────────
+
+/**
+ * An unguarded request while implicit focus is unusable (failed or suppressed restoration):
+ * only requests the guard pins to the expected document may run. Refused before anything is
+ * sent, or as an unknown outcome once a mutation was already sent.
+ */
+function assertPinnedWhileUnconfirmed(run: GuardedRun): void {
+  const refusal = implicitDocumentFocusRefusal();
+  if (refusal === undefined) return;
+  if (!run.mutationDispatched) throw refusal;
+  throw Object.assign(new Error(`${refusal.message} An earlier request was already sent.`), {
+    code: refusal.code,
+    writeOutcome: 'unknown',
+  });
+}
+
+/** Guard parameters for one request, or a refusal before it is sent. */
+function admitGuarded(
+  run: GuardedRun,
+  method: string,
+  params: unknown,
+  controls: Record<string, unknown>,
+  options: GuardedRunOptions,
+): { params: Record<string, unknown>; guarded: boolean } {
+  const request = guardedParams(
+    method,
+    pageScopedParams(method, params, options.pageTarget),
+    controls,
+  );
+  if (options.guardedRoutesOnly && !request.guarded) {
+    run.refusedRoute ??= method;
+    throw unguardedRouteError(method);
+  }
+  if (!request.guarded) assertPinnedWhileUnconfirmed(run);
+  return request;
 }
 
 async function guardedRun(
@@ -862,41 +1115,25 @@ async function guardedRun(
   const { expectedPcbUuid, expectedSchematicPageUuid, expectedProjectUuid } = controls;
   const bridge = context.bridge;
   await assertGuardSupport(context, expectedProjectUuid);
-  const run: GuardedRun = { result: undefined, dispatched: false };
-  const wrapped: ToolContext = {
-    ...context,
-    bridge: {
-      ...bridge,
-      call: async <TParams, TResult>(
-        method: string,
-        params?: TParams,
-        opts?: { timeoutMs?: number; traceparent?: string },
-      ): Promise<TResult> => {
-        const request = guardedParams(method, params, controls);
-        if (options.guardedRoutesOnly && !request.guarded) {
-          run.refusedRoute ??= method;
-          throw unguardedRouteError(method);
-        }
-        run.dispatched = true;
-        const result = await bridge.call<Record<string, unknown>, TResult>(
-          method,
-          request.params,
-          opts,
-        );
-        const evidence = isRecord(result) ? result.targetDocument : undefined;
-        if (evidence !== undefined || (request.guarded && focusRoute(method) !== undefined)) {
-          // A guarded focus-dependent route must prove the target; no evidence never passes.
-          run.targetDocument = verifiedTargetDocumentEvidence(
-            evidence,
-            expectedPcbUuid,
-            expectedSchematicPageUuid,
-            expectedProjectUuid,
-          );
-        }
-        return result;
-      },
-    },
-  };
+  const run: GuardedRun = { result: undefined, dispatched: false, mutationDispatched: false };
+  const wrapped = withBridgeCall(context, async (method, params, extra) => {
+    const request = admitGuarded(run, method, params, controls, options);
+    run.dispatched = true;
+    run.mutationDispatched ||= !isReadOnlyBridgeRequest(method, request.params);
+    // The guarded run always forwards the options slot (as before the timeout gate existed).
+    const result = await bridge.call(method, request.params, extra[0]);
+    const evidence = isRecord(result) ? result.targetDocument : undefined;
+    if (evidence !== undefined || (request.guarded && focusRoute(method) !== undefined)) {
+      // A guarded focus-dependent route must prove the target; no evidence never passes.
+      run.targetDocument = verifiedTargetDocumentEvidence(
+        evidence,
+        expectedPcbUuid,
+        expectedSchematicPageUuid,
+        expectedProjectUuid,
+      );
+    }
+    return result;
+  });
   try {
     run.result = await tool.handler(wrapped, handlerInput);
   } catch (err) {
@@ -912,12 +1149,129 @@ function withEvidence(run: GuardedRun): unknown {
     : run.result;
 }
 
+// ── Expected-document admission (compatibility and domain authorization) ─────
+
+type ExpectedKind = 'pcb' | 'schematic';
+
+function conflictingExpectation(detail: string): TargetDocumentSwitchError {
+  return new TargetDocumentSwitchError('conflicting_expected_document', detail);
+}
+
 /**
- * Run the tool handler; when the parsed input carries expectedPcbUuid /
- * expectedSchematicPageUuid every bridge route the extension guard supports (pcb.* /
- * schematic.* / api.call / FOCUS_DEPENDENT_ROUTES) is guarded and the verified targetDocument
- * evidence is added to the result. Without an explicit document, an implicit-target call
- * refuses while editor focus is unconfirmed (document-focus-lock.ts).
+ * The document kind an explicit expectation pins, after refusing expectations that conflict
+ * with each other or with the tool's document domain (they would leave its real routes
+ * unguarded).
+ */
+function expectedKindFor(
+  tool: ToolDefinition,
+  controls: Record<string, unknown>,
+): ExpectedKind | undefined {
+  const pcb = controls.expectedPcbUuid !== undefined;
+  const page = controls.expectedSchematicPageUuid !== undefined;
+  if (pcb && page) {
+    throw conflictingExpectation(
+      'expectedPcbUuid and expectedSchematicPageUuid cannot both hold: only one document is focused.',
+    );
+  }
+  const domain = documentDomainForTool(tool);
+  if ((pcb && domain === 'schematic') || (page && domain === 'pcb')) {
+    throw conflictingExpectation(
+      `${tool.name} acts on ${domainLabel(domain ?? 'either')}, so ${pcb ? 'expectedPcbUuid' : 'expectedSchematicPageUuid'} cannot pin it.`,
+    );
+  }
+  if (pcb) return 'pcb';
+  return page ? 'schematic' : undefined;
+}
+
+function notPermitted(detail: string): TargetDocumentSwitchError {
+  return new TargetDocumentSwitchError('not_permitted', detail);
+}
+
+async function assertKindPermitted(
+  ctx: ToolContext,
+  tool: ToolDefinition,
+  kind: ExpectedKind,
+): Promise<void> {
+  if (!(await targetDomainPermitted(ctx, tool, kind === 'pcb' ? 3 : 1))) {
+    throw notPermitted(
+      `The configured tool scopes do not allow ${tool.name} on a ${kind === 'pcb' ? 'PCB' : 'schematic page'}.`,
+    );
+  }
+}
+
+async function readFocusForPin(ctx: ToolContext): Promise<FocusSnapshot & { documentType: 1 | 3 }> {
+  const focus = await readFocusOrRefuse(ctx);
+  const type = focus?.documentType;
+  if (focus === undefined || (type !== 1 && type !== 3)) {
+    throw new TargetDocumentSwitchError(
+      'domain_mismatch',
+      'The focused document is not a schematic page or PCB.',
+    );
+  }
+  return { ...focus, documentType: type };
+}
+
+/** Pin an implicit call to the focused document through its tab or its expectation key. */
+async function pinToFocus(
+  tool: ToolDefinition,
+  input: Record<string, unknown>,
+  focus: FocusSnapshot & { documentType: 1 | 3 },
+): Promise<Record<string, unknown>> {
+  const key = focus.documentType === 3 ? 'expectedPcbUuid' : 'expectedSchematicPageUuid';
+  const pinned = { ...input, [key]: focus.uuid };
+  if (declaresKey(tool, 'tabId')) {
+    if (focus.tabId === undefined || (input.tabId !== undefined && input.tabId !== focus.tabId)) {
+      throw notPermitted('tabId cannot be authorized against the focused document; omit it.');
+    }
+    return { ...pinned, tabId: focus.tabId };
+  }
+  if (await handlerDeclares(tool, key)) return pinned;
+  throw notPermitted(`${tool.name} cannot be pinned to the focused document's domain.`);
+}
+
+/**
+ * Implicit (focused-document) call of an `either`-domain tool whose configured scopes grant
+ * only one document domain: read the focused document, authorize its domain and pin the call
+ * to it (expectation + tab), so the handler cannot act on another domain. Undefined when every
+ * domain is permitted (nothing to authorize).
+ */
+async function implicitDomainPin(
+  ctx: ToolContext,
+  tool: ToolDefinition,
+  input: Record<string, unknown>,
+): Promise<Record<string, unknown> | undefined> {
+  if (documentDomainForTool(tool) !== 'either') return undefined;
+  const pcb = await targetDomainPermitted(ctx, tool, 3);
+  const page = await targetDomainPermitted(ctx, tool, 1);
+  if (pcb && page) return undefined;
+  const focus = await readFocusForPin(ctx);
+  if (!(focus.documentType === 3 ? pcb : page)) {
+    throw notPermitted(
+      `The configured tool scopes do not allow ${tool.name} on the focused document's domain.`,
+    );
+  }
+  return pinToFocus(tool, input, focus);
+}
+
+async function runImplicit(
+  ctx: ToolContext,
+  tool: ToolDefinition,
+  parsed: unknown,
+): Promise<unknown> {
+  assertImplicitDocumentFocusUsable();
+  const pinned = await implicitDomainPin(ctx, tool, rawRecord(parsed));
+  if (pinned === undefined) return tool.handler(ctx, parsed);
+  return withEvidence(await guardedRun(ctx, tool, pinned, await handlerInputFor(tool, pinned)));
+}
+
+/**
+ * Run the tool handler (untargeted). The invocation's bridge enforces the post-timeout gate
+ * (trackTimeouts). Expectations must agree with each other and with the tool's domain, and
+ * their domain must be allowed by the configured scopes; then every bridge route the
+ * extension guard supports (pcb.* / schematic.* / api.call / FOCUS_DEPENDENT_ROUTES) is
+ * guarded and the verified targetDocument evidence is added to the result. While editor
+ * focus is unconfirmed (document-focus-lock.ts), an implicit-target call refuses, and an
+ * expected-document call may send only requests the guard pins.
  */
 export async function executeGuardedHandler(
   context: ToolContext,
@@ -925,12 +1279,11 @@ export async function executeGuardedHandler(
   parsed: unknown,
 ): Promise<unknown> {
   const controls = rawRecord(parsed);
-  const { expectedPcbUuid, expectedSchematicPageUuid } = controls;
-  if (expectedPcbUuid === undefined && expectedSchematicPageUuid === undefined) {
-    assertImplicitDocumentFocusUsable();
-    return tool.handler(context, parsed);
-  }
-  const run = await guardedRun(context, tool, controls, parsed);
+  const kind = expectedKindFor(tool, controls);
+  const ctx = trackTimeouts(context).ctx;
+  if (kind === undefined) return runImplicit(ctx, tool, parsed);
+  await assertKindPermitted(ctx, tool, kind);
+  const run = await guardedRun(ctx, tool, controls, parsed);
   if (run.targetDocument) confirmDocumentFocus();
   return withEvidence(run);
 }
@@ -949,10 +1302,6 @@ export function withoutTargetControls(parsed: unknown): unknown {
 
 export function targetDocumentUuidOf(parsed: unknown): string | undefined {
   return isRecord(parsed) ? nonEmpty(parsed.targetDocumentUuid) : undefined;
-}
-
-function declaresKey(tool: ToolDefinition, key: string): boolean {
-  return tool.inputSchema instanceof z.ZodObject && key in tool.inputSchema.shape;
 }
 
 function scopeAccepts(tool: ToolDefinition, value: string): boolean {
@@ -1047,7 +1396,9 @@ function baseReport(uuid: string, state: SwitchState): DocumentSwitchReport {
     targetDocumentUuid: uuid,
     ...(state.target ? { targetDocumentType: KIND[state.target.documentType] } : {}),
     ...(state.target?.name ? { targetName: state.target.name } : {}),
-    ...(state.previous ? { previousDocumentUuid: state.previous.uuid } : {}),
+    ...(state.previous && state.previousVisible === true
+      ? { previousDocumentUuid: state.previous.uuid }
+      : {}),
     focusConfirmed: false,
     restored: false,
   };
@@ -1091,6 +1442,7 @@ async function runOnTarget(tracker: TimeoutTracker, call: TargetedCall): Promise
   try {
     run = await guardedRun(tracker.ctx, tool, controls, await handlerInputFor(tool, controls), {
       guardedRoutesOnly: artifact,
+      ...(target.documentType === 1 ? { pageTarget: target.uuid } : {}),
     });
   } catch (err) {
     tracker.noteError(err);
@@ -1172,7 +1524,8 @@ export async function executeTargeted(
   let report = baseReport(uuid, state);
   try {
     const vet = vetTarget(tracker.ctx, selection);
-    const target = await focusTargetDocument(tracker.ctx, { uuid, domain, ...input, vet }, state);
+    const request = { uuid, domain, ...input, restoreFocus: options.restoreFocus !== false, vet };
+    const target = await focusTargetDocument(tracker.ctx, request, state);
     report = { ...baseReport(uuid, state), focusConfirmed: true };
     const result = await runOnTarget(tracker, { ...selection, target, state, report });
     return isRecord(result) ? { ...result, documentSwitch: report } : result;

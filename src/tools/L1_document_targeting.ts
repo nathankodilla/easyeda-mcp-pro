@@ -19,6 +19,7 @@ import {
   type TimeoutTracker,
   documentScopePermitted,
   documentSwitchReportFor,
+  documentTypeVisible,
   executeTargeted,
   isTargetDocumentSwitchError,
   listProjectPcbs,
@@ -333,15 +334,26 @@ async function runAll(tracker: TimeoutTracker, plan: Plan, uuids: string[], run:
   }
 }
 
+/** Previous focus: kept private for restoration; reports name it only when `visible`. */
+interface PreviousFocus {
+  focus?: FocusSnapshot;
+  visible: boolean;
+}
+
 /** Restore the original focus once (suppressed after a timeout; unconfirmed on failure). */
-async function restoreOnce(
-  tracker: TimeoutTracker,
-  previous: FocusSnapshot | undefined,
-  switched: boolean,
-) {
-  const base = { switched, ...(previous ? { previousDocumentUuid: previous.uuid } : {}) };
+async function restoreOnce(tracker: TimeoutTracker, previous: PreviousFocus, switched: boolean) {
+  const named = previous.visible && previous.focus !== undefined;
+  const base = { switched, ...(named ? { previousDocumentUuid: previous.focus?.uuid } : {}) };
   if (!switched) return { ...base, restored: false };
-  return { ...base, ...(await settleSwitchedFocus(tracker, previous)) };
+  return { ...base, ...(await settleSwitchedFocus(tracker, previous.focus)) };
+}
+
+/** A run that may switch away from a tab it could not re-activate is refused up front. */
+function assertRestorable(previous: FocusSnapshot | undefined, uuids: string[]): void {
+  if (previous?.tabId !== undefined || uuids.every((uuid) => uuid === previous?.uuid)) return;
+  refuse(
+    'the previously focused tab could not be read, so focus could not be restored afterwards (no_restorable_previous_tab); nothing was switched.',
+  );
 }
 
 async function readPreviousFocus(tracker: TimeoutTracker): Promise<FocusSnapshot | undefined> {
@@ -357,10 +369,12 @@ async function readAcrossDocuments(registry: ToolRegistry, ctx: ToolContext, inp
   const { tool, domain } = resolveInnerTool(registry, ctx, input);
   const kinds = await readableKinds(ctx, input);
   const tracker = trackTimeouts(ctx);
-  const previous = await readPreviousFocus(tracker);
+  const focus = await readPreviousFocus(tracker);
+  const previous = { focus, visible: await documentTypeVisible(ctx, focus?.documentType) };
   const catalog = await projectCatalog(tracker.ctx, kinds);
   const requested = requestedDocuments(input, domain, catalog);
   const uuids = requested.slice(0, MAX_DOCUMENTS);
+  assertRestorable(focus, uuids);
   const run: RunState = { documents: [], switched: false };
   try {
     await runAll(tracker, { tool, domain, input, catalog }, uuids, run);

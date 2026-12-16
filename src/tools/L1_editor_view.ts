@@ -19,6 +19,7 @@ import {
   pinnedNativeOptions,
   type PinnedTargetDocument,
 } from './native-call-target.js';
+import { documentScopePermitted } from './document-targeting.js';
 import { type ToolRegistry } from './registry.js';
 import { type ToolContext, type ToolDefinition } from './types.js';
 import { deepEqualJson } from '../pcb-layout/rule-patch.js';
@@ -345,6 +346,11 @@ function domainOf(pinned: PinnedTargetDocument): SelectionDomain {
   return pinned.documentType === 3 ? 'pcb' : 'schematic';
 }
 
+/** A native id; the extension serializes a throwing getter as an unobservable `ERROR:` string. */
+function observedSelectionId(id: unknown): id is string {
+  return typeof id === 'string' && id.trim() !== '' && !id.startsWith('ERROR:');
+}
+
 async function focusedSelectionTarget(ctx: ToolContext): Promise<PinnedTargetDocument> {
   let focused: unknown;
   try {
@@ -357,7 +363,7 @@ async function focusedSelectionTarget(ctx: ToolContext): Promise<PinnedTargetDoc
   }
   const type = isRecord(focused) ? focused.documentType : undefined;
   const uuid = isRecord(focused) ? focused.uuid : undefined;
-  if ((type !== 1 && type !== 3) || typeof uuid !== 'string' || uuid.trim() === '') {
+  if ((type !== 1 && type !== 3) || !observedSelectionId(uuid)) {
     throw new TargetDocumentError(
       'TARGET_DOCUMENT_MISMATCH',
       `Selection needs a focused PCB or schematic page (focused document type ${String(type)}).`,
@@ -366,8 +372,7 @@ async function focusedSelectionTarget(ctx: ToolContext): Promise<PinnedTargetDoc
   return { uuid, documentType: type, source: 'focused' };
 }
 
-/** PCB or schematic page whose selection is read/changed; pinned for every native call. */
-export async function resolveSelectionTarget(
+function pinSelectionTarget(
   ctx: ToolContext,
   input: { expectedPcbUuid?: string; expectedSchematicPageUuid?: string },
 ): Promise<PinnedTargetDocument> {
@@ -383,12 +388,31 @@ export async function resolveSelectionTarget(
   return focusedSelectionTarget(ctx);
 }
 
+/**
+ * PCB or schematic page whose selection is read/changed; pinned for every native call. The
+ * resolved document domain must be granted by the configured tool scopes (`access` scope of
+ * that domain) on every entry path: expected document, targeted or implicitly focused.
+ */
+export async function resolveSelectionTarget(
+  ctx: ToolContext,
+  input: { expectedPcbUuid?: string; expectedSchematicPageUuid?: string },
+  access: 'read' | 'write',
+): Promise<PinnedTargetDocument> {
+  const pinned = await pinSelectionTarget(ctx, input);
+  if (!(await documentScopePermitted(ctx, `${domainOf(pinned)}:${access}`))) {
+    throw new TargetDocumentError(
+      'TARGET_DOCUMENT_MISMATCH',
+      `The configured tool scopes do not allow selection ${access}s on this document kind. Nothing was attempted.`,
+    );
+  }
+  return pinned;
+}
+
 async function readSelectedIds(ctx: ToolContext, pinned: PinnedTargetDocument): Promise<string[]> {
   const path = `${SELECT_CONTROL[domainOf(pinned)]}.getAllSelectedPrimitives_PrimitiveId`;
   const ids = await callNative(ctx, path, [], pinnedNativeOptions(pinned));
   // A blank or repeated id makes the selection unreadable rather than shorter.
-  if (!Array.isArray(ids) || !ids.every((id) => typeof id === 'string' && id !== ''))
-    throw invalidResult(path);
+  if (!Array.isArray(ids) || !ids.every(observedSelectionId)) throw invalidResult(path);
   if (new Set(ids).size !== ids.length) throw invalidResult(path);
   return ids as string[];
 }
@@ -493,7 +517,7 @@ export async function handleGetSelection(
   let pinned: PinnedTargetDocument;
   let ids: string[];
   try {
-    pinned = await resolveSelectionTarget(ctx, input);
+    pinned = await resolveSelectionTarget(ctx, input, 'read');
     ids = await readSelectedIds(ctx, pinned);
   } catch (err) {
     return selectionUnavailable([
@@ -674,7 +698,7 @@ export async function handleSelect(ctx: ToolContext, input: SelectInput): Promis
   if (problems.length > 0) return selectResult(input, refused(problems));
   let pinned: PinnedTargetDocument;
   try {
-    pinned = await resolveSelectionTarget(ctx, input);
+    pinned = await resolveSelectionTarget(ctx, input, 'write');
   } catch (err) {
     if (isTargetDocumentError(err)) return selectResult(input, refused([err.message]));
     throw err;
