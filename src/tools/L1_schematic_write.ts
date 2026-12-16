@@ -9,10 +9,14 @@ import {
   deletePrimitiveExact,
   getGlobalTransactionManager,
   getPrimitiveSnapshot,
+  getScopedPrimitiveSnapshot,
+  isTransactionTimeout,
   listPrimitiveIds,
   primitiveExists,
   recreatePrimitiveSnapshot,
   TransactionError,
+  withoutVerifiedTargetEvidence,
+  type NativeSchematicScope,
 } from '../transactions/index.js';
 
 const deviceItemSchema = z
@@ -103,34 +107,48 @@ function schematicWritePlacementGuard(
   };
 }
 
+type ComponentListResponse = Record<string, unknown> & {
+  total?: unknown;
+  items?: SchematicComponentSnapshot[];
+};
+
+/**
+ * Focused-page component inventory, or undefined when it is unreadable or incomplete. A
+ * typed timeout is rethrown: it must stop the caller, never read as "no inventory".
+ * With a verified page scope the read is bound to that page and its evidence checked.
+ */
 async function readSchematicComponentsForVerification(
   ctx: ToolContext,
+  scope?: NativeSchematicScope,
 ): Promise<SchematicComponentSnapshot[] | undefined> {
+  let response: ComponentListResponse | SchematicComponentSnapshot[];
   try {
-    const result = await ctx.bridge.call<
-      { allPages: boolean; limit: number; offset: number },
-      { total?: number; items?: SchematicComponentSnapshot[] } | SchematicComponentSnapshot[]
-    >('schematic.listComponents', {
+    response = await ctx.bridge.call('schematic.listComponents', {
       allPages: false,
       limit: 500,
       offset: 0,
+      ...(scope ? nativeSchematicTarget(scope) : {}),
     });
-    // The bridge returns { total, items }, not a bare array — accept both
-    // shapes defensively (a bare-array response previously made this always
-    // return undefined, silently disabling the collision guard and the
-    // before/after component-count diff in verifyAfterWrite).
-    if (Array.isArray(result)) return result;
-    if (result && Array.isArray(result.items)) {
-      // A paginated/incomplete native collection is not a valid baseline
-      // for collision detection or recovery of an uncertain write.
-      if (
-        result.total !== undefined &&
-        (!Number.isSafeInteger(result.total) || result.total !== result.items.length)
-      )
-        return undefined;
-      return result.items;
-    }
+  } catch (error) {
+    if (isTransactionTimeout(error)) throw error;
     return undefined;
+  }
+  // A bare array carries no total, so it cannot prove a complete inventory.
+  if (!response || Array.isArray(response) || !Array.isArray(response.items)) return undefined;
+  const result = scope ? withoutVerifiedTargetEvidenceOrUndefined(response, scope) : response;
+  if (!result?.items) return undefined;
+  // A paginated/incomplete native collection is not a valid baseline
+  // for collision detection or recovery of an uncertain write.
+  if (!Number.isSafeInteger(result.total) || result.total !== result.items.length) return undefined;
+  return result.items;
+}
+
+function withoutVerifiedTargetEvidenceOrUndefined(
+  response: ComponentListResponse,
+  scope: NativeSchematicScope,
+): ComponentListResponse | undefined {
+  try {
+    return withoutVerifiedTargetEvidence(response, scope);
   } catch {
     return undefined;
   }
@@ -139,6 +157,7 @@ async function readSchematicComponentsForVerification(
 /** Loose match for "was this placement attempted right before the bridge call failed" —
  *  used only to decide whether a timeout/error is worth reconciling against real state. */
 function looksLikeTimeoutOrUnconfirmed(err: unknown): boolean {
+  if (isTransactionTimeout(err)) return true;
   if (!(err instanceof Error)) return false;
   return /timed out|timeout/i.test(err.message);
 }
@@ -349,8 +368,9 @@ async function verifiedTransactionalPlacementId(
   p: PlaceComponentParams,
   beforeIds: ReadonlySet<string>,
   observedIds: string[],
+  scope: NativeSchematicScope,
 ): Promise<string> {
-  const after = await readSchematicComponentsForVerification(ctx);
+  const after = await readSchematicComponentsForVerification(ctx, scope);
   if (!after) throw new Error('Native transaction component inventory is incomplete');
   const allIds = completeInventoryIds(after);
   if (!allIds) throw new Error('Native transaction component inventory IDs are invalid');
@@ -383,7 +403,7 @@ async function placeComponentInTransaction(
   if (!transactionId || !projectId) throw new Error('Transactional placement requires IDs');
   const manager = transactionManagerForProject(transactionId, projectId);
   const scope = await assertFocusedSchematicScope(ctx.bridge, projectId);
-  const before = await readSchematicComponentsForVerification(ctx);
+  const before = await readSchematicComponentsForVerification(ctx, scope);
   const beforeIds = before && completeInventoryIds(before);
   if (!beforeIds) {
     throw new TransactionError(
@@ -416,7 +436,7 @@ async function placeComponentInTransaction(
         STANDALONE_CREATE_RECONCILE_ATTEMPTS,
       );
       await assertFocusedSchematicScope(ctx.bridge, projectId, scope.documentId);
-      const targetId = await verifiedTransactionalPlacementId(ctx, p, beforeIds, added);
+      const targetId = await verifiedTransactionalPlacementId(ctx, p, beforeIds, added, scope);
       await assertFocusedSchematicScope(ctx.bridge, projectId, scope.documentId);
       // Native responses may omit an addressable ID; when they provide one,
       // it must not contradict the independently verified new native ID.
@@ -432,7 +452,7 @@ async function placeComponentInTransaction(
     },
     getSnapshot: async (targetId) => {
       await assertFocusedSchematicScope(ctx.bridge, projectId, scope.documentId);
-      const snapshot = await getPrimitiveSnapshot(ctx.bridge, targetId, 'component');
+      const snapshot = await getScopedPrimitiveSnapshot(ctx.bridge, targetId, scope, 'component');
       if (snapshot.primitiveId !== targetId || snapshot.primitiveKind !== 'component') {
         throw new Error('Native created component snapshot ID or kind is not verified');
       }
@@ -441,7 +461,7 @@ async function placeComponentInTransaction(
     },
     remove: async (targetId) => {
       await assertFocusedSchematicScope(ctx.bridge, projectId, scope.documentId);
-      const post = await readSchematicComponentsForVerification(ctx);
+      const post = await readSchematicComponentsForVerification(ctx, scope);
       if (
         !post ||
         findMatchingPlacedComponent(
@@ -452,14 +472,14 @@ async function placeComponentInTransaction(
       ) {
         throw new Error('Native compensation target is not independently verified');
       }
-      const snapshot = await getPrimitiveSnapshot(ctx.bridge, targetId, 'component');
+      const snapshot = await getScopedPrimitiveSnapshot(ctx.bridge, targetId, scope, 'component');
       if (snapshot.primitiveId !== targetId || snapshot.primitiveKind !== 'component') {
         throw new Error('Native compensation component type or identity changed');
       }
       await assertFocusedSchematicScope(ctx.bridge, projectId, scope.documentId);
       return deletePrimitiveExact(ctx.bridge, targetId, scope, snapshot);
     },
-    exists: async (targetId) => primitiveExists(ctx.bridge, targetId, 'component'),
+    exists: async (targetId) => primitiveExists(ctx.bridge, targetId, 'component', scope),
     // A timed-out native create can still arrive late. A newly visible ID
     // is not ownership proof, and compensating it could delete another
     // editor's component. Keep the transaction unresolved instead.
@@ -551,7 +571,8 @@ async function handlePlaceComponentError(
   if (err instanceof TransactionError) return transactionFailure(err);
   if (!looksLikeTimeoutOrUnconfirmed(err)) return bridgeFailure(err);
 
-  const afterComponents = await readSchematicComponentsForVerification(ctx);
+  // The single diagnostic read after a timeout: if it fails too, the outcome stays unconfirmed.
+  const afterComponents = await readSchematicComponentsForVerification(ctx).catch(() => undefined);
   const match = findMatchingPlacedComponent(beforeComponents, afterComponents, p);
   if (match) {
     return {
@@ -699,6 +720,46 @@ const modifyPrimitiveInputSchema = z
     }
   });
 
+/** A page-bound snapshot that must name exactly the requested primitive. */
+async function exactScopedSnapshot(
+  ctx: ToolContext,
+  primitiveId: string,
+  scope: NativeSchematicScope,
+) {
+  const snapshot = await getScopedPrimitiveSnapshot(ctx.bridge, primitiveId, scope);
+  if (snapshot.primitiveId !== primitiveId) {
+    throw new TransactionError(
+      'TRANSACTION_INVALID_STATE',
+      'Native snapshot identifies a different primitive than the requested target',
+      { primitiveId },
+    );
+  }
+  return snapshot;
+}
+
+/**
+ * Transactional modify bound to the verified focused page: every snapshot, the write and
+ * any later restore carry that page, so the extension guard refuses a different focus.
+ */
+async function modifyPrimitiveInTransaction(
+  ctx: ToolContext,
+  input: { primitiveId: string; property: Record<string, unknown>; projectId: string },
+  transactionId: string,
+) {
+  const { primitiveId, property, projectId } = input;
+  const manager = transactionManagerForProject(transactionId, projectId);
+  const scope = await assertFocusedSchematicScope(ctx.bridge, projectId);
+  const target = nativeSchematicTarget(scope);
+  return manager.runModify(transactionId, primitiveId, {
+    nativeSchematicScope: scope,
+    getSnapshot: async () => exactScopedSnapshot(ctx, primitiveId, scope),
+    apply: async () =>
+      ctx.bridge.call('schematic.modifyPrimitive', { primitiveId, property, ...target }),
+    restore: async (snapshot) =>
+      ctx.bridge.call('schematic.restorePrimitiveSnapshot', { snapshot, ...target }),
+  });
+}
+
 async function deletePrimitivesInTransaction(
   ctx: ToolContext,
   projectId: string,
@@ -706,9 +767,11 @@ async function deletePrimitivesInTransaction(
   primitiveIds: string[],
 ) {
   const manager = transactionManagerForProject(transactionId, projectId);
+  // Bind every delete (and its later recreate) to the verified page it ran on.
+  const scope = await assertFocusedSchematicScope(ctx.bridge, projectId);
   const snapshots = new Map<string, Awaited<ReturnType<typeof getPrimitiveSnapshot>>>();
   for (const primitiveId of primitiveIds) {
-    const snapshot = await getPrimitiveSnapshot(ctx.bridge, primitiveId);
+    const snapshot = await exactScopedSnapshot(ctx, primitiveId, scope);
     const primitiveKind = snapshot.primitiveKind;
     if (
       typeof primitiveKind !== 'string' ||
@@ -733,11 +796,12 @@ async function deletePrimitivesInTransaction(
     if (!snapshot) throw new Error(`Missing preflight snapshot for ${primitiveId}`);
     const primitiveKind = snapshot.primitiveKind as string;
     const applied = await manager.runDelete(transactionId, primitiveId, {
+      nativeSchematicScope: scope,
       getSnapshot: async () => structuredClone(snapshot),
-      apply: async () => deletePrimitiveExact(ctx.bridge, primitiveId),
-      exists: async () => primitiveExists(ctx.bridge, primitiveId, primitiveKind),
+      apply: async () => deletePrimitiveExact(ctx.bridge, primitiveId, scope),
+      exists: async () => primitiveExists(ctx.bridge, primitiveId, primitiveKind, scope),
       recreate: async (beforeSnapshot) => {
-        const recreated = await recreatePrimitiveSnapshot(ctx.bridge, beforeSnapshot);
+        const recreated = await recreatePrimitiveSnapshot(ctx.bridge, beforeSnapshot, scope);
         return { targetId: recreated.primitiveId, snapshot: recreated.snapshot };
       },
     });
@@ -1330,18 +1394,12 @@ function registerSchematicWriteTools(
           return { success: true, result };
         }
 
-        const manager = transactionManagerForProject(transactionId, projectId);
-        const applied = await manager.runModify(transactionId, primitiveId, {
-          getSnapshot: async () =>
-            ctx.bridge.call('schematic.getPrimitiveSnapshot', { primitiveId }),
-          apply: async () =>
-            ctx.bridge.call('schematic.modifyPrimitive', {
-              primitiveId,
-              property,
-            }),
-          restore: async (snapshot) =>
-            ctx.bridge.call('schematic.restorePrimitiveSnapshot', { snapshot }),
-        });
+        if (!projectId) throw new Error('projectId is required when transactionId is supplied');
+        const applied = await modifyPrimitiveInTransaction(
+          ctx,
+          { primitiveId, property, projectId },
+          transactionId,
+        );
         return {
           success: true,
           result: applied.result,

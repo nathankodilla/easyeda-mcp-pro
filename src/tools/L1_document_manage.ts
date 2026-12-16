@@ -1041,13 +1041,30 @@ function one(role: string, item: unknown): Relation[] | undefined {
   return relation && [relation];
 }
 
+/** Typed ownership of a reuse-module symbol (d.ts ILIB_SymbolItem): owning library, owning
+ * CBB and symbol type are required evidence; libraryType is compared when present. */
+const CBB_SYMBOL_OWNERSHIP = ['libraryUuid', 'cbbUuid', 'type', 'name'] as const;
+const CBB_SYMBOL_OPTIONAL = ['libraryType'] as const;
+
+/** A reuse-module symbol with its typed ownership; missing ownership evidence is unreadable. */
+function cbbSymbolRelation(symbol: unknown): Relation[] | undefined {
+  if (!isRec(symbol)) return undefined;
+  const id = observedId(symbol.uuid);
+  const owned = CBB_SYMBOL_OWNERSHIP.map((key) => observedField(symbol[key]));
+  const optional = CBB_SYMBOL_OPTIONAL.map((key) => observedField(symbol[key]));
+  if (id === undefined || owned.some((field) => field === undefined || field === null))
+    return undefined;
+  if (optional.some((field) => field === undefined)) return undefined;
+  return [['cbbSymbol', id, [...owned, ...optional] as Array<string | null>]];
+}
+
 /** A schematic, every page with its parent schematic, and its reuse-module symbol. */
 function schematicRelations(item: unknown): Relation[] | undefined {
   if (!isRec(item) || !Array.isArray(item.page)) return undefined;
   return joinRelations(
     one('schematic', item),
     ...item.page.map((page) => one('page', page)),
-    optionalChild(item, 'cbbSymbol', (symbol) => one('cbbSymbol', symbol)),
+    optionalChild(item, 'cbbSymbol', cbbSymbolRelation),
   );
 }
 

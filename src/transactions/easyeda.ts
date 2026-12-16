@@ -1,5 +1,9 @@
 import { type TransactionManager } from './manager.js';
-import { type RollbackResult, type TransactionOperation } from './model.js';
+import {
+  type RollbackRestoreResult,
+  type RollbackResult,
+  type TransactionOperation,
+} from './model.js';
 import { snapshotForHash, stableHash } from './stable.js';
 import { assertFocusedSchematicScope, nativeSchematicTarget } from './schematic-scope.js';
 import type { NativeSchematicScope } from './model.js';
@@ -36,23 +40,45 @@ export async function getPrimitiveSnapshot(
   });
 }
 
-/** A drawing ownership witness is intrinsic native state, not transport metadata.
- * Require exact native target evidence on every scoped read, then separate it
+/** The extension guard's evidence is transport metadata, not primitive state.
+ * Require exact native target evidence on every page-bound read, then separate it
  * from the snapshot passed to the transaction hash and native delete guard.
  */
+export async function getScopedPrimitiveSnapshot(
+  bridge: TransactionBridgeCaller,
+  primitiveId: string,
+  scope: NativeSchematicScope,
+  kind?: string,
+): Promise<PrimitiveSnapshotResult> {
+  const result = await bridge.call<Record<string, unknown>, PrimitiveSnapshotResult>(
+    'schematic.getPrimitiveSnapshot',
+    {
+      primitiveId,
+      ...(kind ? { expectedPrimitiveKind: kind } : {}),
+      ...nativeSchematicTarget(scope),
+    },
+  );
+  return withoutVerifiedTargetEvidence(result, scope);
+}
+
+/** A drawing ownership witness is intrinsic native state, not transport metadata. */
 export async function getScopedDrawingSnapshot(
   bridge: TransactionBridgeCaller,
   primitiveId: string,
   kind: string,
   scope: NativeSchematicScope,
 ): Promise<PrimitiveSnapshotResult> {
-  const result = await bridge.call<Record<string, unknown>, PrimitiveSnapshotResult>(
-    'schematic.getPrimitiveSnapshot',
-    { primitiveId, expectedPrimitiveKind: kind, ...nativeSchematicTarget(scope) },
-  );
+  return getScopedPrimitiveSnapshot(bridge, primitiveId, scope, kind);
+}
+
+/** Verify a page-bound response names exactly the bound project/page, then strip the evidence. */
+export function withoutVerifiedTargetEvidence<T extends Record<string, unknown>>(
+  result: T,
+  scope: NativeSchematicScope,
+): T {
   const evidence = result?.targetDocument;
   if (!evidence || typeof evidence !== 'object' || Array.isArray(evidence))
-    throw new Error('Native drawing snapshot target evidence unavailable');
+    throw new Error('Native page-bound read target evidence unavailable');
   const target = evidence as Record<string, unknown>;
   if (
     target.uuid !== scope.documentId ||
@@ -61,9 +87,9 @@ export async function getScopedDrawingSnapshot(
     typeof target.name !== 'string' ||
     !target.name.trim()
   )
-    throw new Error('Native drawing snapshot target does not match the verified project/page');
+    throw new Error('Native page-bound read target does not match the verified project/page');
   const { targetDocument: _transportEvidence, ...snapshot } = result;
-  return snapshot;
+  return snapshot as T;
 }
 
 function isPrimitiveNotFoundError(error: unknown): boolean {
@@ -78,9 +104,14 @@ export async function primitiveExists(
   bridge: TransactionBridgeCaller,
   primitiveId: string,
   expectedPrimitiveKind?: string,
+  nativeScope?: NativeSchematicScope,
 ): Promise<boolean> {
   try {
-    await getPrimitiveSnapshot(bridge, primitiveId, expectedPrimitiveKind);
+    if (nativeScope) {
+      await getScopedPrimitiveSnapshot(bridge, primitiveId, nativeScope, expectedPrimitiveKind);
+    } else {
+      await getPrimitiveSnapshot(bridge, primitiveId, expectedPrimitiveKind);
+    }
     return true;
   } catch (error) {
     if (isPrimitiveNotFoundError(error)) return false;
@@ -141,11 +172,9 @@ export async function recreatePrimitiveSnapshot(
   // actually readable. Compensation runs on uncertain writes as well as
   // explicit rollback: trusting result.snapshot could falsely report a
   // restored wire/net even when the native sheet holds different data.
-  const recreatedSnapshot = await getPrimitiveSnapshot(
-    bridge,
-    result.primitiveId,
-    expectedNativeKind,
-  );
+  const recreatedSnapshot = nativeScope
+    ? await getScopedPrimitiveSnapshot(bridge, result.primitiveId, nativeScope, expectedNativeKind)
+    : await getPrimitiveSnapshot(bridge, result.primitiveId, expectedNativeKind);
   const expected = snapshot as PrimitiveSnapshotResult | null;
   if (
     !recreatedSnapshot ||
@@ -173,9 +202,16 @@ export async function listPrimitiveIds(
     primitiveKind,
     ...(includeNativeParts ? { includeNativeParts: true as const } : {}),
   });
-  return Array.isArray(result?.primitiveIds)
-    ? result.primitiveIds.filter((value): value is string => typeof value === 'string')
-    : [];
+  // An unreadable, malformed or duplicated inventory is never an empty one.
+  const ids: unknown = result?.primitiveIds;
+  if (
+    !Array.isArray(ids) ||
+    ids.some((value) => typeof value !== 'string' || !value.trim()) ||
+    new Set(ids).size !== ids.length
+  ) {
+    throw new Error(`Native ${primitiveKind} primitive inventory is unreadable or incomplete`);
+  }
+  return ids as string[];
 }
 
 const CREATED_ID_KEYS = [
@@ -245,32 +281,34 @@ function asPinNoConnectSnapshot(value: unknown): PinNoConnectSnapshot | undefine
 async function readPinNoConnectSnapshot(
   bridge: TransactionBridgeCaller,
   expected: PinNoConnectSnapshot,
+  nativeScope?: NativeSchematicScope,
 ): Promise<PinNoConnectSnapshot> {
-  const state = await bridge.call<
-    { projectId: string; primitiveId: string; pinNumber: string },
+  const response = await bridge.call<Record<string, unknown>, Record<string, unknown>>(
+    'schematic.getPinNoConnect',
     {
-      componentPrimitiveId?: unknown;
-      pinPrimitiveId?: unknown;
-      pinNumber?: unknown;
-      noConnected?: unknown;
-    }
-  >('schematic.getPinNoConnect', {
-    projectId: expected.projectId,
-    primitiveId: expected.componentPrimitiveId,
-    pinNumber: expected.pinNumber,
-  });
-  if (typeof state?.pinPrimitiveId !== 'string' || typeof state?.noConnected !== 'boolean') {
+      projectId: expected.projectId,
+      primitiveId: expected.componentPrimitiveId,
+      pinNumber: expected.pinNumber,
+      ...(nativeScope ? nativeSchematicTarget(nativeScope) : {}),
+    },
+  );
+  const state = nativeScope ? withoutVerifiedTargetEvidence(response, nativeScope) : response;
+  // The read-back must name the exact requested component and pin, never a fallback.
+  if (
+    typeof state?.pinPrimitiveId !== 'string' ||
+    !state.pinPrimitiveId ||
+    typeof state.noConnected !== 'boolean' ||
+    state.componentPrimitiveId !== expected.componentPrimitiveId ||
+    state.pinNumber !== expected.pinNumber
+  ) {
     throw new TypeError('Pin no-connect rollback verification returned an invalid state');
   }
   return {
     schemaVersion: 'schematic-pin-no-connect-snapshot/v1',
     projectId: expected.projectId,
-    componentPrimitiveId:
-      typeof state.componentPrimitiveId === 'string'
-        ? state.componentPrimitiveId
-        : expected.componentPrimitiveId,
+    componentPrimitiveId: expected.componentPrimitiveId,
     pinPrimitiveId: state.pinPrimitiveId,
-    pinNumber: typeof state.pinNumber === 'string' ? state.pinNumber : expected.pinNumber,
+    pinNumber: expected.pinNumber,
     noConnected: state.noConnected,
   };
 }
@@ -318,6 +356,25 @@ function verifiedRollbackExactId(
   return 'primitiveId' in snapshot && snapshot.primitiveId === requestedId;
 }
 
+/** Read the bound primitive on its own page; unscoped legacy operations keep the plain read. */
+function readBoundSnapshot(
+  bridge: TransactionBridgeCaller,
+  primitiveId: string,
+  scope: NativeSchematicScope | undefined,
+  kind?: string,
+): Promise<PrimitiveSnapshotResult> {
+  return scope
+    ? getScopedPrimitiveSnapshot(bridge, primitiveId, scope, kind)
+    : getPrimitiveSnapshot(bridge, primitiveId, kind);
+}
+
+async function assertBoundFocus(
+  bridge: TransactionBridgeCaller,
+  scope: NativeSchematicScope | undefined,
+): Promise<void> {
+  if (scope) await assertFocusedSchematicScope(bridge, scope.projectId, scope.documentId);
+}
+
 async function rollbackVerifiedCreatedPrimitive(
   bridge: TransactionBridgeCaller,
   operation: Readonly<TransactionOperation>,
@@ -344,10 +401,7 @@ async function rollbackVerifiedCreatedPrimitive(
     !['component', 'wire', 'text', 'rectangle', 'circle', 'polygon'].includes(kind)
   )
     throw new Error('Native created primitive kind is unverified; no delete');
-  const snapshot =
-    kind === 'component'
-      ? await getPrimitiveSnapshot(bridge, operation.target.id, kind)
-      : await getScopedDrawingSnapshot(bridge, operation.target.id, kind, scope);
+  const snapshot = await getScopedPrimitiveSnapshot(bridge, operation.target.id, scope, kind);
   if (
     snapshot.primitiveId !== operation.target.id ||
     snapshot.primitiveKind !== kind ||
@@ -361,6 +415,101 @@ async function rollbackVerifiedCreatedPrimitive(
   await assertFocusedSchematicScope(bridge, scope.projectId, scope.documentId);
 }
 
+/** Restore a modified primitive (or pin flag) on exactly the page it was changed on. */
+async function rollbackModifiedPrimitive(
+  bridge: TransactionBridgeCaller,
+  operation: Readonly<TransactionOperation>,
+): Promise<void> {
+  const snapshot = requireBeforeSnapshot(operation);
+  const scope = operation.nativeSchematicScope;
+  const target = scope ? nativeSchematicTarget(scope) : {};
+  await assertBoundFocus(bridge, scope);
+  const pinSnapshot = asPinNoConnectSnapshot(snapshot);
+  if (pinSnapshot) {
+    await bridge.call('schematic.setPinNoConnect', {
+      projectId: pinSnapshot.projectId,
+      primitiveId: pinSnapshot.componentPrimitiveId,
+      pinNumber: pinSnapshot.pinNumber,
+      noConnected: pinSnapshot.noConnected,
+      ...target,
+    });
+    return;
+  }
+  await bridge.call('schematic.restorePrimitiveSnapshot', { snapshot, ...target });
+}
+
+async function rollbackDeletedPrimitive(
+  bridge: TransactionBridgeCaller,
+  operation: Readonly<TransactionOperation>,
+) {
+  // A failed compensation may have created a replacement despite a
+  // timeout or an unsuccessful readback. A second create is non-
+  // idempotent and can duplicate real schematic connectivity.
+  // Leave the failed transaction locked for native inspection rather
+  // than automatically replaying an ambiguous write.
+  if (operation.state === 'failed' && operation.compensation === 'failed') {
+    throw new Error(
+      'Native delete outcome and prior compensation are unresolved; ' +
+        'inspect the schematic and cold-reopen before any manual recovery',
+    );
+  }
+  const scope = operation.nativeSchematicScope;
+  await assertBoundFocus(bridge, scope);
+  const recreated = await recreatePrimitiveSnapshot(
+    bridge,
+    requireBeforeSnapshot(operation),
+    scope,
+  );
+  await assertBoundFocus(bridge, scope);
+  return { restoredTargetId: recreated.primitiveId };
+}
+
+async function verifyCreatedPrimitiveAbsent(
+  bridge: TransactionBridgeCaller,
+  operation: Readonly<TransactionOperation>,
+): Promise<boolean> {
+  const scope = operation.nativeSchematicScope;
+  const kind = scope
+    ? (operation.afterSnapshot as PrimitiveSnapshotResult | undefined)?.primitiveKind
+    : undefined;
+  await assertBoundFocus(bridge, scope);
+  const absent = !(await primitiveExists(bridge, operation.target.id, kind, scope));
+  await assertBoundFocus(bridge, scope);
+  return absent;
+}
+
+async function verifyRestoredPrimitive(
+  bridge: TransactionBridgeCaller,
+  operation: Readonly<TransactionOperation>,
+  restoreResult: Readonly<RollbackRestoreResult>,
+): Promise<boolean> {
+  const beforeSnapshot = requireBeforeSnapshot(operation);
+  const pinSnapshot = asPinNoConnectSnapshot(beforeSnapshot);
+  // A native-scoped Ground deletion must be verified through a fresh,
+  // explicitly typed bridge read instead of a generic snapshot.
+  const expectedNativeKind =
+    operation.kind === 'delete' ? nativeGroundReadKind(beforeSnapshot) : undefined;
+  const scope = operation.nativeSchematicScope;
+  const requestedId = restoreResult.restoredTargetId ?? operation.target.id;
+  await assertBoundFocus(bridge, scope);
+  const snapshot = pinSnapshot
+    ? await readPinNoConnectSnapshot(bridge, pinSnapshot, scope)
+    : await readBoundSnapshot(bridge, requestedId, scope, expectedNativeKind);
+  await assertBoundFocus(bridge, scope);
+  if (!verifiedRollbackExactId(snapshot, requestedId, pinSnapshot)) return false;
+  if (!operation.beforeHash) return false;
+  return stableHash(snapshotForHash(snapshot, operation.snapshotHashMode)) === operation.beforeHash;
+}
+
+/** This rollback restores schematic primitives only; a PCB operation needs PCB-bound hooks. */
+function assertSchematicOperation(operation: Readonly<TransactionOperation>): void {
+  if (operation.target.type !== 'schematic-primitive' || operation.nativePcbScope) {
+    throw new Error(
+      'PCB primitive operations cannot be restored through the schematic rollback; no native call was sent',
+    );
+  }
+}
+
 export async function rollbackEasyedaTransaction(
   manager: TransactionManager,
   transactionId: string,
@@ -368,86 +517,21 @@ export async function rollbackEasyedaTransaction(
 ): Promise<RollbackResult> {
   return manager.rollback(transactionId, {
     restore: async (operation) => {
+      assertSchematicOperation(operation);
       switch (operation.kind) {
         case 'create':
           await rollbackVerifiedCreatedPrimitive(bridge, operation);
           return;
-        case 'modify': {
-          const snapshot = requireBeforeSnapshot(operation);
-          const pinSnapshot = asPinNoConnectSnapshot(snapshot);
-          if (pinSnapshot) {
-            await bridge.call('schematic.setPinNoConnect', {
-              projectId: pinSnapshot.projectId,
-              primitiveId: pinSnapshot.componentPrimitiveId,
-              pinNumber: pinSnapshot.pinNumber,
-              noConnected: pinSnapshot.noConnected,
-            });
-            return;
-          }
-          await bridge.call('schematic.restorePrimitiveSnapshot', { snapshot });
+        case 'modify':
+          await rollbackModifiedPrimitive(bridge, operation);
           return;
-        }
-        case 'delete': {
-          // A failed compensation may have created a replacement despite a
-          // timeout or an unsuccessful readback. A second create is non-
-          // idempotent and can duplicate real schematic connectivity.
-          // Leave the failed transaction locked for native inspection rather
-          // than automatically replaying an ambiguous write.
-          if (operation.state === 'failed' && operation.compensation === 'failed') {
-            throw new Error(
-              'Native delete outcome and prior compensation are unresolved; ' +
-                'inspect the schematic and cold-reopen before any manual recovery',
-            );
-          }
-          const scope = operation.nativeSchematicScope;
-          if (scope) {
-            await assertFocusedSchematicScope(bridge, scope.projectId, scope.documentId);
-          }
-          const recreated = await recreatePrimitiveSnapshot(
-            bridge,
-            requireBeforeSnapshot(operation),
-            scope,
-          );
-          if (scope) {
-            await assertFocusedSchematicScope(bridge, scope.projectId, scope.documentId);
-          }
-          return { restoredTargetId: recreated.primitiveId };
-        }
+        case 'delete':
+          return rollbackDeletedPrimitive(bridge, operation);
       }
     },
-    verify: async (operation, restoreResult) => {
-      if (operation.kind === 'create') {
-        const scope = operation.nativeSchematicScope;
-        const kind = scope
-          ? (operation.afterSnapshot as PrimitiveSnapshotResult | undefined)?.primitiveKind
-          : undefined;
-        if (scope) await assertFocusedSchematicScope(bridge, scope.projectId, scope.documentId);
-        const absent = !(await primitiveExists(bridge, operation.target.id, kind));
-        if (scope) await assertFocusedSchematicScope(bridge, scope.projectId, scope.documentId);
-        return absent;
-      }
-      const beforeSnapshot = requireBeforeSnapshot(operation);
-      const pinSnapshot = asPinNoConnectSnapshot(beforeSnapshot);
-      // A native-scoped Ground deletion must be verified through a fresh,
-      // explicitly typed bridge read instead of a generic snapshot.
-      const expectedNativeKind =
-        operation.kind === 'delete' ? nativeGroundReadKind(beforeSnapshot) : undefined;
-      const scope = operation.nativeSchematicScope;
-      if (scope) await assertFocusedSchematicScope(bridge, scope.projectId, scope.documentId);
-      const snapshot = pinSnapshot
-        ? await readPinNoConnectSnapshot(bridge, pinSnapshot)
-        : await getPrimitiveSnapshot(
-            bridge,
-            restoreResult.restoredTargetId ?? operation.target.id,
-            expectedNativeKind,
-          );
-      if (scope) await assertFocusedSchematicScope(bridge, scope.projectId, scope.documentId);
-      const requestedId = restoreResult.restoredTargetId ?? operation.target.id;
-      if (!verifiedRollbackExactId(snapshot, requestedId, pinSnapshot)) return false;
-      if (!operation.beforeHash) return false;
-      return (
-        stableHash(snapshotForHash(snapshot, operation.snapshotHashMode)) === operation.beforeHash
-      );
-    },
+    verify: async (operation, restoreResult) =>
+      operation.kind === 'create'
+        ? verifyCreatedPrimitiveAbsent(bridge, operation)
+        : verifyRestoredPrimitive(bridge, operation, restoreResult),
   });
 }

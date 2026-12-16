@@ -3,6 +3,7 @@ import { type ToolDefinition, type ToolContext } from './types.js';
 import { type EnvConfig } from '../config/env.js';
 import { readStable } from '../live/readback.js';
 import { fetchComponentPins } from './schematic-helpers.js';
+import { isBridgeTimeout } from './native-call.js';
 import {
   assertSchematicReadScopeSupported,
   componentReadScope,
@@ -213,14 +214,24 @@ function minimalSearchDeviceItem(item: SearchDeviceItem): SearchDeviceItem {
   return minimal;
 }
 
+/**
+ * Focused-page component count from the bridge envelope. A bare array carries no total and a
+ * total smaller than the returned page contradicts itself: neither is complete evidence.
+ */
 function componentCountFromReadback(result: unknown): number | undefined {
-  if (Array.isArray(result)) return result.length;
-  if (!result || typeof result !== 'object') return undefined;
-
+  if (!result || typeof result !== 'object' || Array.isArray(result)) return undefined;
   const { total, items } = result as { total?: unknown; items?: unknown };
   if (!Array.isArray(items)) return undefined;
-  if (typeof total === 'number' && Number.isInteger(total) && total >= items.length) return total;
-  return items.length;
+  if (typeof total === 'number' && Number.isSafeInteger(total) && total >= items.length)
+    return total;
+  return undefined;
+}
+
+/** The invocation-wide refusal that follows a timeout (document targeting) is a timeout too. */
+function bridgeTimeoutLocked(err: unknown): boolean {
+  return (
+    !!err && typeof err === 'object' && (err as { code?: unknown }).code === 'BRIDGE_TIMEOUT_LOCKED'
+  );
 }
 
 function registerSchematicReadTools(
@@ -1112,8 +1123,10 @@ function registerSchematicReadTools(
       let netlistValidation: unknown;
 
       try {
+        // A write lands on the focused page: verify that page, never the native all-pages default.
         const components = await ctx.bridge.call('schematic.listComponents', {
           projectId: p.projectId,
+          allPages: false,
           limit: 500,
           offset: 0,
         });
@@ -1133,9 +1146,11 @@ function registerSchematicReadTools(
             }
           }
         } else {
-          warnings.push('Component read-back returned a non-array response.');
+          warnings.push('Component read-back returned an incomplete or non-envelope response.');
         }
       } catch (err) {
+        // A timed-out read stays typed: no further native call follows it.
+        if (isBridgeTimeout(err) || bridgeTimeoutLocked(err)) throw err;
         warnings.push(
           `Component read-back unavailable: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -1149,6 +1164,7 @@ function registerSchematicReadTools(
         });
         netlistAvailable = true;
       } catch (err) {
+        if (isBridgeTimeout(err) || bridgeTimeoutLocked(err)) throw err;
         warnings.push(
           `Netlist validation unavailable: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -1610,6 +1626,8 @@ function registerSchematicReadTools(
         const [componentResult, netResult] = await Promise.all([
           ctx.bridge.call('schematic.listComponents', {
             projectId,
+            // Nets are a focused-page read; components must share that scope.
+            allPages: false,
             limit: componentLimit,
             offset: 0,
           }),
@@ -1783,6 +1801,8 @@ function registerSchematicReadTools(
         const [componentResult, netResult] = await Promise.all([
           ctx.bridge.call('schematic.listComponents', {
             projectId,
+            // Nets are a focused-page read; components must share that scope.
+            allPages: false,
             limit: componentLimit,
             offset: 0,
           }),

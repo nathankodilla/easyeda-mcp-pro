@@ -5,13 +5,32 @@ import { type ToolContext } from '../../../src/tools/types.js';
 import { registerSchematicReadTools } from '../../../src/tools/L1_schematic_read.js';
 import { registerSchematicWriteTools } from '../../../src/tools/L1_schematic_write.js';
 import { EnvSchema } from '../../../src/config/env.js';
-import { resetGlobalTransactionManagerForTests } from '../../../src/transactions/index.js';
+import {
+  resetGlobalTransactionManagerForTests,
+  rollbackEasyedaTransaction,
+} from '../../../src/transactions/index.js';
+import { withSchematicPageGuard } from '../../fixtures/schematic-page-guard.js';
 import {
   schematicReadScopeInputSchema,
   scopeErrorDiagnostics,
   scopeErrorFields,
   resolveSheetInfoScope,
 } from '../../../src/tools/schematic-read-scope.js';
+
+const PAGE_1 = { projectId: 'proj-1', pageId: 'page-1' };
+
+/** Native focus reads (api.read) reporting the given focused project/page. */
+function focusedPage(params: { path?: string }, page: { projectId: string; pageId: string }) {
+  return {
+    result:
+      params.path === 'DMT_Project.getCurrentProjectInfo'
+        ? { uuid: page.projectId }
+        : { uuid: page.pageId, parentProjectUuid: page.projectId, documentType: 1 },
+  };
+}
+
+/** The bridge's complete focused-page component inventory shape ({ total, items }). */
+const inventory = (items: unknown[]) => ({ total: items.length, items });
 
 describe('Schematic Tools', () => {
   let registry: ToolRegistry;
@@ -926,10 +945,12 @@ describe('Schematic Tools', () => {
 
   it('easyeda_schematic_place_component supports dry-run collision warnings', async () => {
     const tool = registry.get('easyeda_schematic_place_component');
-    bridgeCall.mockResolvedValueOnce([
-      { reference: 'R1', position: { x: 105, y: 203 } },
-      { reference: 'C1', position: { x: 400, y: 400 } },
-    ]);
+    bridgeCall.mockResolvedValueOnce(
+      inventory([
+        { reference: 'R1', position: { x: 105, y: 203 } },
+        { reference: 'C1', position: { x: 400, y: 400 } },
+      ]),
+    );
 
     const result = await tool?.handler(context, {
       deviceItem: { libraryUuid: 'lib-uuid', uuid: 'device-uuid' },
@@ -965,12 +986,14 @@ describe('Schematic Tools', () => {
   it('easyeda_schematic_place_component can verify write readback', async () => {
     const tool = registry.get('easyeda_schematic_place_component');
     bridgeCall
-      .mockResolvedValueOnce([{ reference: 'R1', position: { x: 10, y: 10 } }])
+      .mockResolvedValueOnce(inventory([{ reference: 'R1', position: { x: 10, y: 10 } }]))
       .mockResolvedValueOnce({ componentId: 'comp-123' })
-      .mockResolvedValueOnce([
-        { reference: 'R1', position: { x: 10, y: 10 } },
-        { reference: 'R2', position: { x: 100, y: 200 } },
-      ]);
+      .mockResolvedValueOnce(
+        inventory([
+          { reference: 'R1', position: { x: 10, y: 10 } },
+          { reference: 'R2', position: { x: 100, y: 200 } },
+        ]),
+      );
 
     const result = await tool?.handler(context, {
       deviceItem: { libraryUuid: 'lib-uuid', uuid: 'device-uuid' },
@@ -1022,7 +1045,7 @@ describe('Schematic Tools', () => {
 
   it('reports an unconfirmed write rather than success when post-write readback fails', async () => {
     const tool = registry.get('easyeda_schematic_place_component');
-    bridgeCall.mockResolvedValueOnce([]);
+    bridgeCall.mockResolvedValueOnce(inventory([]));
     bridgeCall.mockResolvedValueOnce({ primitiveId: 'just-created' });
     bridgeCall.mockRejectedValueOnce(new Error('native inventory read failed'));
     const result = await tool?.handler(context, {
@@ -1046,16 +1069,18 @@ describe('Schematic Tools', () => {
 
   it('rejects false-positive subpart verification even if the component count increased', async () => {
     const tool = registry.get('easyeda_schematic_place_component');
-    bridgeCall.mockResolvedValueOnce([]);
+    bridgeCall.mockResolvedValueOnce(inventory([]));
     bridgeCall.mockResolvedValueOnce({ primitiveId: 'created-2' });
-    bridgeCall.mockResolvedValueOnce([
-      {
-        primitiveId: 'created-2',
-        reference: 'U997',
-        uniqueId: 'gge9970',
-        subPartName: 'OPA2333AIDR.2',
-      },
-    ]);
+    bridgeCall.mockResolvedValueOnce(
+      inventory([
+        {
+          primitiveId: 'created-2',
+          reference: 'U997',
+          uniqueId: 'gge9970',
+          subPartName: 'OPA2333AIDR.2',
+        },
+      ]),
+    );
     const result = await tool?.handler(context, {
       deviceItem: { libraryUuid: 'lib-uuid', uuid: 'device-uuid' },
       x: 1800,
@@ -1118,11 +1143,11 @@ describe('Schematic Tools', () => {
     };
     const after =
       'after' in options && options.after ? [{ ...expected, ...options.after[0] }] : [expected];
-    bridgeCall.mockResolvedValueOnce(('before' in options && options.before) || []);
+    bridgeCall.mockResolvedValueOnce(inventory(('before' in options && options.before) || []));
     bridgeCall.mockResolvedValueOnce(
       ('result' in options && options.result) || { primitiveId: 'placed-1' },
     );
-    bridgeCall.mockResolvedValueOnce(after);
+    bridgeCall.mockResolvedValueOnce(inventory(after));
     const result = await tool?.handler(context, {
       deviceItem: { libraryUuid: 'lib-uuid', uuid: 'device-uuid' },
       x: 1400,
@@ -1349,7 +1374,9 @@ describe('Schematic Tools', () => {
     const manager = resetGlobalTransactionManagerForTests();
     const transaction = manager.begin({ documentId: 'proj-1' });
     let snapshotRead = 0;
-    bridgeCall.mockImplementation(async (method: string) => {
+    context.bridge.call = withSchematicPageGuard(bridgeCall, () => PAGE_1);
+    bridgeCall.mockImplementation(async (method: string, params: any) => {
+      if (method === 'api.read') return focusedPage(params, PAGE_1);
       if (method === 'schematic.getPrimitiveSnapshot') {
         snapshotRead += 1;
         return {
@@ -1372,10 +1399,23 @@ describe('Schematic Tools', () => {
     });
 
     expect(bridgeCall.mock.calls.map((call: any[]) => call[0])).toEqual([
+      'api.read',
+      'api.read',
       'schematic.getPrimitiveSnapshot',
       'schematic.modifyPrimitive',
       'schematic.getPrimitiveSnapshot',
     ]);
+    // Every native call of the transactional modify is bound to the verified page.
+    for (const [, params] of bridgeCall.mock.calls.slice(2)) {
+      expect(params).toMatchObject({
+        expectedProjectUuid: 'proj-1',
+        expectedSchematicPageUuid: 'page-1',
+      });
+    }
+    expect(manager.get(transaction.id).operations[0]?.nativeSchematicScope).toEqual({
+      projectId: 'proj-1',
+      documentId: 'page-1',
+    });
     expect(result).toMatchObject({
       success: true,
       transaction: {
@@ -1400,7 +1440,9 @@ describe('Schematic Tools', () => {
     };
     let current = structuredClone(before);
     let snapshotCalls = 0;
+    context.bridge.call = withSchematicPageGuard(bridgeCall, () => PAGE_1);
     bridgeCall.mockImplementation(async (method: string, params: any) => {
+      if (method === 'api.read') return focusedPage(params, PAGE_1);
       if (method === 'schematic.getPrimitiveSnapshot') {
         snapshotCalls += 1;
         if (snapshotCalls === 2) throw new Error('post-write read failed');
@@ -1433,10 +1475,77 @@ describe('Schematic Tools', () => {
     expect(current).toEqual(before);
     expect(bridgeCall).toHaveBeenCalledWith('schematic.restorePrimitiveSnapshot', {
       snapshot: before,
+      expectedProjectUuid: 'proj-1',
+      expectedSchematicPageUuid: 'page-1',
     });
     expect(manager.get(transaction.id)).toMatchObject({
       state: 'active',
       operations: [expect.objectContaining({ state: 'cancelled', compensation: 'restored' })],
+    });
+  });
+
+  it('never rolls a targeted page modification back onto another page with the same primitive ID', async () => {
+    // Codex R8 #3: pages A and B both hold text t1 (X=90 on A, X=10 on B). A targeted
+    // transaction changes B to X=80, then focus returns to A before the rollback.
+    const tool = registry.get('easyeda_schematic_modify_primitive');
+    const manager = resetGlobalTransactionManagerForTests();
+    const transaction = manager.begin({ documentId: 'proj-1' });
+    const text = (x: number) => ({
+      schemaVersion: 'schematic-primitive-snapshot/v1',
+      primitiveId: 't1',
+      primitiveKind: 'text',
+      property: { x },
+    });
+    const pages: Record<string, ReturnType<typeof text>> = { A: text(90), B: text(10) };
+    let focus = 'B';
+    context.bridge.call = withSchematicPageGuard(bridgeCall, () => ({
+      projectId: 'proj-1',
+      pageId: focus,
+    }));
+    bridgeCall.mockImplementation(async (method: string, params: any) => {
+      if (method === 'api.read') return focusedPage(params, { projectId: 'proj-1', pageId: focus });
+      // Native snapshot/modify/restore act on whatever page is focused.
+      if (method === 'schematic.getPrimitiveSnapshot') return structuredClone(pages[focus]);
+      if (method === 'schematic.modifyPrimitive') {
+        pages[focus] = text(params.property.x);
+        return { result: true };
+      }
+      if (method === 'schematic.restorePrimitiveSnapshot') {
+        pages[focus] = structuredClone(params.snapshot);
+        return { restored: true };
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+
+    const modified = await tool?.handler(context, {
+      projectId: 'proj-1',
+      transactionId: transaction.id,
+      primitiveId: 't1',
+      property: { x: 80 },
+      confirmWrite: true,
+    });
+    expect(modified).toMatchObject({ success: true });
+    expect(pages).toMatchObject({ A: { property: { x: 90 } }, B: { property: { x: 80 } } });
+
+    focus = 'A';
+    await expect(
+      rollbackEasyedaTransaction(manager, transaction.id, context.bridge),
+    ).rejects.toMatchObject({ code: 'TRANSACTION_ROLLBACK_FAILED' });
+    // No write reached page A; B keeps its change until its own page is focused.
+    expect(pages).toMatchObject({ A: { property: { x: 90 } }, B: { property: { x: 80 } } });
+    expect(bridgeCall).not.toHaveBeenCalledWith(
+      'schematic.restorePrimitiveSnapshot',
+      expect.objectContaining({ expectedSchematicPageUuid: 'A' }),
+    );
+
+    focus = 'B';
+    const rolledBack = await rollbackEasyedaTransaction(manager, transaction.id, context.bridge);
+    expect(rolledBack.transaction).toMatchObject({ state: 'rolled-back', rollbackComplete: true });
+    expect(pages).toMatchObject({ A: { property: { x: 90 } }, B: { property: { x: 10 } } });
+    expect(bridgeCall).toHaveBeenCalledWith('schematic.restorePrimitiveSnapshot', {
+      snapshot: text(10),
+      expectedProjectUuid: 'proj-1',
+      expectedSchematicPageUuid: 'B',
     });
   });
 
@@ -2760,7 +2869,9 @@ describe('Schematic Tools', () => {
   it('easyeda_schematic_verify_write returns component delta and netlist readback', async () => {
     const tool = registry.get('easyeda_schematic_verify_write');
     bridgeCall
-      .mockResolvedValueOnce([{ reference: 'R1' }, { reference: 'R2' }, { reference: 'C1' }])
+      .mockResolvedValueOnce(
+        inventory([{ reference: 'R1' }, { reference: 'R2' }, { reference: 'C1' }]),
+      )
       .mockResolvedValueOnce({ valid: true, nets: [{ netName: 'OUT' }] });
 
     const result = await tool?.handler(context, {
@@ -2773,6 +2884,7 @@ describe('Schematic Tools', () => {
 
     expect(bridgeCall).toHaveBeenNthCalledWith(1, 'schematic.listComponents', {
       projectId: 'proj-123',
+      allPages: false,
       limit: 500,
       offset: 0,
     });
@@ -3246,8 +3358,10 @@ describe('Schematic Tools', () => {
         componentLimit: 500,
       });
 
+      // Components share the focused-page scope of the (focused-only) net read.
       expect(bridgeCall).toHaveBeenCalledWith('schematic.listComponents', {
         projectId: 'servo-module',
+        allPages: false,
         limit: 500,
         offset: 0,
       });
