@@ -231,15 +231,25 @@ async function runWrite<S>(
 
 type StateReader<S> = (ctx: ToolContext, pin: PinnedTargetDocument) => Promise<S>;
 
+/** A post-write read: a timeout stays typed (timedOut) so it can never read as applied. */
+export interface AfterRead<S> {
+  state?: S;
+  error?: string;
+  timedOut?: boolean;
+}
+
 async function readAfter<S>(
   ctx: ToolContext,
   read: StateReader<S>,
   pin: PinnedTargetDocument,
-): Promise<{ state?: S; error?: string }> {
+): Promise<AfterRead<S>> {
   try {
     return { state: await read(ctx, pin) };
   } catch (error) {
-    return { error: describeError(error, 'read-back') };
+    return {
+      error: describeError(error, 'read-back'),
+      ...(isBridgeTimeout(error) ? { timedOut: true } : {}),
+    };
   }
 }
 
@@ -252,7 +262,7 @@ function readAfterWrite<S>(
   op: NativeOp<S>,
   pin: PinnedTargetDocument,
   run: WriteRun,
-): Promise<{ state?: S; error?: string }> {
+): Promise<AfterRead<S>> {
   if (run.error === undefined) return readAfter(ctx, op.readState, pin);
   if (refusedBeforeNative(run.error)) return Promise.resolve({});
   if (!isBridgeTimeout(run.error)) return readAfter(ctx, op.readState, pin);
@@ -282,7 +292,7 @@ function applyResult<S>(
   op: NativeOp<S>,
   run: WriteRun,
   before: S,
-  after: { state?: S; error?: string },
+  after: AfterRead<S>,
 ): NativeOpOutput {
   const readBack = {
     before: op.summarize(before),
@@ -304,8 +314,10 @@ function applyResult<S>(
     );
   }
   if (after.state === undefined) {
+    // A timed-out verification read proves nothing and may still be followed by a late
+    // native effect: unknown, so the admission is settled before it is released.
     return buildOpOutput(frame, [], {
-      writeOutcome: 'applied',
+      writeOutcome: after.timedOut === true ? 'unknown' : 'applied',
       verified: false,
       readBack,
       errors: [`READ_BACK_FAILED: ${after.error ?? 'no state'} Native acknowledged the write.`],

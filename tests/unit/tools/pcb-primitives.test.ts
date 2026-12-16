@@ -625,7 +625,7 @@ describe('PCB primitive tools', () => {
       expect(result?.error).toContain('must not be retried');
     });
 
-    it('reports applied_unacknowledged when a timed-out create left one matching component', async () => {
+    it('keeps a timed-out create unknown even when one matching component appeared (R7 #19)', async () => {
       native(
         {
           'LIB_Device.get': () => ({ uuid: 'dev-1', libraryUuid: 'lib-1' }),
@@ -642,10 +642,14 @@ describe('PCB primitive tools', () => {
 
       expect(result).toMatchObject({
         success: false,
-        writeOutcome: 'applied_unacknowledged',
+        writeOutcome: 'unknown',
         verified: false,
-        primitiveId: 'c-new',
+        readBack: { candidatePrimitiveId: 'c-new' },
       });
+      expect(result).not.toHaveProperty('primitiveId');
+      expect(result?.error).toContain('CANDIDATE_UNCONFIRMED');
+      // The ambiguous settlement is kept: the next PCB write is refused until inspected.
+      expect(getOpenGroup('pcb-focused')).toMatchObject({ owner: 'ungrouped-write' });
     });
 
     it('treats a native undefined create with no new component as not applied', async () => {

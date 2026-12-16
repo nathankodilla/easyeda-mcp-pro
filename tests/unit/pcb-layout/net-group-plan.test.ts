@@ -6,6 +6,7 @@ import {
   checkDiffPairReadBack,
   checkFanoutReadBack,
   checkNetGroupReadBack,
+  copperLayerState,
   countCopperLayers,
   countCopperTrackRows,
   freshCustomLayerProblems,
@@ -188,6 +189,51 @@ describe('layer planning', () => {
     );
     expect([1, 2, 15, 30, 44].every(isCopperLayerId)).toBe(true);
     expect([3, 11, 12, 14, 45, 71, 15.5].some(isCopperLayerId)).toBe(false);
+  });
+
+  it('rejects layer statuses outside EPCB_LayerStatus (0, 1, 2) (review R7 #21)', () => {
+    const row = (id: number, layerStatus: unknown) => ({
+      id,
+      name: `L${id}`,
+      type: 'SIGNAL',
+      layerStatus,
+    });
+    // The reproduced fallback: copper 1, 2, 15, 16 with invalid inner statuses of 99.
+    expect(normalizeLayers([row(1, 1), row(2, 1), row(15, 99), row(16, 99)])).toBeUndefined();
+    for (const bad of [-1, 3, 1.5, NaN, '1', null, true]) {
+      expect(normalizeLayers([row(1, 1), row(2, bad)]), String(bad)).toBeUndefined();
+    }
+    expect(normalizeLayers([row(1, 1), row(2, 2), row(15, 0)])).toHaveLength(3);
+  });
+
+  it('derives a fallback copper count only from a plausible, complete stack-up', () => {
+    const row = (id: number, layerStatus = 1, type = 'SIGNAL') => ({
+      id,
+      name: `L${id}`,
+      type,
+      layerStatus,
+    });
+    const state = (rows: unknown[]) => copperLayerState(normalizeLayers(rows)!, undefined);
+    expect(state([row(1), row(2), row(15), row(16), row(17, 0)])).toMatchObject({
+      copperLayerCount: 4,
+      source: 'getAllLayers',
+    });
+    const implausible: unknown[][] = [
+      [],
+      [row(3, 1, 'SILKSCREEN')],
+      [row(1), row(15), row(16)],
+      [row(1), row(2, 0)],
+      [row(1), row(2), row(15)],
+      [row(1, 1, 'OTHER'), row(2)],
+    ];
+    for (const rows of implausible) {
+      expect(() => state(rows), JSON.stringify(rows)).toThrow(/plausible/);
+    }
+    // The native counter still wins when it answered.
+    expect(copperLayerState([], 6)).toMatchObject({
+      copperLayerCount: 6,
+      source: 'getTheNumberOfCopperLayers',
+    });
   });
 
   it('accepts only a plausible native copper layer count', () => {

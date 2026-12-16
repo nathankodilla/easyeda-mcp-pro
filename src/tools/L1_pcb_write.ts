@@ -16,9 +16,11 @@ import { getGlobalTransactionManager, type TransactionManager } from '../transac
 import {
   callNative,
   isBridgeTimeout,
+  nativePrimitiveId,
   nativeState,
   writeOutcomeForError,
   writeOutcomeSchema,
+  type WriteOutcome,
 } from './native-call.js';
 import {
   UNGROUPED_DANGLING_HINT,
@@ -49,11 +51,14 @@ import {
   handlePcbPlaceComponent,
   pcbPlaceComponentInputSchema,
   pcbPlaceComponentOutputSchema,
+  readBackIdentityError,
+  validIdInventory,
 } from './L1_pcb_primitives.js';
 import {
   admittedPcbHandler,
   appliesInApplyMode,
   appliesUnlessPreview,
+  resultOutcomeUnknown,
 } from './pcb-writer-admission.js';
 
 const layoutPointSchema = z.object({
@@ -226,10 +231,48 @@ function failedInstanceRebuild(error: unknown, admission: PcbWriterAdmission) {
   return failedRebuildCopper(marked ? `${text} ${danglingHint(admission)}` : text);
 }
 
+/** A per-pour result whose post-state is proven (rebuilt or verified no copper). */
+function instanceItemResolved(item: unknown): boolean {
+  return (
+    isPlainRecord(item) &&
+    item.verified === true &&
+    (item.status === 'rebuilt' || item.status === 'no-copper')
+  );
+}
+
+/**
+ * A returned legacy rebuild whose native rebuild ran (attemptedCount > 0, or an unreadable
+ * count) without every attempted pour proven: the late or partial copper state is unknown.
+ */
+export function instanceRebuildUnresolved(out: unknown): boolean {
+  if (!isPlainRecord(out)) return true;
+  const attempted = out.attemptedCount;
+  if (attempted === 0) return false;
+  if (typeof attempted !== 'number' || !Number.isInteger(attempted) || attempted < 0) return true;
+  const results = out.results;
+  if (!Array.isArray(results) || results.length < attempted) return true;
+  return !results.every(instanceItemResolved);
+}
+
+/** Settle an attempted-but-unresolved returned rebuild before the admission is released. */
+function settledInstanceRebuild(
+  out: PcbRebuildCopperOutput,
+  admission: PcbWriterAdmission,
+): PcbRebuildCopperOutput {
+  if (!instanceRebuildUnresolved(out)) return out;
+  const marked = admission.settleAmbiguous('legacy copper rebuild attempted but not verified');
+  const base = isPlainRecord(out)
+    ? out
+    : failedRebuildCopper('pcb.rebuildCopper returned an unexpected shape.');
+  const lead = typeof base.error === 'string' && base.error !== '' ? `${base.error} ` : '';
+  const text = `${lead}The rebuild ran but was not verified for every pour; the copper state is unknown. Inspect the active PCB before retrying.`;
+  return { ...base, success: false, error: marked ? `${text} ${danglingHint(admission)}` : text };
+}
+
 /**
  * Legacy per-instance path: bridge pcb.rebuildCopper (net/layer/pourIds filters), also the
  * auto fallback. It runs under the shared PCB writer admission, taken right before the
- * dispatch and held until any ambiguous outcome is settled.
+ * dispatch and held until any ambiguous outcome (thrown or returned) is settled.
  */
 async function rebuildCopperByInstance(
   ctx: ToolContext,
@@ -240,10 +283,11 @@ async function rebuildCopperByInstance(
   const admission = admitPcbWrite(pinned.uuid);
   if ('refusal' in admission) return failedRebuildCopper(admission.refusal);
   try {
-    return await ctx.bridge.call<Record<string, unknown>, PcbRebuildCopperOutput>(
+    const out = await ctx.bridge.call<Record<string, unknown>, PcbRebuildCopperOutput>(
       'pcb.rebuildCopper',
       withPinnedTarget(bridgeParams, pinned),
     );
+    return settledInstanceRebuild(out, admission);
   } catch (error) {
     return failedInstanceRebuild(error, admission);
   } finally {
@@ -473,7 +517,9 @@ const pcbPolygonSourceSchema = z
 const pcbRegionPolygonSchema = z
   .union([pcbPolygonSourceSchema, z.array(pcbPolygonSourceSchema).min(1)])
   .describe(
-    'One EasyEDA polygon source array, or an array of source arrays for a complex polygon with multiple contours.',
+    'One EasyEDA polygon source array (a single contour). PCB_PrimitiveRegion.create takes an ' +
+      'IPCB_Polygon, so nested contour arrays (multi-contour/complex polygons) are refused ' +
+      'before any write (writeOutcome not_attempted).',
   );
 const pcbRegionRuleTypeSchema = z.enum([
   'NO_COMPONENTS',
@@ -546,10 +592,18 @@ const pcbRegionReadBackSchema = z.object({
 
 const pcbAddRegionOutputSchema = z.object({
   success: z.boolean(),
+  writeOutcome: writeOutcomeSchema.describe(
+    'applied only with an exact, fresh read-back; not_applied when the region inventory read ' +
+      'back equal to the baseline; unknown when the outcome could not be attributed or proven.',
+  ),
   primitiveId: z.string().optional(),
   ruleType: z.array(pcbRegionRuleTypeSchema).optional(),
   ruleTypeValues: z.array(z.number().int()).optional(),
   readBack: pcbRegionReadBackSchema.optional(),
+  candidatePrimitiveIds: z
+    .array(z.string())
+    .optional()
+    .describe('Regions added since the baseline that could not be attributed to this call.'),
   rolledBack: z.boolean().optional(),
   error: z.string().optional(),
 });
@@ -578,169 +632,287 @@ function regionReadBackMatches(
   return JSON.stringify(item.polygonSource) === JSON.stringify(expected.polygon);
 }
 
-const pcbRegionCreateResultSchema = z.object({
-  result: z.object({
-    state: z.object({ PrimitiveId: z.string().min(1) }),
-  }),
-});
-
-function primitiveIdFromApiCall(value: unknown): string | undefined {
-  const parsed = pcbRegionCreateResultSchema.safeParse(value);
-  return parsed.success ? parsed.data.result.state.PrimitiveId : undefined;
+/**
+ * The region identity PCB_PrimitiveRegion.create returned (api.call `{result: {state}}`), when
+ * observable: a serialised getter failure (`ERROR: ...`) is not an identity.
+ */
+function regionIdFromApiCall(value: unknown): string | undefined {
+  const id = nativePrimitiveId(isPlainRecord(value) ? value.result : undefined);
+  return id === undefined || id.startsWith('ERROR:') ? undefined : id;
 }
 
 const REGION_PAGE_SIZE = 200;
 const REGION_MAX_PAGES = 100;
 
+function regionInventoryUnreadable(detail: string): Error {
+  return new Error(`PCB region inventory unreadable: ${detail}.`);
+}
+
+/** One pcb.listRegions page; missing items/total fields are unreadable, never empty. */
+function regionPage(
+  result: unknown,
+  expectedTotal: number | undefined,
+): { total: number; items: PcbRegionListItem[] } {
+  if (!isPlainRecord(result) || !Array.isArray(result.items)) {
+    throw regionInventoryUnreadable('pcb.listRegions returned no items list');
+  }
+  const total = result.total;
+  if (typeof total !== 'number' || !Number.isInteger(total) || total < 0) {
+    throw regionInventoryUnreadable('pcb.listRegions returned no total');
+  }
+  if (expectedTotal !== undefined && total !== expectedTotal) {
+    throw regionInventoryUnreadable('the region total changed between pages');
+  }
+  const parsed = z.array(pcbRegionReadBackSchema).safeParse(result.items);
+  if (!parsed.success)
+    throw regionInventoryUnreadable('pcb.listRegions returned an unexpected shape');
+  return { total, items: parsed.data };
+}
+
+/** The pages must add up to the reported total with distinct, non-blank identities. */
+function completeRegionInventory(items: PcbRegionListItem[], total: number): PcbRegionListItem[] {
+  const ids = items.map((item) => item.primitiveId);
+  if (items.length !== total) throw regionInventoryUnreadable('the pages do not cover the total');
+  if (!ids.every(nonEmptyString) || !validIdInventory(ids)) {
+    throw regionInventoryUnreadable('a blank or repeated region primitiveId');
+  }
+  return items;
+}
+
 /** Read every Region page: create/rollback checks must not miss ids beyond the first page. */
 async function listRegionsForWrite(ctx: ToolContext): Promise<PcbRegionListItem[]> {
   const projectId = await currentPcbProjectId(ctx);
   const items: PcbRegionListItem[] = [];
+  let total: number | undefined;
   for (let page = 0; page < REGION_MAX_PAGES; page += 1) {
-    const result = await ctx.bridge.call<
-      Record<string, unknown>,
-      { items?: unknown[]; total?: unknown }
-    >('pcb.listRegions', { projectId, limit: REGION_PAGE_SIZE, offset: items.length });
-    const parsed = z.array(pcbRegionReadBackSchema).safeParse(result.items ?? []);
-    if (!parsed.success) {
-      throw new Error('PCB region read-back returned an unexpected shape.');
+    const result = await ctx.bridge.call<Record<string, unknown>, unknown>('pcb.listRegions', {
+      projectId,
+      limit: REGION_PAGE_SIZE,
+      offset: items.length,
+    });
+    const current = regionPage(result, total);
+    total = current.total;
+    items.push(...current.items);
+    if (items.length >= total || current.items.length === 0) {
+      return completeRegionInventory(items, total);
     }
-    items.push(...parsed.data);
-    const total = typeof result.total === 'number' ? result.total : items.length;
-    if (parsed.data.length === 0 || items.length >= total) return items;
   }
   throw new Error('PCB region read-back exceeded the page limit; refusing a partial list.');
 }
 
-async function rollbackCreatedRegion(ctx: ToolContext, primitiveId: string): Promise<boolean> {
-  const deletion = await ctx.bridge.call<
-    Record<string, unknown>,
-    { deleted?: string[]; notFound?: string[] }
-  >('pcb.deleteComponent', { primitiveIds: [primitiveId] });
-  if (!deletion.deleted?.includes(primitiveId)) return false;
-  const remaining = await listRegionsForWrite(ctx);
-  return !remaining.some((item) => item.primitiveId === primitiveId);
+function sameRegionIds(items: PcbRegionListItem[], ids: ReadonlySet<string>): boolean {
+  return items.length === ids.size && items.every((item) => ids.has(item.primitiveId));
+}
+
+interface RegionRollback {
+  /** The created id is gone from a complete read-back. */
+  rolledBack: boolean;
+  /** ...and the whole region inventory equals the pre-write baseline. */
+  baselineRestored: boolean;
+}
+
+/** Delete only the fresh, attributed id, then prove it gone from a complete inventory. */
+async function rollbackCreatedRegion(
+  ctx: ToolContext,
+  primitiveId: string,
+  beforeIds: ReadonlySet<string>,
+): Promise<RegionRollback> {
+  try {
+    const deletion = await ctx.bridge.call<Record<string, unknown>, unknown>(
+      'pcb.deleteComponent',
+      { primitiveIds: [primitiveId] },
+    );
+    const deleted = isPlainRecord(deletion) ? deletion.deleted : undefined;
+    if (!Array.isArray(deleted) || !deleted.includes(primitiveId)) {
+      return { rolledBack: false, baselineRestored: false };
+    }
+    const remaining = await listRegionsForWrite(ctx);
+    const rolledBack = !remaining.some((item) => item.primitiveId === primitiveId);
+    return { rolledBack, baselineRestored: rolledBack && sameRegionIds(remaining, beforeIds) };
+  } catch {
+    return { rolledBack: false, baselineRestored: false };
+  }
 }
 
 type PcbAddRegionInput = z.infer<typeof pcbAddRegionInputSchema>;
 
-function taggedRegionPolygon(polygon: PcbAddRegionInput['polygon']) {
-  return Array.isArray(polygon[0]) ? { $complexPolygon: polygon } : { $polygon: polygon };
+/** What a region write holds after the complete pre-write inventory. */
+interface RegionRun {
+  parsed: PcbAddRegionInput;
+  ruleTypeValues: number[];
+  beforeIds: ReadonlySet<string>;
 }
 
-function findCreatedRegion(
-  after: PcbRegionListItem[],
-  beforeIds: Set<string>,
-  returnedPrimitiveId: string | undefined,
-): PcbRegionListItem | undefined {
-  if (returnedPrimitiveId) {
-    const exact = after.find((item) => item.primitiveId === returnedPrimitiveId);
-    if (exact) return exact;
-  }
-  const added = after.filter((item) => !beforeIds.has(item.primitiveId));
-  return added.length === 1 ? added[0] : undefined;
+interface RegionEvidence {
+  primitiveId?: string;
+  readBack?: PcbRegionListItem;
+  candidatePrimitiveIds?: string[];
+  rolledBack?: boolean;
 }
 
-async function failedRegionWrite(
-  ctx: ToolContext,
-  parsed: PcbAddRegionInput,
-  ruleTypeValues: number[],
-  message: string,
-  primitiveId?: string,
-  readBack?: PcbRegionListItem,
+function regionResult(
+  run: Pick<RegionRun, 'parsed' | 'ruleTypeValues'> | undefined,
+  writeOutcome: WriteOutcome,
+  error: string | undefined,
+  evidence: RegionEvidence = {},
 ) {
-  let rolledBack: boolean | undefined;
-  if (primitiveId) {
-    try {
-      rolledBack = await rollbackCreatedRegion(ctx, primitiveId);
-    } catch {
-      rolledBack = false;
-    }
-  }
   return {
-    success: false as const,
-    ...(primitiveId ? { primitiveId } : {}),
-    ruleType: parsed.ruleType,
-    ruleTypeValues,
-    ...(readBack ? { readBack } : {}),
-    ...(rolledBack !== undefined ? { rolledBack } : {}),
-    error:
-      rolledBack === false
-        ? `${message}; rollback could not be verified.`
-        : rolledBack === true
-          ? `${message}; the created region was rolled back.`
-          : message,
+    success: writeOutcome === 'applied' && error === undefined,
+    writeOutcome,
+    ...(evidence.primitiveId !== undefined ? { primitiveId: evidence.primitiveId } : {}),
+    ...(run ? { ruleType: run.parsed.ruleType, ruleTypeValues: run.ruleTypeValues } : {}),
+    ...(evidence.readBack ? { readBack: evidence.readBack } : {}),
+    ...(evidence.candidatePrimitiveIds && evidence.candidatePrimitiveIds.length > 0
+      ? { candidatePrimitiveIds: evidence.candidatePrimitiveIds }
+      : {}),
+    ...(evidence.rolledBack !== undefined ? { rolledBack: evidence.rolledBack } : {}),
+    ...(error !== undefined ? { error } : {}),
   };
 }
 
+const REGION_NOT_COMPENSATED = 'Nothing was compensated; inspect the PCB regions before any retry.';
+
+/** Compensate an attributed fresh region; not_applied only when the baseline reads back. */
+async function compensateRegion(
+  ctx: ToolContext,
+  run: RegionRun,
+  primitiveId: string,
+  message: string,
+  readBack?: PcbRegionListItem,
+) {
+  const rollback = await rollbackCreatedRegion(ctx, primitiveId, run.beforeIds);
+  const text = rollback.rolledBack
+    ? `${message}; the created region was rolled back.`
+    : `${message}; rollback could not be verified.`;
+  return regionResult(run, rollback.baselineRestored ? 'not_applied' : 'unknown', text, {
+    primitiveId,
+    readBack,
+    rolledBack: rollback.rolledBack,
+  });
+}
+
+/** Post-create read failed: a timeout stops every further native call. */
+async function regionReadAfterFailed(
+  ctx: ToolContext,
+  run: RegionRun,
+  returnedId: string | undefined,
+  error: unknown,
+) {
+  const message = `PCB_PrimitiveRegion.create returned but persisted read-back failed: ${errorMessage(error)}`;
+  if (isBridgeTimeout(error) || returnedId === undefined) {
+    return regionResult(run, 'unknown', `${message}. ${REGION_NOT_COMPENSATED}`, {
+      ...(returnedId !== undefined ? { primitiveId: returnedId } : {}),
+    });
+  }
+  return compensateRegion(ctx, run, returnedId, message);
+}
+
+/** No returned identity: an addition can never be attributed to this call. */
+function unattributedRegion(run: RegionRun, after: PcbRegionListItem[]) {
+  const added = after
+    .filter((item) => !run.beforeIds.has(item.primitiveId))
+    .map((r) => r.primitiveId);
+  if (sameRegionIds(after, run.beforeIds)) {
+    return regionResult(
+      run,
+      'not_applied',
+      'PCB_PrimitiveRegion.create returned no region and the complete region inventory reads back unchanged.',
+    );
+  }
+  return regionResult(
+    run,
+    'unknown',
+    `PCB_PrimitiveRegion.create returned no region identity and the region inventory changed; the change cannot be attributed to this call. ${REGION_NOT_COMPENSATED}`,
+    { candidatePrimitiveIds: added },
+  );
+}
+
+/** Classify the one complete post-create read-back against the returned, fresh identity. */
+async function reconcileRegion(ctx: ToolContext, run: RegionRun, returnedId: string | undefined) {
+  if (returnedId !== undefined && run.beforeIds.has(returnedId)) {
+    return regionResult(
+      run,
+      'unknown',
+      `CREATE_NOT_FRESH: PCB_PrimitiveRegion.create returned ${returnedId}, which existed before the write. ${REGION_NOT_COMPENSATED}`,
+    );
+  }
+  let after: PcbRegionListItem[];
+  try {
+    after = await listRegionsForWrite(ctx);
+  } catch (error) {
+    return regionReadAfterFailed(ctx, run, returnedId, error);
+  }
+  if (returnedId === undefined) return unattributedRegion(run, after);
+  const readBack = after.find((item) => item.primitiveId === returnedId);
+  if (!readBack) {
+    return regionResult(
+      run,
+      'unknown',
+      `PCB_PrimitiveRegion.create returned ${returnedId}, but the complete region read-back does not list it. ${REGION_NOT_COMPENSATED}`,
+      { primitiveId: returnedId },
+    );
+  }
+  if (!regionReadBackMatches(readBack, run.parsed, run.ruleTypeValues)) {
+    return compensateRegion(
+      ctx,
+      run,
+      returnedId,
+      'PCB region read-back did not match the requested layer/rules/name/width/lock state',
+      readBack,
+    );
+  }
+  return regionResult(run, 'applied', undefined, { primitiveId: returnedId, readBack });
+}
+
+const REGION_MULTI_CONTOUR_UNSUPPORTED =
+  'UNSUPPORTED_POLYGON: PCB_PrimitiveRegion.create takes a single-contour IPCB_Polygon; nested ' +
+  'contour arrays (multi-contour/complex polygons) are not supported. Pass one polygon source ' +
+  'array. No write attempted.';
+
 async function handlePcbAddRegion(ctx: ToolContext, params: unknown) {
   const result = pcbAddRegionInputSchema.safeParse(params);
-  if (!result.success) return { success: false as const, error: result.error.message };
+  if (!result.success) return regionResult(undefined, 'not_attempted', result.error.message);
   const parsed = result.data;
+  if (Array.isArray(parsed.polygon[0])) {
+    return regionResult(undefined, 'not_attempted', REGION_MULTI_CONTOUR_UNSUPPORTED);
+  }
   const ruleTypeValues = parsed.ruleType.map(pcbRegionRuleTypeValue);
-
+  let before: PcbRegionListItem[];
   try {
-    const before = await listRegionsForWrite(ctx);
-    const beforeIds = new Set(before.map((item) => item.primitiveId));
-    const created = await ctx.bridge.call<Record<string, unknown>, unknown>('api.call', {
+    before = await listRegionsForWrite(ctx);
+  } catch (error) {
+    return regionResult(
+      { parsed, ruleTypeValues },
+      'not_attempted',
+      `${errorMessage(error)} No write attempted.`,
+    );
+  }
+  const run: RegionRun = {
+    parsed,
+    ruleTypeValues,
+    beforeIds: new Set(before.map((item) => item.primitiveId)),
+  };
+  let created: unknown;
+  try {
+    created = await ctx.bridge.call<Record<string, unknown>, unknown>('api.call', {
       path: 'PCB_PrimitiveRegion.create',
       args: [
         parsed.layer,
-        taggedRegionPolygon(parsed.polygon),
+        { $polygon: parsed.polygon },
         ruleTypeValues,
         parsed.name,
         parsed.lineWidth,
         parsed.locked,
       ],
     });
-    const returnedPrimitiveId = primitiveIdFromApiCall(created);
-    let after: PcbRegionListItem[];
-    try {
-      after = await listRegionsForWrite(ctx);
-    } catch (error) {
-      return failedRegionWrite(
-        ctx,
-        parsed,
-        ruleTypeValues,
-        `PCB_PrimitiveRegion.create returned but persisted read-back failed: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-        returnedPrimitiveId,
-      );
-    }
-    const readBack = findCreatedRegion(after, beforeIds, returnedPrimitiveId);
-    if (!readBack) {
-      return failedRegionWrite(
-        ctx,
-        parsed,
-        ruleTypeValues,
-        'PCB_PrimitiveRegion.create returned without a unique matching PCB_PrimitiveRegion.getAll read-back',
-        returnedPrimitiveId,
-      );
-    }
-    if (!regionReadBackMatches(readBack, parsed, ruleTypeValues)) {
-      return failedRegionWrite(
-        ctx,
-        parsed,
-        ruleTypeValues,
-        'PCB region read-back did not match the requested layer/rules/name/width/lock state',
-        readBack.primitiveId,
-        readBack,
-      );
-    }
-    return {
-      success: true as const,
-      primitiveId: readBack.primitiveId,
-      ruleType: parsed.ruleType,
-      ruleTypeValues,
-      readBack,
-    };
   } catch (error) {
-    return {
-      success: false as const,
-      error: error instanceof Error ? error.message : String(error),
-    };
+    // No read after a failed dispatch: a timeout stops every further native call.
+    const outcome = writeOutcomeForError(error);
+    const suffix =
+      outcome === 'unknown' ? ` The write outcome is unknown. ${REGION_NOT_COMPENSATED}` : '';
+    return regionResult(run, outcome, `${errorMessage(error)}${suffix}`);
   }
+  return reconcileRegion(ctx, run, regionIdFromApiCall(created));
 }
 
 const failClosedPcbZoneTool = {
@@ -1390,15 +1562,21 @@ function bridgePrimitiveId(result: unknown): string | undefined {
   return nonEmptyString(candidate) ? candidate : undefined;
 }
 
-/** A create without a primitive id is never success (native undefined/false). */
+/** A create without a primitive id is never success (native undefined/false): unknown. */
 function createdPrimitiveResult(method: string, result: unknown) {
   const primitiveId = bridgePrimitiveId(result);
   return primitiveId
     ? { success: true, primitiveId }
     : {
         success: false,
+        writeOutcome: 'unknown' as const,
         error: `${method} returned no primitive id; the native create is unconfirmed. Inspect the PCB before any retry.`,
       };
+}
+
+/** A thrown create: refused before sending is not_attempted, anything else is unknown. */
+function createThrewResult(err: unknown) {
+  return { success: false, writeOutcome: writeOutcomeForError(err), error: errorMessage(err) };
 }
 
 const writeConfirmField = z
@@ -1503,8 +1681,9 @@ async function handlePcbAddTrack(ctx: ToolContext, params: unknown) {
     return {
       success: false,
       primitiveIds: valid,
+      writeOutcome: 'unknown' as const,
       error:
-        'pcb.addTrack did not return one primitive id per segment; inspect the PCB before any retry.',
+        'pcb.addTrack did not return one primitive id per segment; the outcome is unknown. Inspect the PCB before any retry.',
     };
   }
   return { success: true, primitiveId: valid[0], primitiveIds: valid };
@@ -1563,30 +1742,41 @@ interface ViaTypeReadBack {
   designRuleBlindViaName: unknown;
 }
 
-/** ViaType and DesignRuleBlindViaName from the native getters (normalised `state`); pcb.listVias
- * does not carry them. Undefined when the via or its ViaType getter cannot be read. */
+/** A serialised getter failure (`ERROR: ...`) is not an observed value. */
+function getterFailed(value: unknown): boolean {
+  return typeof value === 'string' && value.startsWith('ERROR:');
+}
+
+/**
+ * ViaType and DesignRuleBlindViaName from the native getters (normalised `state`); pcb.listVias
+ * does not carry them. The getter must report exactly this via's PrimitiveId before its
+ * metadata is combined with the listed geometry; otherwise the reason it is unobservable.
+ * A timeout propagates typed (no further native call).
+ */
 async function readViaTypeMetadata(
   ctx: ToolContext,
   primitiveId: string,
-): Promise<ViaTypeReadBack | undefined> {
-  try {
-    const state = nativeState(await callNative(ctx, 'PCB_PrimitiveVia.get', [primitiveId]));
-    if (!state || !('ViaType' in state)) return undefined;
-    return { viaType: state.ViaType, designRuleBlindViaName: state.DesignRuleBlindViaName };
-  } catch {
-    return undefined;
+): Promise<ViaTypeReadBack | string> {
+  const state = nativeState(await callNative(ctx, 'PCB_PrimitiveVia.get', [primitiveId]));
+  if (!state) return `PCB_PrimitiveVia.get returned no primitive for ${primitiveId}.`;
+  const identityError = readBackIdentityError('PCB_PrimitiveVia', primitiveId, state);
+  if (identityError) return identityError;
+  if (typeof state.ViaType !== 'number') return 'native ViaType metadata unobservable.';
+  const rule = state.DesignRuleBlindViaName;
+  if (!('DesignRuleBlindViaName' in state) || getterFailed(rule)) {
+    return 'native DesignRuleBlindViaName metadata unobservable.';
   }
+  return { viaType: state.ViaType, designRuleBlindViaName: rule };
 }
 
 /** A blind rule only belongs to blind/buried vias; others read back null or empty. */
 function blindRuleMatches(actual: unknown, expected: PcbAddViaInput): boolean {
   return expected.viaType === 'blind_buried'
     ? actual === expected.blindViaRuleName
-    : actual === null || actual === '' || actual === undefined;
+    : actual === null || actual === '';
 }
 
-function viaTypeMismatches(meta: ViaTypeReadBack | undefined, expected: PcbAddViaInput): string[] {
-  if (!meta) return ['viaType (native ViaType metadata unavailable)'];
+function viaTypeMismatches(meta: ViaTypeReadBack, expected: PcbAddViaInput): string[] {
   const mismatches: string[] = [];
   if (meta.viaType !== VIA_TYPE_VALUES[expected.viaType]) mismatches.push('viaType');
   if (!blindRuleMatches(meta.designRuleBlindViaName, expected)) {
@@ -1599,6 +1789,12 @@ const pcbAddViaOutputSchema = z.object({
   success: z.boolean(),
   primitiveId: z.string().optional(),
   verified: z.boolean().optional(),
+  writeOutcome: writeOutcomeSchema
+    .optional()
+    .describe(
+      'unknown when the via could not be attributed or read back (timeout, unreadable or ' +
+        'contradictory evidence); applied when the created via was read back by its own id.',
+    ),
   readBack: pcbViaReadBackSchema.optional(),
   error: z.string().optional(),
 });
@@ -1616,46 +1812,77 @@ function viaMismatches(via: PcbViaReadBack, expected: PcbAddViaInput): string[] 
         typeof actual !== 'number' || Math.abs(actual - wanted) > VIA_TOLERANCE_MIL,
     )
     .map(([field]) => field);
-  return (via.net ?? '') === expected.netName ? mismatches : [...mismatches, 'net'];
+  return via.net === expected.netName ? mismatches : [...mismatches, 'net'];
 }
 
+/** The complete via inventory: total covered, distinct non-blank ids; else unreadable. */
+async function listViasForVerify(ctx: ToolContext): Promise<PcbViaReadBack[]> {
+  const projectId = await currentPcbProjectId(ctx);
+  const listed = await ctx.bridge.call<Record<string, unknown>, unknown>('pcb.listVias', {
+    projectId,
+  });
+  const items = z
+    .array(pcbViaReadBackSchema)
+    .safeParse(isPlainRecord(listed) ? listed.items : undefined);
+  if (!items.success) throw new Error('pcb.listVias returned an unexpected shape.');
+  if (!isPlainRecord(listed) || listed.total !== items.data.length) {
+    throw new Error('pcb.listVias returned an incomplete inventory; unreadable.');
+  }
+  const ids = items.data.map((item) => item.primitiveId);
+  if (!ids.every(nonEmptyString) || !validIdInventory(ids)) {
+    throw new Error('pcb.listVias returned a blank or duplicated primitiveId; unreadable.');
+  }
+  return items.data;
+}
+
+function viaResult(
+  primitiveId: string,
+  writeOutcome: WriteOutcome,
+  error: string | undefined,
+  readBack?: PcbViaReadBack,
+) {
+  const verified = writeOutcome === 'applied' && error === undefined;
+  return {
+    success: verified,
+    primitiveId,
+    verified,
+    writeOutcome,
+    ...(readBack ? { readBack } : {}),
+    ...(error !== undefined ? { error } : {}),
+  };
+}
+
+/**
+ * One read-back of the created via. Only evidence for exactly this primitive id counts: an
+ * unlisted id, an unreadable inventory, a getter reporting another (or no) PrimitiveId, or a
+ * timeout is unverified and unknown. Observed, attributed mismatches are applied, unverified.
+ */
 async function verifyCreatedVia(ctx: ToolContext, expected: PcbAddViaInput, primitiveId: string) {
   try {
-    const projectId = await currentPcbProjectId(ctx);
-    const listed = await ctx.bridge.call<Record<string, unknown>, unknown>('pcb.listVias', {
-      projectId,
-    });
-    const items = z
-      .array(pcbViaReadBackSchema)
-      .safeParse(isPlainRecord(listed) ? listed.items : undefined);
-    if (!items.success) throw new Error('pcb.listVias returned an unexpected shape.');
-    const readBack = items.data.find((item) => item.primitiveId === primitiveId);
+    const readBack = (await listViasForVerify(ctx)).find(
+      (item) => item.primitiveId === primitiveId,
+    );
     if (!readBack) {
-      return {
-        success: false,
+      return viaResult(
         primitiveId,
-        verified: false,
-        error: 'The created via was not found by pcb.listVias read-back.',
-      };
+        'unknown',
+        'The created via is not in the complete pcb.listVias read-back; the outcome is unknown.',
+      );
     }
     const meta = await readViaTypeMetadata(ctx, primitiveId);
+    if (typeof meta === 'string') {
+      return viaResult(primitiveId, 'unknown', `Via metadata unverified: ${meta}`, readBack);
+    }
     const mismatches = [...viaMismatches(readBack, expected), ...viaTypeMismatches(meta, expected)];
-    return {
-      success: mismatches.length === 0,
-      primitiveId,
-      verified: mismatches.length === 0,
-      readBack: { ...readBack, ...meta },
-      ...(mismatches.length > 0
-        ? { error: `Via read-back mismatch: ${mismatches.join(', ')}.` }
-        : {}),
-    };
+    const error =
+      mismatches.length > 0 ? `Via read-back mismatch: ${mismatches.join(', ')}.` : undefined;
+    return viaResult(primitiveId, 'applied', error, { ...readBack, ...meta });
   } catch (err) {
-    return {
-      success: false,
+    return viaResult(
       primitiveId,
-      verified: false,
-      error: `Via created but read-back failed: ${errorMessage(err)}`,
-    };
+      'unknown',
+      `Via created but read-back failed: ${errorMessage(err)}. The outcome is unknown; inspect easyeda_get_pcb_vias before any retry.`,
+    );
   }
 }
 
@@ -1682,7 +1909,7 @@ async function handlePcbAddVia(ctx: ToolContext, params: unknown) {
       ...(p.blindViaRuleName !== undefined ? { blindViaRuleName: p.blindViaRuleName } : {}),
     });
   } catch (err) {
-    return { success: false, error: viaCreateError(err) };
+    return { success: false, writeOutcome: writeOutcomeForError(err), error: viaCreateError(err) };
   }
   const primitiveId = bridgePrimitiveId(result);
   if (!primitiveId) return { ...createdPrimitiveResult('pcb.addVia', result), verified: false };
@@ -1738,29 +1965,31 @@ export async function withExistingRotations<T extends RotatablePlacement>(
   });
 }
 
-interface PcbDeleteReply {
-  success?: boolean;
-  deletedCount?: number;
-  deleted?: string[];
-  notFound?: string[];
-  /** Deletion attempted or ownership unreadable, absence not proven: outcome unknown. */
-  failed?: string[];
+function stringList(value: unknown): string[] | undefined {
+  return Array.isArray(value) && value.every((id) => typeof id === 'string') ? value : undefined;
 }
 
-/** Success only when the bridge says so AND every id is proven deleted (none missing/failed). */
-function pcbDeleteOutcome(primitiveIds: string[], result: PcbDeleteReply | undefined) {
-  const reply = result ?? {};
-  const deleted = reply.deleted ?? [];
-  const failed = reply.failed ?? [];
-  const allDeleted =
-    primitiveIds.every((id) => deleted.includes(id)) &&
-    (reply.notFound ?? []).length === 0 &&
-    failed.length === 0;
+/**
+ * Success only when the bridge says so AND every id is proven deleted (none missing/failed).
+ * A requested id the reply does not account for (deleted, notFound or failed), including
+ * every id when a list field is missing, is unresolved: reported in failed (outcome unknown).
+ */
+function pcbDeleteOutcome(primitiveIds: string[], result: unknown) {
+  const reply = isPlainRecord(result) ? result : {};
+  const deleted = stringList(reply.deleted);
+  const notFound = stringList(reply.notFound);
+  const replyFailed = reply.failed === undefined ? [] : stringList(reply.failed);
+  // Missing or malformed list fields are unreadable, never empty: nothing is accounted for.
+  const readable = deleted !== undefined && notFound !== undefined && replyFailed !== undefined;
+  const accounted = new Set([...(deleted ?? []), ...(notFound ?? [])]);
+  const unresolved = primitiveIds.filter((id) => !readable || !accounted.has(id));
+  const failed = [...new Set([...(replyFailed ?? []), ...unresolved])];
+  const allDeleted = primitiveIds.every((id) => deleted?.includes(id)) && notFound?.length === 0;
   return {
-    success: reply.success === true && allDeleted,
-    deletedCount: reply.deletedCount,
-    deleted: reply.deleted,
-    notFound: reply.notFound,
+    success: reply.success === true && allDeleted && failed.length === 0,
+    deletedCount: typeof reply.deletedCount === 'number' ? reply.deletedCount : undefined,
+    deleted,
+    notFound,
     ...(failed.length > 0
       ? {
           failed,
@@ -1773,14 +2002,26 @@ function pcbDeleteOutcome(primitiveIds: string[], result: PcbDeleteReply | undef
 async function handlePcbDeletePrimitives(ctx: ToolContext, params: unknown) {
   const p = params as { primitiveIds: string[] };
   try {
-    const result = await ctx.bridge.call<Record<string, unknown>, PcbDeleteReply | undefined>(
-      'pcb.deleteComponent',
-      { primitiveIds: p.primitiveIds },
-    );
+    const result = await ctx.bridge.call<Record<string, unknown>, unknown>('pcb.deleteComponent', {
+      primitiveIds: p.primitiveIds,
+    });
     return pcbDeleteOutcome(p.primitiveIds, result);
   } catch (err) {
-    return { success: false, error: errorMessage(err) };
+    // A dispatched delete that failed may still have removed any of the ids: all unresolved.
+    const unresolved = writeOutcomeForError(err) === 'unknown';
+    return {
+      success: false,
+      ...(unresolved ? { failed: [...new Set(p.primitiveIds)] } : {}),
+      error: unresolved
+        ? `${errorMessage(err)} The deletion outcome is unknown; read back the PCB before any retry.`
+        : errorMessage(err),
+    };
   }
+}
+
+/** Deletion ids whose outcome the reply left unresolved (failed): ambiguous. */
+function deleteOutcomeUnknown(out: unknown): boolean {
+  return isPlainRecord(out) && Array.isArray(out.failed) && out.failed.length > 0;
 }
 
 /**
@@ -1792,26 +2033,38 @@ async function handlePcbDeletePrimitives(ctx: ToolContext, params: unknown) {
  * before release. easyeda_pcb_place_component and easyeda_pcb_rebuild_copper admit on their
  * own pin.
  */
-const LEGACY_ADMITTED_WRITES = new Map<string, (params: unknown) => boolean>([
+interface LegacyAdmission {
+  applies: (params: unknown) => boolean;
+  /** Operation-specific ambiguity of a returned envelope (default: an outcome key 'unknown'). */
+  isUnknown?: (out: unknown) => boolean;
+}
+
+const LEGACY_ADMITTED_WRITES = new Map<string, LegacyAdmission>([
   // Mode defaults to preview: only an explicit, confirmed apply writes.
-  ['easyeda_pcb_place_component_group', appliesInApplyMode],
-  ['easyeda_pcb_route_path_plan', appliesInApplyMode],
-  ['easyeda_pcb_place_batch', appliesInApplyMode],
-  ['easyeda_pcb_modify_component', appliesInApplyMode],
+  ['easyeda_pcb_place_component_group', { applies: appliesInApplyMode }],
+  ['easyeda_pcb_route_path_plan', { applies: appliesInApplyMode }],
+  ['easyeda_pcb_place_batch', { applies: appliesInApplyMode }],
+  ['easyeda_pcb_modify_component', { applies: appliesInApplyMode }],
   // No mode (or mode defaults to apply): a confirmed call writes.
-  ['easyeda_pcb_add_region', appliesUnlessPreview],
-  ['easyeda_pcb_add_track', appliesUnlessPreview],
-  ['easyeda_pcb_add_via', appliesUnlessPreview],
-  ['easyeda_pcb_add_text', appliesUnlessPreview],
-  ['easyeda_pcb_add_silkscreen_line', appliesUnlessPreview],
-  ['easyeda_pcb_delete_component', appliesUnlessPreview],
+  ['easyeda_pcb_add_region', { applies: appliesUnlessPreview }],
+  ['easyeda_pcb_add_track', { applies: appliesUnlessPreview }],
+  ['easyeda_pcb_add_via', { applies: appliesUnlessPreview }],
+  ['easyeda_pcb_add_text', { applies: appliesUnlessPreview }],
+  ['easyeda_pcb_add_silkscreen_line', { applies: appliesUnlessPreview }],
+  [
+    'easyeda_pcb_delete_component',
+    {
+      applies: appliesUnlessPreview,
+      isUnknown: (out) => resultOutcomeUnknown(out) || deleteOutcomeUnknown(out),
+    },
+  ],
 ]);
 
 /** Wrap a legacy one-call PCB writer in the shared PCB writer admission. */
 function admitLegacyWrite(def: ToolDefinition): ToolDefinition {
-  const applies = LEGACY_ADMITTED_WRITES.get(def.name);
-  if (applies === undefined) return def;
-  return { ...def, handler: admittedPcbHandler(def.handler, { what: def.name, applies }) };
+  const admission = LEGACY_ADMITTED_WRITES.get(def.name);
+  if (admission === undefined) return def;
+  return { ...def, handler: admittedPcbHandler(def.handler, { what: def.name, ...admission }) };
 }
 
 function registerPcbWriteTools(
@@ -2219,6 +2472,9 @@ function registerPcbWriteTools(
     outputSchema: z.object({
       success: z.boolean(),
       primitiveId: z.string().optional(),
+      writeOutcome: writeOutcomeSchema
+        .optional()
+        .describe('unknown when the create was dispatched but returned no primitive id.'),
       error: z.string().optional(),
     }),
     handler: async (ctx: ToolContext, params: unknown) => {
@@ -2255,7 +2511,7 @@ function registerPcbWriteTools(
         });
         return createdPrimitiveResult('pcb.addText', result);
       } catch (err) {
-        return { success: false, error: errorMessage(err) };
+        return createThrewResult(err);
       }
     },
   });
@@ -2295,6 +2551,9 @@ function registerPcbWriteTools(
     outputSchema: z.object({
       success: z.boolean(),
       primitiveId: z.string().optional(),
+      writeOutcome: writeOutcomeSchema
+        .optional()
+        .describe('unknown when the create was dispatched but returned no primitive id.'),
       error: z.string().optional(),
     }),
     handler: async (ctx: ToolContext, params: unknown) => {
@@ -2320,7 +2579,7 @@ function registerPcbWriteTools(
         );
         return createdPrimitiveResult('pcb.addSilkscreenLine', result);
       } catch (err) {
-        return { success: false, error: errorMessage(err) };
+        return createThrewResult(err);
       }
     },
   });

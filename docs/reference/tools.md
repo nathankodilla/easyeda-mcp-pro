@@ -3240,19 +3240,19 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                                                                  | Required | Description                                                                                                                                                                                     |
-| --------------------------- | ----------------------------------------------------------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `layer`                     | `'1'` \| `'2'` \| `'12'` \| `number`                                                                  | Yes      | EasyEDA TPCB_LayersOfRegion layer: TOP=1, BOTTOM=2, MULTI=12, or INNER_1..INNER_30=15..44.                                                                                                      |
-| `polygon`                   | `number` \| `string[]` \| `number` \| `string[][]`                                                    | Yes      | One EasyEDA polygon source array, or an array of source arrays for a complex polygon with multiple contours.                                                                                    |
-| `ruleType`                  | `'NO_COMPONENTS'` \| `'NO_WIRES'` \| `'NO_FILLS'` \| `'NO_POURS'` \| `'NO_INNER_ELECTRICAL_LAYERS'[]` | Yes      | EPCB_PrimitiveRegionRuleType values to enforce in this region.                                                                                                                                  |
-| `name`                      | `string (optional)`                                                                                   | No       | Optional native Region name. EasyEDA Pro 3.2.149 may omit this field on persisted read-back; when requested but not confirmed, the tool fails closed and rolls the Region back.                 |
-| `lineWidth`                 | `number (optional)`                                                                                   | No       | Optional native EasyEDA PCB line width. EasyEDA Pro 3.2.149 may normalize this field on persisted read-back; when requested but not confirmed, the tool fails closed and rolls the Region back. |
-| `locked`                    | `boolean`                                                                                             | Yes      |                                                                                                                                                                                                 |
-| `confirmWrite`              | `'true'`                                                                                              | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                                                                   |
-| `expectedPcbUuid`           | `string (optional)`                                                                                   | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                                                              |
-| `expectedSchematicPageUuid` | `string (optional)`                                                                                   | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                                                           |
-| `targetDocumentUuid`        | `string (optional)`                                                                                   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated.                                          |
-| `restoreFocus`              | `boolean (optional)`                                                                                  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                                                                      |
+| Parameter                   | Type                                                                                                  | Required | Description                                                                                                                                                                                                                 |
+| --------------------------- | ----------------------------------------------------------------------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `layer`                     | `'1'` \| `'2'` \| `'12'` \| `number`                                                                  | Yes      | EasyEDA TPCB_LayersOfRegion layer: TOP=1, BOTTOM=2, MULTI=12, or INNER_1..INNER_30=15..44.                                                                                                                                  |
+| `polygon`                   | `number` \| `string[]` \| `number` \| `string[][]`                                                    | Yes      | One EasyEDA polygon source array (a single contour). PCB_PrimitiveRegion.create takes an IPCB_Polygon, so nested contour arrays (multi-contour/complex polygons) are refused before any write (writeOutcome not_attempted). |
+| `ruleType`                  | `'NO_COMPONENTS'` \| `'NO_WIRES'` \| `'NO_FILLS'` \| `'NO_POURS'` \| `'NO_INNER_ELECTRICAL_LAYERS'[]` | Yes      | EPCB_PrimitiveRegionRuleType values to enforce in this region.                                                                                                                                                              |
+| `name`                      | `string (optional)`                                                                                   | No       | Optional native Region name. EasyEDA Pro 3.2.149 may omit this field on persisted read-back; when requested but not confirmed, the tool fails closed and rolls the Region back.                                             |
+| `lineWidth`                 | `number (optional)`                                                                                   | No       | Optional native EasyEDA PCB line width. EasyEDA Pro 3.2.149 may normalize this field on persisted read-back; when requested but not confirmed, the tool fails closed and rolls the Region back.                             |
+| `locked`                    | `boolean`                                                                                             | Yes      |                                                                                                                                                                                                                             |
+| `confirmWrite`              | `'true'`                                                                                              | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                                                                                               |
+| `expectedPcbUuid`           | `string (optional)`                                                                                   | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                                                                                          |
+| `expectedSchematicPageUuid` | `string (optional)`                                                                                   | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                                                                                       |
+| `targetDocumentUuid`        | `string (optional)`                                                                                   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated.                                                                      |
+| `restoreFocus`              | `boolean (optional)`                                                                                  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                                                                                                  |
 
 ### Output Format
 
@@ -3261,16 +3261,23 @@ Returns a JSON object matching the schema:
 ```ts
 {
   success: boolean;
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
   primitiveId: string (optional);
   ruleType: 'NO_COMPONENTS' | 'NO_WIRES' | 'NO_FILLS' | 'NO_POURS' | 'NO_INNER_ELECTRICAL_LAYERS'[] (optional);
   ruleTypeValues: number[] (optional);
   readBack: object (optional);
+  candidatePrimitiveIds: string[] (optional);
   rolledBack: boolean (optional);
   error: string (optional);
   targetDocument: object (optional);
   documentSwitch: object (optional);
 }
 ```
+
+**Output field semantics:**
+
+- `writeOutcome`: applied only with an exact, fresh read-back; not_applied when the region inventory read back equal to the baseline; unknown when the outcome could not be attributed or proven.
+- `candidatePrimitiveIds`: Regions added since the baseline that could not be attributed to this call.
 
 ---
 
@@ -3304,11 +3311,16 @@ Returns a JSON object matching the schema:
 {
   success: boolean;
   primitiveId: string(optional);
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown'(optional);
   error: string(optional);
   targetDocument: object(optional);
   documentSwitch: object(optional);
 }
 ```
+
+**Output field semantics:**
+
+- `writeOutcome`: unknown when the create was dispatched but returned no primitive id.
 
 ---
 
@@ -3349,11 +3361,16 @@ Returns a JSON object matching the schema:
 {
   success: boolean;
   primitiveId: string(optional);
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown'(optional);
   error: string(optional);
   targetDocument: object(optional);
   documentSwitch: object(optional);
 }
 ```
+
+**Output field semantics:**
+
+- `writeOutcome`: unknown when the create was dispatched but returned no primitive id.
 
 ---
 
@@ -3437,12 +3454,17 @@ Returns a JSON object matching the schema:
   success: boolean;
   primitiveId: string(optional);
   verified: boolean(optional);
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown'(optional);
   readBack: object(optional);
   error: string(optional);
   targetDocument: object(optional);
   documentSwitch: object(optional);
 }
 ```
+
+**Output field semantics:**
+
+- `writeOutcome`: unknown when the via could not be attributed or read back (timeout, unreadable or contradictory evidence); applied when the created via was read back by its own id.
 
 ---
 

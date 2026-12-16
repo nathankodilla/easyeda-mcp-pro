@@ -15,9 +15,9 @@ import {
   resetGlobalTransactionManagerForTests,
 } from '../../../src/transactions/manager.js';
 
-/** api.call reply for PCB_PrimitiveVia.get: normalised getState_* values. */
-const viaState = (viaType: number, rule: string | null) => ({
-  result: { state: { ViaType: viaType, DesignRuleBlindViaName: rule } },
+/** api.call reply for PCB_PrimitiveVia.get: normalised getState_* values of `primitiveId`. */
+const viaState = (viaType: number, rule: string | null, primitiveId: string) => ({
+  result: { state: { PrimitiveId: primitiveId, ViaType: viaType, DesignRuleBlindViaName: rule } },
 });
 
 describe('PCB Write Tools', () => {
@@ -709,31 +709,12 @@ describe('PCB Write Tools', () => {
     expect(result?.error).toContain('rolled back');
   });
 
-  it('easyeda_pcb_add_region should use the complex-polygon tag for multiple contours', async () => {
+  it('easyeda_pcb_add_region refuses multi-contour polygons before any dispatch', async () => {
     const tool = registry.get('easyeda_pcb_add_region');
     const contours = [
       ['R', 5000, 3000, 500, 300, 0, 0],
       ['R', 5100, 3100, 100, 100, 0, 0],
     ];
-    bridgeCall
-      .mockResolvedValueOnce({ total: 0, items: [] })
-      .mockResolvedValueOnce({ result: { state: { PrimitiveId: 'region-complex' } } })
-      .mockResolvedValueOnce({
-        total: 1,
-        items: [
-          {
-            primitiveId: 'region-complex',
-            layer: 1,
-            ruleTypes: [6, 7, 8],
-            regionName: '',
-            locked: true,
-            polygonSource: [
-              ['R', 5000, 3000, 500, 300, 0, 0],
-              ['R', 5100, 3100, 100, 100, 0, 0],
-            ],
-          },
-        ],
-      });
 
     const result = await tool?.handler(context, {
       layer: 1,
@@ -743,11 +724,11 @@ describe('PCB Write Tools', () => {
       confirmWrite: true,
     });
 
-    expect(bridgeCall).toHaveBeenNthCalledWith(2, 'api.call', {
-      path: 'PCB_PrimitiveRegion.create',
-      args: [1, { $complexPolygon: contours }, [6, 7, 8], undefined, undefined, true],
-    });
-    expect(result?.success).toBe(true);
+    // PCB_PrimitiveRegion.create takes an IPCB_Polygon: no $complexPolygon is ever sent.
+    expect(bridgeCall).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ success: false, writeOutcome: 'not_attempted' });
+    expect(result?.error).toContain('UNSUPPORTED_POLYGON');
+    expect(tool?.outputSchema.safeParse(result).success).toBe(true);
   });
 
   it('easyeda_pcb_add_region fails closed when read-back does not match', async () => {
@@ -794,7 +775,7 @@ describe('PCB Write Tools', () => {
     expect(result?.error).toContain('rolled back');
   });
 
-  it('easyeda_pcb_add_region should identify a created region by baseline diff when create returns no id', async () => {
+  it('easyeda_pcb_add_region never adopts an unattributed addition when create returns no id', async () => {
     const tool = registry.get('easyeda_pcb_add_region');
     bridgeCall
       .mockResolvedValueOnce({
@@ -827,7 +808,14 @@ describe('PCB Write Tools', () => {
       confirmWrite: true,
     });
 
-    expect(result).toMatchObject({ success: true, primitiveId: 'region-fallback' });
+    expect(result).toMatchObject({
+      success: false,
+      writeOutcome: 'unknown',
+      candidatePrimitiveIds: ['region-fallback'],
+    });
+    expect(result).not.toHaveProperty('primitiveId');
+    expect(bridgeCall).toHaveBeenCalledTimes(3);
+    expect(getOpenGroup(FOCUSED_PCB)).toMatchObject({ owner: 'ungrouped-write' });
   });
 
   it('easyeda_pcb_add_region should fail closed on ambiguous read-back when create returns no id', async () => {
@@ -864,8 +852,8 @@ describe('PCB Write Tools', () => {
       confirmWrite: true,
     });
 
-    expect(result?.success).toBe(false);
-    expect(result?.error).toContain('without a unique matching');
+    expect(result).toMatchObject({ success: false, writeOutcome: 'unknown' });
+    expect(result?.error).toContain('cannot be attributed');
     expect(bridgeCall).toHaveBeenCalledTimes(3);
   });
 
@@ -941,7 +929,7 @@ describe('PCB Write Tools', () => {
     expect(result?.error).toContain('rollback could not be verified');
   });
 
-  it('easyeda_pcb_add_region should fall back from a stale returned id to the unique newly added region', async () => {
+  it('easyeda_pcb_add_region never adopts another addition when the returned id is not listed', async () => {
     const tool = registry.get('easyeda_pcb_add_region');
     const polygon = ['R', 0, 0, 100, 100, 0, 0];
     bridgeCall
@@ -968,10 +956,16 @@ describe('PCB Write Tools', () => {
       confirmWrite: true,
     });
 
-    expect(result).toMatchObject({ success: true, primitiveId: 'actual-id' });
+    expect(result).toMatchObject({
+      success: false,
+      writeOutcome: 'unknown',
+      primitiveId: 'stale-id',
+    });
+    expect(bridgeCall).toHaveBeenCalledTimes(3);
+    expect(getOpenGroup(FOCUSED_PCB)).toMatchObject({ owner: 'ungrouped-write' });
   });
 
-  it('easyeda_pcb_add_region should treat missing list items as an empty baseline', async () => {
+  it('easyeda_pcb_add_region treats missing list items as an unreadable baseline', async () => {
     const tool = registry.get('easyeda_pcb_add_region');
     const polygon = ['R', 0, 0, 100, 100, 0, 0];
     bridgeCall
@@ -997,7 +991,134 @@ describe('PCB Write Tools', () => {
       confirmWrite: true,
     });
 
-    expect(result).toMatchObject({ success: true, primitiveId: 'region-empty-baseline' });
+    expect(result).toMatchObject({ success: false, writeOutcome: 'not_attempted' });
+    expect(result?.error).toContain('inventory unreadable');
+    expect(bridgeCall).toHaveBeenCalledTimes(1);
+  });
+
+  describe('easyeda_pcb_add_region attribution (review R7 #2)', () => {
+    const polygon = ['R', 0, 0, 100, 100, 0, 0];
+    const region = (primitiveId: string, extra: Record<string, unknown> = {}) => ({
+      primitiveId,
+      layer: 1,
+      ruleTypes: [2],
+      regionName: '',
+      locked: false,
+      polygonSource: polygon,
+      ...extra,
+    });
+    const apply = () =>
+      registry.get('easyeda_pcb_add_region')?.handler(context, {
+        layer: 1,
+        polygon,
+        ruleType: ['NO_COMPONENTS'],
+        name: 'wanted',
+        confirmWrite: true,
+      });
+    const methods = () => bridgeCall.mock.calls.map(([method]: [string]) => method);
+
+    it('never deletes a pre-existing region that create returned', async () => {
+      bridgeCall
+        .mockResolvedValueOnce({ total: 1, items: [region('existing', { regionName: 'old' })] })
+        .mockResolvedValueOnce({ result: { state: { PrimitiveId: 'existing' } } })
+        .mockResolvedValue({ deleted: ['existing'], notFound: [] });
+
+      const result = await apply();
+
+      expect(methods()).toEqual(['pcb.listRegions', 'api.call']);
+      expect(result).toMatchObject({ success: false, writeOutcome: 'unknown' });
+      expect(result?.error).toContain('CREATE_NOT_FRESH');
+      expect(getOpenGroup(FOCUSED_PCB)).toMatchObject({ owner: 'ungrouped-write' });
+    });
+
+    it('compensates only the returned fresh id, never a concurrent addition', async () => {
+      bridgeCall
+        .mockResolvedValueOnce({ total: 0, items: [] })
+        .mockResolvedValueOnce({ result: { state: { PrimitiveId: 'mine' } } })
+        .mockResolvedValueOnce({
+          total: 2,
+          items: [region('theirs', { regionName: 'wanted' }), region('mine')],
+        })
+        .mockResolvedValueOnce({ deleted: ['mine'], notFound: [] })
+        .mockResolvedValueOnce({ total: 1, items: [region('theirs', { regionName: 'wanted' })] });
+
+      const result = await apply();
+
+      expect(bridgeCall).toHaveBeenNthCalledWith(4, 'pcb.deleteComponent', {
+        primitiveIds: ['mine'],
+      });
+      expect(methods().filter((m) => m === 'pcb.deleteComponent')).toHaveLength(1);
+      // The created region is gone, but the inventory is not the baseline: unknown.
+      expect(result).toMatchObject({ writeOutcome: 'unknown', rolledBack: true });
+    });
+
+    it('reports not_applied when a mismatched region is rolled back to the baseline', async () => {
+      bridgeCall
+        .mockResolvedValueOnce({ total: 0, items: [] })
+        .mockResolvedValueOnce({ result: { state: { PrimitiveId: 'mine' } } })
+        .mockResolvedValueOnce({ total: 1, items: [region('mine')] })
+        .mockResolvedValueOnce({ deleted: ['mine'], notFound: [] })
+        .mockResolvedValueOnce({ total: 0, items: [] });
+
+      const result = await apply();
+
+      expect(result).toMatchObject({ writeOutcome: 'not_applied', rolledBack: true });
+      expect(getOpenGroup(FOCUSED_PCB)).toBeUndefined();
+    });
+
+    it('stops after a timed-out post-create read: no compensation, unknown', async () => {
+      bridgeCall
+        .mockResolvedValueOnce({ total: 0, items: [] })
+        .mockResolvedValueOnce({ result: { state: { PrimitiveId: 'mine' } } })
+        .mockRejectedValueOnce(
+          Object.assign(new Error('Bridge request timed out'), { code: 'BRIDGE_TIMEOUT' }),
+        )
+        .mockResolvedValue({ deleted: ['mine'], notFound: [] });
+
+      const result = await apply();
+
+      expect(methods()).toEqual(['pcb.listRegions', 'api.call', 'pcb.listRegions']);
+      expect(result).toMatchObject({ writeOutcome: 'unknown', primitiveId: 'mine' });
+      expect(result).not.toHaveProperty('rolledBack');
+      expect(getOpenGroup(FOCUSED_PCB)).toMatchObject({ owner: 'ungrouped-write' });
+    });
+
+    it.each([
+      ['a missing total', { items: [] }],
+      ['duplicate ids', { total: 2, items: [region('dup'), region('dup')] }],
+      ['a blank id', { total: 1, items: [region(' ')] }],
+      ['a short inventory', { total: 3, items: [region('a')] }],
+    ])('refuses before create on %s in the baseline', async (_label, baseline) => {
+      bridgeCall.mockResolvedValueOnce(baseline).mockResolvedValue({ total: 0, items: [] });
+
+      const result = await apply();
+
+      expect(methods()).not.toContain('api.call');
+      expect(result).toMatchObject({ success: false, writeOutcome: 'not_attempted' });
+    });
+
+    it('treats an incomplete post-create inventory as unreadable, not as absence', async () => {
+      bridgeCall
+        .mockResolvedValueOnce({ total: 0, items: [] })
+        .mockResolvedValueOnce({ result: null })
+        .mockResolvedValueOnce({ total: 1, items: [] });
+
+      const result = await apply();
+
+      expect(result).toMatchObject({ success: false, writeOutcome: 'unknown' });
+      expect(methods()).not.toContain('pcb.deleteComponent');
+    });
+
+    it('reports not_applied when create returns nothing and the inventory is unchanged', async () => {
+      bridgeCall
+        .mockResolvedValueOnce({ total: 1, items: [region('existing')] })
+        .mockResolvedValueOnce({ result: null })
+        .mockResolvedValueOnce({ total: 1, items: [region('existing')] });
+
+      const result = await apply();
+
+      expect(result).toMatchObject({ success: false, writeOutcome: 'not_applied' });
+    });
   });
 
   it('easyeda_pcb_add_region should reject polygon read-back that differs from the requested source', async () => {
@@ -1066,7 +1187,10 @@ describe('PCB Write Tools', () => {
       confirmWrite: true,
     });
 
-    expect(result).toEqual({ success: false, error: 'native create failed' });
+    // A native throw after dispatch is never proof of absence: unknown, no read, settled.
+    expect(result).toMatchObject({ success: false, writeOutcome: 'unknown' });
+    expect(result?.error).toMatch(/^native create failed The write outcome is unknown/);
+    expect(bridgeCall).toHaveBeenCalledTimes(2);
   });
 
   it('easyeda_pcb_add_region should stringify non-Error native failures safely', async () => {
@@ -1082,7 +1206,8 @@ describe('PCB Write Tools', () => {
       confirmWrite: true,
     });
 
-    expect(result).toEqual({ success: false, error: 'native failure' });
+    expect(result).toMatchObject({ success: false, writeOutcome: 'unknown' });
+    expect(result?.error).toMatch(/^native failure /);
   });
 
   it('easyeda_pcb_add_region should validate every read-back field before success', async () => {
@@ -1396,7 +1521,7 @@ describe('PCB Write Tools', () => {
         { primitiveId: 'via-999', net: 'VCC', x: 15, y: 15, holeDiameter: 12, diameter: 24 },
       ],
     });
-    bridgeCall.mockResolvedValueOnce(viaState(0, null));
+    bridgeCall.mockResolvedValueOnce(viaState(0, null, 'via-999'));
 
     const result = await tool?.handler(context, {
       x: 15,
@@ -1441,9 +1566,10 @@ describe('PCB Write Tools', () => {
     bridgeCall
       .mockResolvedValueOnce({ primitiveId: 'via-b' })
       .mockResolvedValueOnce({
+        total: 1,
         items: [{ primitiveId: 'via-b', net: '', x: 1, y: 2, holeDiameter: 8, diameter: 16 }],
       })
-      .mockResolvedValueOnce(viaState(1, 'L1-L2'));
+      .mockResolvedValueOnce(viaState(1, 'L1-L2', 'via-b'));
     const result = await tool?.handler(context, {
       ...base,
       viaType: 'blind_buried',
@@ -1474,30 +1600,95 @@ describe('PCB Write Tools', () => {
       confirmWrite: true,
     };
     const listed = (id: string) => ({
+      total: 1,
       items: [{ primitiveId: id, net: '', x: 1, y: 2, holeDiameter: 8, diameter: 16 }],
     });
-    const cases: Array<[unknown, string]> = [
-      [viaState(0, null), 'viaType'],
-      [viaState(1, 'L1-L4'), 'designRuleBlindViaName'],
-      [{ result: { state: { Net: '' } } }, 'metadata unavailable'],
-      [{ result: undefined }, 'metadata unavailable'],
+    // [getter reply for via-<index>, expected error, writeOutcome]
+    const cases: Array<[(id: string) => unknown, string, string]> = [
+      [(id) => viaState(0, null, id), 'viaType', 'applied'],
+      [(id) => viaState(1, 'L1-L4', id), 'designRuleBlindViaName', 'applied'],
+      [() => ({ result: { state: { Net: '' } } }), 'READ_BACK_IDENTITY_MISSING', 'unknown'],
+      [() => ({ result: undefined }), 'returned no primitive', 'unknown'],
+      [
+        (id) => ({ result: { state: { PrimitiveId: id, DesignRuleBlindViaName: 'L1-L2' } } }),
+        'ViaType metadata unobservable',
+        'unknown',
+      ],
+      [
+        (id) => ({
+          result: { state: { PrimitiveId: id, ViaType: 1, DesignRuleBlindViaName: 'ERROR: x' } },
+        }),
+        'DesignRuleBlindViaName metadata unobservable',
+        'unknown',
+      ],
     ];
-    for (const [index, [state, expected]] of cases.entries()) {
+    for (const [index, [state, expected, outcome]] of cases.entries()) {
+      resetPcbCommandGroupsForTests();
       bridgeCall
         .mockResolvedValueOnce({ primitiveId: `via-${index}` })
         .mockResolvedValueOnce(listed(`via-${index}`))
-        .mockResolvedValueOnce(state);
+        .mockResolvedValueOnce(state(`via-${index}`));
       const result = await tool?.handler(context, input);
-      expect(result, expected).toMatchObject({ success: false, verified: false });
+      expect(result, expected).toMatchObject({
+        success: false,
+        verified: false,
+        writeOutcome: outcome,
+      });
       expect(result?.error).toContain(expected);
     }
+    resetPcbCommandGroupsForTests();
     bridgeCall
       .mockResolvedValueOnce({ primitiveId: 'via-x' })
       .mockResolvedValueOnce(listed('via-x'))
       .mockRejectedValueOnce(new Error('No EasyEDA API implementation found'));
     const unreadable = await tool?.handler(context, input);
-    expect(unreadable).toMatchObject({ success: false, verified: false });
-    expect(unreadable?.error).toContain('metadata unavailable');
+    expect(unreadable).toMatchObject({ success: false, verified: false, writeOutcome: 'unknown' });
+    expect(unreadable?.error).toContain('read-back failed');
+  });
+
+  it("easyeda_pcb_add_via never combines another primitive's metadata with the listed via (review R7 #22)", async () => {
+    const tool = registry.get('easyeda_pcb_add_via');
+    bridgeCall
+      .mockResolvedValueOnce({ primitiveId: 'via-new' })
+      .mockResolvedValueOnce({
+        total: 1,
+        items: [{ primitiveId: 'via-new', net: '', x: 1, y: 2, holeDiameter: 8, diameter: 16 }],
+      })
+      // The getter answers for a different via whose type metadata happens to match.
+      .mockResolvedValueOnce(viaState(0, null, 'via-other'));
+
+    const result = await tool?.handler(context, {
+      x: 1,
+      y: 2,
+      outerDiameter: 16,
+      holeSize: 8,
+      confirmWrite: true,
+    });
+
+    expect(result).toMatchObject({ success: false, verified: false, writeOutcome: 'unknown' });
+    expect(result?.error).toContain('READ_BACK_IDENTITY_MISMATCH');
+    expect(getOpenGroup(FOCUSED_PCB)).toMatchObject({ owner: 'ungrouped-write' });
+  });
+
+  it('easyeda_pcb_add_via stops after a timed-out read-back: unknown, no metadata read', async () => {
+    const tool = registry.get('easyeda_pcb_add_via');
+    bridgeCall
+      .mockResolvedValueOnce({ primitiveId: 'via-t' })
+      .mockRejectedValueOnce(
+        Object.assign(new Error('Bridge request timed out'), { code: 'BRIDGE_TIMEOUT' }),
+      );
+
+    const result = await tool?.handler(context, {
+      x: 1,
+      y: 2,
+      outerDiameter: 16,
+      holeSize: 8,
+      confirmWrite: true,
+    });
+
+    expect(bridgeCall).toHaveBeenCalledTimes(2);
+    expect(result).toMatchObject({ success: false, verified: false, writeOutcome: 'unknown' });
+    expect(getOpenGroup(FOCUSED_PCB)).toMatchObject({ owner: 'ungrouped-write' });
   });
 
   it('easyeda_pcb_add_via does not report success when the native create returns no id', async () => {
@@ -1521,12 +1712,13 @@ describe('PCB Write Tools', () => {
     const input = { x: 1, y: 2, outerDiameter: 16, holeSize: 8, confirmWrite: true };
     bridgeCall
       .mockResolvedValueOnce({ primitiveId: 'via-1' })
-      .mockResolvedValueOnce({ items: [] })
+      .mockResolvedValueOnce({ total: 0, items: [] })
       .mockResolvedValueOnce({ primitiveId: 'via-2' })
       .mockResolvedValueOnce({
+        total: 1,
         items: [{ primitiveId: 'via-2', net: '', x: 1, y: 2, holeDiameter: 8, diameter: 20 }],
       })
-      .mockResolvedValueOnce(viaState(0, null))
+      .mockResolvedValueOnce(viaState(0, null, 'via-2'))
       .mockResolvedValueOnce({ primitiveId: 'via-3' })
       .mockRejectedValueOnce(new Error('list failed'));
 
@@ -1534,9 +1726,11 @@ describe('PCB Write Tools', () => {
       success: false,
       primitiveId: 'via-1',
       verified: false,
+      writeOutcome: 'unknown',
     });
+    resetPcbCommandGroupsForTests();
     const mismatch = await tool?.handler(context, input);
-    expect(mismatch).toMatchObject({ success: false, verified: false });
+    expect(mismatch).toMatchObject({ success: false, verified: false, writeOutcome: 'applied' });
     expect(mismatch?.error).toContain('diameter');
     const readFailure = await tool?.handler(context, input);
     expect(readFailure?.error).toContain('read-back failed');
@@ -2778,7 +2972,9 @@ describe('PCB Write Tools', () => {
         confirmWrite: true,
       });
 
-      expect(result).toEqual({ success: false, error: 'font missing' });
+      // A dispatched create that threw is unknown and settled before release.
+      expect(result).toMatchObject({ success: false, writeOutcome: 'unknown' });
+      expect(result?.error).toMatch(/^font missing COMMAND_GROUP_DANGLING: /);
     });
 
     it('does not report success when a PCB helper response has no primitive id', async () => {
@@ -2793,6 +2989,9 @@ describe('PCB Write Tools', () => {
         text: 'NOID',
         confirmWrite: true,
       });
+      // The unknown text create left a marker that refuses the next write before sending.
+      expect(getOpenGroup(FOCUSED_PCB)).toMatchObject({ owner: 'ungrouped-write' });
+      resetPcbCommandGroupsForTests();
       const line = await lineTool?.handler(context, {
         layer: 3,
         startX: 0,
@@ -2802,9 +3001,9 @@ describe('PCB Write Tools', () => {
         confirmWrite: true,
       });
 
-      expect(text).toMatchObject({ success: false });
+      expect(text).toMatchObject({ success: false, writeOutcome: 'unknown' });
       expect(text?.error).toContain('returned no primitive id');
-      expect(line).toMatchObject({ success: false });
+      expect(line).toMatchObject({ success: false, writeOutcome: 'unknown' });
     });
 
     it('reports Error bridge failures from PCB silkscreen helpers', async () => {
@@ -2820,7 +3019,8 @@ describe('PCB Write Tools', () => {
         confirmWrite: true,
       });
 
-      expect(result).toEqual({ success: false, error: 'no pcb tab' });
+      expect(result).toMatchObject({ success: false, writeOutcome: 'unknown' });
+      expect(result?.error).toMatch(/^no pcb tab COMMAND_GROUP_DANGLING: /);
     });
   });
 
@@ -2906,7 +3106,9 @@ describe('PCB Write Tools', () => {
 
   it('easyeda_pcb_delete_component should report bridge errors instead of throwing', async () => {
     const tool = registry.get('easyeda_pcb_delete_component');
-    bridgeCall.mockRejectedValue(new Error('Bridge not connected'));
+    bridgeCall.mockRejectedValue(
+      Object.assign(new Error('Bridge not connected'), { code: 'BRIDGE_NOT_CONNECTED' }),
+    );
 
     const result = await tool?.handler(context, {
       primitiveIds: ['comp-1'],
@@ -2914,7 +3116,53 @@ describe('PCB Write Tools', () => {
     });
 
     expect(result).toEqual({ success: false, error: 'Bridge not connected' });
+    expect(getOpenGroup(FOCUSED_PCB)).toBeUndefined();
   });
+
+  it('easyeda_pcb_delete_component settles a dispatched delete that failed (review R7 #13)', async () => {
+    const tool = registry.get('easyeda_pcb_delete_component');
+    bridgeCall.mockRejectedValue(new Error('native delete threw'));
+
+    const result = await tool?.handler(context, { primitiveIds: ['comp-1'], confirmWrite: true });
+
+    expect(result).toMatchObject({ success: false, failed: ['comp-1'] });
+    expect(result?.error).toContain('outcome is unknown');
+    expect(getOpenGroup(FOCUSED_PCB)).toMatchObject({ owner: 'ungrouped-write' });
+  });
+
+  it('easyeda_pcb_delete_component settles a returned failed id before release (review R7 #13)', async () => {
+    const tool = registry.get('easyeda_pcb_delete_component');
+    bridgeCall.mockResolvedValue({
+      success: false,
+      deletedCount: 0,
+      deleted: [],
+      notFound: [],
+      failed: ['comp-1'],
+    });
+
+    const result = await tool?.handler(context, { primitiveIds: ['comp-1'], confirmWrite: true });
+
+    expect(result).toMatchObject({ success: false, failed: ['comp-1'] });
+    expect(result?.error).toContain('COMMAND_GROUP_DANGLING');
+    expect(getOpenGroup(FOCUSED_PCB)).toMatchObject({ owner: 'ungrouped-write' });
+  });
+
+  it.each([
+    ['missing deleted/notFound lists', { success: true }],
+    ['an unaccounted id', { success: true, deleted: [], notFound: [] }],
+    ['a malformed failed list', { success: false, deleted: [], notFound: [], failed: 'comp-1' }],
+  ])(
+    'easyeda_pcb_delete_component treats %s as unresolved, never deleted or absent',
+    async (_l, reply) => {
+      const tool = registry.get('easyeda_pcb_delete_component');
+      bridgeCall.mockResolvedValue(reply);
+
+      const result = await tool?.handler(context, { primitiveIds: ['comp-1'], confirmWrite: true });
+
+      expect(result).toMatchObject({ success: false, failed: ['comp-1'] });
+      expect(getOpenGroup(FOCUSED_PCB)).toMatchObject({ owner: 'ungrouped-write' });
+    },
+  );
 
   it('scopes PCB component reads to the current project UUID without writing in preview', async () => {
     const tool = registry.get('easyeda_pcb_modify_component');
@@ -3424,6 +3672,65 @@ describe('PCB Write Tools', () => {
       expect((result as { error?: string }).error).toContain('write outcome is unknown');
       expect((result as { error?: string }).error).toContain('COMMAND_GROUP_DANGLING');
       expect(getOpenGroup('pcb-1')).toMatchObject({ owner: 'ungrouped-write' });
+    });
+
+    it('settles an attempted instance rebuild that returned an unverified failure (review R7 #13)', async () => {
+      routeBridge({
+        'pcb.rebuildCopper': () => ({
+          success: false,
+          matchedCount: 1,
+          attemptedCount: 1,
+          rebuiltCount: 0,
+          noCopperCount: 0,
+          transactionCovered: false,
+          planeZonesSupported: false,
+          results: [
+            { pourId: 'pour-1', pouredId: null, status: 'error', verified: false, error: 'x' },
+          ],
+          error: 'One or more pours could not be rebuilt and verified.',
+        }),
+      });
+      const result = await registry
+        .get('easyeda_pcb_rebuild_copper')
+        ?.handler(context, { net: 'GND', confirmWrite: true });
+      expect(result).toMatchObject({ success: false, attemptedCount: 1 });
+      expect((result as { error?: string }).error).toContain('copper state is unknown');
+      expect((result as { error?: string }).error).toContain('COMMAND_GROUP_DANGLING');
+      expect(getOpenGroup('pcb-1')).toMatchObject({ owner: 'ungrouped-write' });
+    });
+
+    it.each([
+      ['a malformed reply', () => null],
+      ['an unreadable attempt count', () => ({ success: true, results: [] })],
+      [
+        'fewer results than attempts',
+        () => ({ ...instanceReply, attemptedCount: 2, matchedCount: 2 }),
+      ],
+    ])('settles %s from the instance rebuild', async (_label, reply) => {
+      routeBridge({ 'pcb.rebuildCopper': reply });
+      const result = await registry
+        .get('easyeda_pcb_rebuild_copper')
+        ?.handler(context, { net: 'GND', confirmWrite: true });
+      expect(result).toMatchObject({ success: false });
+      expect(getOpenGroup('pcb-1')).toMatchObject({ owner: 'ungrouped-write' });
+    });
+
+    it('leaves no marker for a resolved rebuild: verified no-copper, or nothing attempted', async () => {
+      const noCopper = {
+        ...instanceReply,
+        success: false,
+        rebuiltCount: 0,
+        noCopperCount: 1,
+        results: [{ pourId: 'pour-1', pouredId: null, status: 'no-copper', verified: true }],
+      };
+      const nothing = { ...instanceReply, success: false, attemptedCount: 0, results: [] };
+      for (const reply of [instanceReply, noCopper, nothing]) {
+        routeBridge({ 'pcb.rebuildCopper': () => reply });
+        await registry
+          .get('easyeda_pcb_rebuild_copper')
+          ?.handler(context, { net: 'GND', confirmWrite: true });
+        expect(getOpenGroup('pcb-1')).toBeUndefined();
+      }
     });
 
     it('leaves no marker when the instance rebuild was refused before sending', async () => {
