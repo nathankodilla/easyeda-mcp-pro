@@ -3109,6 +3109,8 @@ Returns a JSON object matching the schema:
   evidence: object;
   errors: string[];
   outcome: 'created_filled' | 'created_unfilled' | 'rolled_back' | 'not_created' | 'unknown' (optional);
+  commitTimedOut: 'true' (optional);
+  uncommittedOutcome: 'created_filled' | 'created_unfilled' | 'rolled_back' | 'not_created' | 'unknown' (optional);
   pourId: string (optional);
   pourName: string (optional);
   nonce: string (optional);
@@ -3274,8 +3276,11 @@ Returns a JSON object matching the schema:
   primitiveIds: string[] (optional);
   createdPrimitiveIds: string[] (optional);
   rolledBack: boolean (optional);
-  rollbackStatus: 'confirmed' | 'partial' | 'failed' | 'unconfirmed' (optional);
+  rollbackStatus: 'confirmed' | 'partial' | 'failed' | 'unconfirmed' | 'not_attempted' (optional);
   remainingPrimitiveIds: string[] (optional);
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown' (optional);
+  outcome: string (optional);
+  stopReason: string (optional);
   error: string (optional);
   targetDocument: object (optional);
 }
