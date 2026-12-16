@@ -83,7 +83,8 @@ describe('schematic.placeCbbCircuit', () => {
     expect(result).toEqual({
       placed: true,
       value: PLACED.value,
-      sourceIdentity: { schematicName: 'Main', pageName: 'Power' },
+      landingMatchesProject: true,
+      sourceIdentity: { projectUuid: 'proj-1', schematicName: 'Main', pageName: 'Power' },
       archive: { byteLength: 4 },
     });
     expect(JSON.stringify(result)).not.toContain('PK');
@@ -112,6 +113,21 @@ describe('schematic.placeCbbCircuit', () => {
       'DMT_Schematic.getSchematicInfo',
       'SCH_SourcePrimitiveComponent.addCbbCircuitFromFile',
     ]);
+  });
+
+  it('checks the landing library against the resolved project before returning (R6 #19)', async () => {
+    const { ops } = setup({
+      'SCH_SourcePrimitiveComponent.addCbbCircuitFromFile': () => ({
+        ok: true,
+        value: { ...PLACED.value, landingLibraryUuid: 'proj-9' },
+      }),
+    });
+    const result = (await ops.placeCbbCircuit(PARAMS)) as Record<string, unknown>;
+    expect(result).toMatchObject({
+      placed: true,
+      landingMatchesProject: false,
+      sourceIdentity: { projectUuid: 'proj-1' },
+    });
   });
 
   it.each([

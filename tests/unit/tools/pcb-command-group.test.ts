@@ -13,6 +13,7 @@ import {
   reserveClose,
   resetPcbCommandGroupsForTests,
   runInPcbCommandGroup,
+  ungroupedWriterCount,
 } from '../../../src/tools/pcb-command-group.js';
 
 const PCB = 'pcb-uuid-1';
@@ -476,6 +477,190 @@ describe('closing reservation (R3 #10)', () => {
         trackedGroup: { groupId: 'g1', state: 'dangling' },
       });
       expect(getOpenGroup(PCB)?.closing).toBeUndefined();
+    });
+  });
+});
+
+describe('ambiguous returned outcome (R6 #4)', () => {
+  it('neither commits nor rolls back its own group and leaves it dangling', async () => {
+    const commit = vi.fn(() => true);
+    const rollback = vi.fn(() => true);
+    const { ctx, paths } = fakeContext({
+      [PCB_COMMAND_GROUP_PATHS.begin]: () => ({ groupId: 'g1' }),
+      [PCB_COMMAND_GROUP_PATHS.commit]: commit,
+      [PCB_COMMAND_GROUP_PATHS.rollback]: rollback,
+    });
+    const run = await runInPcbCommandGroup(ctx, 'x', OPTS, async (handle) => {
+      handle.requestRollback('cleanup');
+      handle.markAmbiguous('placement unknown');
+      return 'unknown';
+    });
+    expect(run).toEqual({
+      result: 'unknown',
+      mechanism: 'command-group',
+      rollback: 'not_needed',
+      groupId: 'g1',
+      ambiguous: { reason: 'placement unknown', dangling: true },
+    });
+    expect(paths()).toEqual([PCB_COMMAND_GROUP_PATHS.begin]);
+    expect(commit).not.toHaveBeenCalled();
+    expect(rollback).not.toHaveBeenCalled();
+    expect(getOpenGroup(PCB)).toMatchObject({
+      groupId: 'g1',
+      owner: 'internal',
+      state: 'dangling',
+    });
+    const next = await caught(runInPcbCommandGroup(ctx, 'next', OPTS, vi.fn()));
+    expect(next.code).toBe('COMMAND_GROUP_DANGLING');
+  });
+
+  it('marks exactly the joined external group dangling before releasing the writer', async () => {
+    recordBegin(PCB, 'ext', 'user batch', 'external');
+    const { ctx, call } = fakeContext({});
+    const run = await runInPcbCommandGroup(ctx, 'x', OPTS, async (handle) => {
+      handle.markAmbiguous('placement unknown');
+      return 'unknown';
+    });
+    expect(run).toMatchObject({
+      mechanism: 'external-group',
+      groupId: 'ext',
+      ambiguous: { reason: 'placement unknown', dangling: true },
+    });
+    expect(call).not.toHaveBeenCalled();
+    expect(getOpenGroup(PCB)).toMatchObject({ groupId: 'ext', state: 'dangling' });
+  });
+
+  it('leaves an ungrouped-write marker without a group API, so no later begin absorbs it', async () => {
+    const { ctx } = fakeContext({});
+    const run = await runInPcbCommandGroup(ctx, 'x', OPTS, async (handle) => {
+      handle.markAmbiguous('placement unknown');
+      return 'unknown';
+    });
+    expect(run).toMatchObject({
+      mechanism: 'none',
+      ambiguous: { reason: 'placement unknown', dangling: true },
+    });
+    expect(ungroupedWriterCount(PCB)).toBe(0);
+    expect(getOpenGroup(PCB)).toMatchObject({ owner: 'ungrouped-write', state: 'dangling' });
+    const next = await caught(runInPcbCommandGroup(ctx, 'next', OPTS, vi.fn()));
+    expect(next.code).toBe('COMMAND_GROUP_DANGLING');
+  });
+
+  it('commits as before when nothing is marked ambiguous', async () => {
+    const { ctx } = fakeContext({
+      [PCB_COMMAND_GROUP_PATHS.begin]: () => ({ groupId: 'g1' }),
+      [PCB_COMMAND_GROUP_PATHS.commit]: () => true,
+    });
+    const run = await runInPcbCommandGroup(ctx, 'x', OPTS, async () => 'ok');
+    expect(run.ambiguous).toBeUndefined();
+    expect(getOpenGroup(PCB)).toBeUndefined();
+  });
+});
+
+describe('ungrouped writers block closes and history (R6 #5)', () => {
+  const APPLY = { mode: 'apply', confirmWrite: true };
+  const timeout = () => coded('timed out', 'BRIDGE_TIMEOUT');
+
+  function setup(handlers: Partial<Record<string, NativeHandler>> = {}) {
+    const registry = new ToolRegistry();
+    registerPcbCommandGroupTools(registry);
+    const tool = registry.get('easyeda_pcb_command_group')!;
+    const harness = fakeContext({
+      'DMT_SelectControl.getCurrentDocumentInfo': () => ({ uuid: PCB, documentType: 3 }),
+      [PCB_COMMAND_GROUP_PATHS.rollback]: () => true,
+      [PCB_COMMAND_GROUP_PATHS.undoLast]: () => true,
+      [PCB_COMMAND_GROUP_PATHS.redoLast]: () => true,
+      ...handlers,
+    });
+    const run = async (input: Record<string, unknown>) =>
+      (await tool.handler(harness.ctx, tool.inputSchema.parse(input))) as Record<string, unknown>;
+    const groupCalls = () => harness.paths().filter((p) => p.startsWith('PCB_Document.'));
+    return { ...harness, run, groupCalls };
+  }
+
+  /** An ungrouped writer (no group API) held open until `gate` resolves, then timing out. */
+  async function outstandingWriter(ctx: ToolContext) {
+    const gate = deferred<void>();
+    const writer = runInPcbCommandGroup(ctx, 'w', OPTS, async () => {
+      await gate.promise;
+      throw timeout();
+    });
+    await until(() => ungroupedWriterCount(PCB) === 1);
+    return { gate, writer };
+  }
+
+  it('refuses an explicit-id close, so the writer timeout marker survives', async () => {
+    const { ctx, run, groupCalls } = setup();
+    const { gate, writer } = await outstandingWriter(ctx);
+    expect(reserveClose(PCB, 'rollback', 'g7', { name: 'x', owner: 'external' })).toBeUndefined();
+    const rollback = await run({ ...APPLY, action: 'rollback', groupId: 'g7' });
+    expect(rollback.writeOutcome).toBe('not_attempted');
+    expect(String((rollback.errors as string[])[0])).toContain('ungrouped PCB write');
+    expect(getOpenGroup(PCB)).toBeUndefined();
+    gate.resolve();
+    await expect(writer).rejects.toMatchObject({ code: 'BRIDGE_TIMEOUT' });
+    expect(getOpenGroup(PCB)).toMatchObject({ owner: 'ungrouped-write', state: 'dangling' });
+    const begin = await run({ ...APPLY, action: 'begin' });
+    expect(begin.writeOutcome).toBe('not_attempted');
+    expect(groupCalls()).toEqual([PCB_COMMAND_GROUP_PATHS.begin]);
+  });
+
+  it('refuses closing an ungrouped-write marker even with an explicit group id', () => {
+    markDangling(PCB, 'unknown write', { name: 'ungrouped PCB write', owner: 'ungrouped-write' });
+    expect(reserveClose(PCB, 'commit', 'g7', { name: 'x', owner: 'external' })).toBeUndefined();
+    expect(getOpenGroup(PCB)).toMatchObject({ owner: 'ungrouped-write', state: 'dangling' });
+  });
+
+  it.each(['undo_last', 'redo_last'])(
+    'refuses %s while an ungrouped writer runs',
+    async (action) => {
+      const { ctx, run, groupCalls } = setup();
+      const { gate, writer } = await outstandingWriter(ctx);
+      const out = await run({ ...APPLY, action });
+      expect(out.writeOutcome).toBe('not_attempted');
+      expect(String((out.errors as string[])[0])).toContain('ungrouped PCB write');
+      gate.resolve();
+      await expect(writer).rejects.toBeDefined();
+      expect(groupCalls()).toEqual([PCB_COMMAND_GROUP_PATHS.begin]);
+    },
+  );
+
+  it('reserves an undo in flight and keeps its unknown outcome as a marker', async () => {
+    const reply = deferred<void>();
+    const { ctx, run, groupCalls } = setup({
+      [PCB_COMMAND_GROUP_PATHS.undoLast]: async () => {
+        await reply.promise;
+        throw timeout();
+      },
+    });
+    const undo = run({ ...APPLY, action: 'undo_last' });
+    await until(() => groupCalls().includes(PCB_COMMAND_GROUP_PATHS.undoLast));
+    expect(getOpenGroup(PCB)).toMatchObject({ owner: 'ungrouped-write', state: 'open' });
+    const begin = await run({ ...APPLY, action: 'begin' });
+    expect(String((begin.errors as string[])[0])).toContain('COMMAND_GROUP_BUSY');
+    const redo = await run({ ...APPLY, action: 'redo_last' });
+    expect(String((redo.errors as string[])[0])).toContain('COMMAND_GROUP_BUSY');
+    const forget = await run({ ...APPLY, action: 'forget' });
+    expect(forget.writeOutcome).toBe('not_attempted');
+    const writer = await caught(runInPcbCommandGroup(ctx, 'w', OPTS, vi.fn()));
+    expect(writer.code).toBe('COMMAND_GROUP_BUSY');
+    reply.resolve();
+    await expect(undo).resolves.toMatchObject({
+      writeOutcome: 'unknown',
+      trackedGroup: { owner: 'ungrouped-write', state: 'dangling' },
+    });
+    expect(groupCalls()).toEqual([PCB_COMMAND_GROUP_PATHS.undoLast]);
+  });
+
+  it('leaves a marker when undo returns false, and releases after true', async () => {
+    const { run } = setup({ [PCB_COMMAND_GROUP_PATHS.undoLast]: () => false });
+    const out = await run({ ...APPLY, action: 'undo_last' });
+    expect(out).toMatchObject({ writeOutcome: 'unknown', trackedGroup: { state: 'dangling' } });
+    resetPcbCommandGroupsForTests();
+    const ok = setup();
+    await expect(ok.run({ ...APPLY, action: 'redo_last' })).resolves.toMatchObject({
+      writeOutcome: 'applied',
+      trackedGroup: null,
     });
   });
 });

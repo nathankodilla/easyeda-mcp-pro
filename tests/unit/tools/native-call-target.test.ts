@@ -45,6 +45,33 @@ describe('pinTargetDocument', () => {
     expect(call).not.toHaveBeenCalled();
   });
 
+  it('keeps the project identity of an explicit pin when asked to resolve it (R6 #19)', async () => {
+    const { ctx, call } = contextReturning({
+      uuid: 'page-1',
+      documentType: 1,
+      parentProjectUuid: 'proj-1',
+    });
+    await expect(
+      pinTargetDocument(ctx, { expectedSchematicPageUuid: 'page-1' }, 'schematic', {
+        resolveProject: true,
+      }),
+    ).resolves.toEqual({ uuid: 'page-1', documentType: 1, source: 'input', projectUuid: 'proj-1' });
+    expect(call).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['another document', { uuid: 'page-2', documentType: 1, parentProjectUuid: 'proj-1' }],
+    ['the wrong type', { uuid: 'page-1', documentType: 3, parentProjectUuid: 'proj-1' }],
+  ])('refuses to resolve an explicit pin when focus is on %s', async (_label, focused) => {
+    const { ctx } = contextReturning(focused);
+    const err = await pinError(
+      pinTargetDocument(ctx, { expectedSchematicPageUuid: 'page-1' }, 'schematic', {
+        resolveProject: true,
+      }),
+    );
+    expect(err.code).toBe('TARGET_DOCUMENT_MISMATCH');
+  });
+
   it('reads the focused document once via api.call when no expectation is given', async () => {
     const { ctx, call } = contextReturning({
       uuid: 'pcb-9',

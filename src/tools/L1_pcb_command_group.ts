@@ -22,6 +22,7 @@ import {
 import {
   DANGLING_GROUP_HINT,
   PCB_COMMAND_GROUP_PATHS,
+  UNGROUPED_DANGLING_HINT,
   activeWriterCount,
   getOpenGroup,
   isBeginInFlight,
@@ -30,6 +31,7 @@ import {
   recordClosed,
   reserveClose,
   reserveGroup,
+  reserveHistory,
   ungroupedWriterCount,
   type CloseReservation,
   type TrackedCommandGroup,
@@ -212,10 +214,15 @@ interface ActionPlan {
   problems: string[];
 }
 
+const HISTORY_IN_FLIGHT =
+  'COMMAND_GROUP_BUSY: an undo/redo of the last command group is in flight on this PCB; retry after it settles.';
+
 function openGroupProblem(tracked: TrackedCommandGroup | undefined): string[] {
   if (!tracked) return [];
   if (tracked.closing) return [closingProblem(tracked)];
-  if (isBeginInFlight(tracked)) return [BEGIN_IN_FLIGHT];
+  if (isBeginInFlight(tracked)) {
+    return [tracked.owner === 'ungrouped-write' ? HISTORY_IN_FLIGHT : BEGIN_IN_FLIGHT];
+  }
   return [
     `COMMAND_GROUP_${tracked.state === 'dangling' ? 'DANGLING' : 'OPEN'}: a ${tracked.state} group ` +
       `"${tracked.name}" is tracked on this PCB; commit, roll back or forget it first.`,
@@ -271,10 +278,17 @@ function closeProblems(input: CommandGroupInput, tracked?: TrackedCommandGroup):
   return [];
 }
 
+/** Writers that block a close: joined writers of this generation, then ungrouped writers. */
+function closeWritersProblem(pcbUuid: string, groupId: string | undefined): string[] {
+  const joined = writersProblem(pcbUuid, groupId);
+  return joined.length > 0 ? joined : ungroupedProblem(pcbUuid);
+}
+
 function planClose(path: string) {
   return (input: CommandGroupInput, tracked: TrackedCommandGroup | undefined, pcbUuid: string) => {
-    // A writer that joined this group generation blocks its close until it settles.
-    const busy = writersProblem(pcbUuid, tracked?.groupId ?? input.groupId);
+    // A writer that joined this group generation, or any outstanding ungrouped writer (whose
+    // unknown outcome must stay recordable), blocks the close until it settles (review R6 #5).
+    const busy = closeWritersProblem(pcbUuid, tracked?.groupId ?? input.groupId);
     const problems =
       busy.length > 0 ? busy : [...notAGroupProblem(tracked), ...closeProblems(input, tracked)];
     const groupId = input.groupId ?? tracked?.groupId;
@@ -284,9 +298,13 @@ function planClose(path: string) {
 }
 
 function planHistory(path: string) {
-  return (_input: CommandGroupInput, tracked?: TrackedCommandGroup): ActionPlan => ({
+  return (
+    _input: CommandGroupInput,
+    tracked: TrackedCommandGroup | undefined,
+    pcbUuid: string,
+  ): ActionPlan => ({
     step: { path, args: [] },
-    problems: openGroupProblem(tracked),
+    problems: beginProblems(tracked, pcbUuid),
   });
 }
 
@@ -372,8 +390,9 @@ async function applyClose(call: GroupCall, step: Step): Promise<CommandGroupOutp
   if (!reservation) {
     const uuid = call.pin.pinned.uuid;
     const current = getOpenGroup(uuid);
-    const busy = writersProblem(uuid, current?.groupId ?? String(step.args[0]));
-    const problems = busy.length > 0 ? busy : openGroupProblem(current);
+    const busy = closeWritersProblem(uuid, current?.groupId ?? String(step.args[0]));
+    const problems =
+      busy.length > 0 ? busy : [...notAGroupProblem(current), ...openGroupProblem(current)];
     return refuse(call, problems.length > 0 ? problems : [BEGIN_IN_FLIGHT]);
   }
   const result = await send(call, step);
@@ -401,15 +420,33 @@ async function applyClose(call: GroupCall, step: Step): Promise<CommandGroupOutp
 }
 
 async function applyHistory(call: GroupCall, step: Step): Promise<CommandGroupOutput> {
+  // Reserved synchronously (before the first await): refused while any group, marker or
+  // ungrouped writer is tracked, and while held every begin, close, forget and PCB write on
+  // this PCB is refused. An unknown outcome leaves an ungrouped-write dangling marker.
+  const uuid = call.pin.pinned.uuid;
+  const reservation = reserveHistory(uuid, call.input.action);
+  if (!reservation) {
+    const problems = beginProblems(getOpenGroup(uuid), uuid);
+    return refuse(call, problems.length > 0 ? problems : [HISTORY_IN_FLIGHT]);
+  }
   const result = await send(call, step);
-  if (result.kind === 'not_sent') return refuse(call, [describeEditError(result.error, step.path)]);
+  if (result.kind === 'not_sent') {
+    reservation.release();
+    return refuse(call, [describeEditError(result.error, step.path)]);
+  }
   if (result.kind === 'failed' || result.reply !== true) {
     const message =
       result.kind === 'failed'
         ? describeEditError(result.error, step.path)
-        : `NATIVE_REJECTED: ${step.path} returned ${JSON.stringify(result.reply) ?? 'undefined'}; nothing shows it ran.`;
-    return unknownAfterFailure(call, step, message, false);
+        : `NATIVE_REJECTED: ${step.path} returned ${JSON.stringify(result.reply) ?? 'undefined'}; nothing shows whether it ran.`;
+    reservation.dangling(message);
+    return output(
+      call.input.action,
+      { mode: 'apply', writeOutcome: 'unknown', errors: [message, UNGROUPED_DANGLING_HINT] },
+      { pin: call.pin, step },
+    );
   }
+  reservation.release();
   return output(
     call.input.action,
     { mode: 'apply', writeOutcome: 'applied', readBack: { nativeResult: true }, errors: [] },

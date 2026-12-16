@@ -624,6 +624,47 @@ describe('CBB placement tools', () => {
       expect(out.writeOutcome).toBe('not_attempted');
     });
 
+    it.each([
+      [
+        'contradictory',
+        { ComponentType: 'part' },
+        /READ_BACK_IDENTITY_MISMATCH: .*ComponentType is "part"/,
+      ],
+      [
+        'missing',
+        { ComponentType: undefined },
+        /OWNERSHIP_UNPROVEN: ComponentType was not reported/,
+      ],
+      [
+        'unobservable',
+        { ComponentType: 'ERROR: getter threw' },
+        /OWNERSHIP_UNPROVEN: ComponentType was not reported/,
+      ],
+    ])(
+      'never compensates a coordinate mismatch when ComponentType is %s (R6 #9)',
+      async (_label, extra, pattern) => {
+        createWith(() => undefined);
+        design.overrides.set('SCH_PrimitiveComponent.get', () => ({
+          state: symbolState('s1', 999, 200, extra),
+        }));
+        const out = await run(symbol);
+        expect(out.writeOutcome).toBe('unknown');
+        expect((out.errors as string[]).join(' ')).toMatch(pattern);
+        expect(paths(/\.delete$/)).toHaveLength(0);
+      },
+    );
+
+    it('never compensates on an unobservable coordinate getter', async () => {
+      createWith(() => undefined);
+      design.overrides.set('SCH_PrimitiveComponent.get', () => ({
+        state: symbolState('s1', 'ERROR: getter threw', 200),
+      }));
+      const out = await run(symbol);
+      expect(out).toMatchObject({ writeOutcome: 'applied', verified: false });
+      expect((out.warnings as string[]).join()).toMatch(/READ_BACK_UNVERIFIED: X was not reported/);
+      expect(paths(/\.delete$/)).toHaveLength(0);
+    });
+
     it('stays unverified when the read-back does not report a CBB symbol type', async () => {
       createWith((state) => {
         delete state.ComponentType;
@@ -695,6 +736,63 @@ describe('CBB placement tools', () => {
       expect(out.writeOutcome).toBe('unknown');
       expect((out.errors as string[])[0]).toMatch(/^LANDING_LIBRARY_MISMATCH/);
       expect(paths(/\.delete$/)).toHaveLength(0);
+    });
+
+    describe('explicit page pin without expectedProjectUuid (R6 #19)', () => {
+      const pinnedCircuit = { ...circuit, expectedSchematicPageUuid: 'page-1' };
+      const reply = (value: Json, extra: Json = {}) => {
+        design.overrides.set('schematic.placeCbbCircuit', () => {
+          design.pendingCircuit.push(['SCH_PrimitiveComponent', 'cc1']);
+          return { placed: true, value: { ...fullValue, ...value }, ...extra };
+        });
+      };
+
+      it('keeps the project identity of the pin and checks the landing library', async () => {
+        reply({ primitiveIds: ['cc1'], landingLibraryUuid: 'proj-9' });
+        const out = await run(pinnedCircuit);
+        expect(out.writeOutcome).toBe('unknown');
+        expect((out.errors as string[])[0]).toMatch(/^LANDING_LIBRARY_MISMATCH/);
+        expect(out.pinnedDocument).toMatchObject({ uuid: 'page-1', source: 'input' });
+        expect(placeCall().params.expectedProjectUuid).toBe('proj-1');
+        expect(paths(/\.delete$/)).toHaveLength(0);
+      });
+
+      it('uses the project the extension resolved when the pin reports none', async () => {
+        design.focused = { uuid: 'page-1', documentType: 1 };
+        reply(
+          { primitiveIds: ['cc1'], landingLibraryUuid: 'proj-9' },
+          { sourceIdentity: { projectUuid: 'proj-1', schematicName: 'S', pageName: 'P' } },
+        );
+        const out = await run(pinnedCircuit);
+        expect(out.writeOutcome).toBe('unknown');
+        expect((out.errors as string[])[0]).toMatch(/^LANDING_LIBRARY_MISMATCH/);
+      });
+
+      it('honours the extension landing check', async () => {
+        design.focused = { uuid: 'page-1', documentType: 1 };
+        reply({ primitiveIds: ['cc1'] }, { landingMatchesProject: false });
+        const out = await run(pinnedCircuit);
+        expect(out.writeOutcome).toBe('unknown');
+        expect((out.errors as string[])[0]).toMatch(/^LANDING_LIBRARY_MISMATCH/);
+      });
+
+      it('never compensates stale ids while landing ownership is unproven', async () => {
+        design.focused = { uuid: 'page-1', documentType: 1 };
+        reply({ primitiveIds: ['cc1', 'c0'] });
+        const out = await run(pinnedCircuit);
+        expect(out.writeOutcome).toBe('unknown');
+        expect((out.errors as string[]).join(' ')).toMatch(
+          /RETURNED_ID_NOT_FRESH: .*OWNERSHIP_UNPROVEN: LANDING_LIBRARY_UNCHECKED/,
+        );
+        expect(paths(/\.delete$/)).toHaveLength(0);
+      });
+
+      it('refuses before writing when the pin belongs to another project', async () => {
+        const out = await run({ ...pinnedCircuit, expectedProjectUuid: 'proj-2' });
+        expect(out.writeOutcome).toBe('not_attempted');
+        expect((out.errors as string[])[0]).toMatch(/^TARGET_PROJECT_MISMATCH/);
+        expect(writes()).toHaveLength(0);
+      });
     });
 
     it.each([
@@ -1188,14 +1286,62 @@ describe('CBB placement tools', () => {
       expect(out).toMatchObject({ writeOutcome: 'not_applied', candidateIds: [] });
     });
 
-    it('reports unknown for false when only routing geometry appeared', async () => {
+    const routingOnly = () =>
       design.overrides.set('PCB_PrimitiveComponent.placeCbbPcb', () => {
         design.pcbInv.PCB_PrimitiveLine!.push('t9');
         return false;
       });
+
+    it('reports unknown for false when only routing geometry appeared and marks the PCB', async () => {
+      routingOnly();
       const out = await run(pcb);
-      expect(out).toMatchObject({ writeOutcome: 'unknown', candidateIds: ['t9'] });
+      expect(out).toMatchObject({
+        writeOutcome: 'unknown',
+        candidateIds: ['t9'],
+        commandGroup: { mechanism: 'none', dangling: true },
+      });
+      expect((out.errors as string[]).join()).toMatch(/COMMAND_GROUP_DANGLING/);
       expect(paths(/\.delete$/)).toHaveLength(0);
+      expect(getOpenGroup('board-1')).toMatchObject({
+        owner: 'ungrouped-write',
+        state: 'dangling',
+      });
+      const next = await run(pcb);
+      expect(next.writeOutcome).toBe('not_attempted');
+      expect((next.errors as string[])[0]).toMatch(/^COMMAND_GROUP_DANGLING/);
+      expect(paths(/placeCbbPcb/)).toHaveLength(1);
+    });
+
+    it('neither commits nor rolls back its own group on an unknown placement (R6 #4)', async () => {
+      withGroupApi();
+      routingOnly();
+      const out = await run(pcb);
+      expect(out).toMatchObject({
+        writeOutcome: 'unknown',
+        candidateIds: ['t9'],
+        commandGroup: { mechanism: 'command-group', groupId: 'gi-1', dangling: true },
+      });
+      expect(groupPaths()).toEqual(['PCB_Document.beginCommandGroup']);
+      expect(paths(/\.delete$/)).toHaveLength(0);
+      expect(getOpenGroup('board-1')).toMatchObject({
+        groupId: 'gi-1',
+        owner: 'internal',
+        state: 'dangling',
+      });
+    });
+
+    it('marks a joined external group dangling on an unknown placement (R6 #4)', async () => {
+      recordBegin('board-1', 'G1', 'user group', 'external');
+      routingOnly();
+      const out = await run(pcb);
+      expect(out).toMatchObject({
+        writeOutcome: 'unknown',
+        candidateIds: ['t9'],
+        commandGroup: { mechanism: 'external-group', groupId: 'G1', dangling: true },
+      });
+      expect(groupPaths()).toEqual([]);
+      expect(paths(/\.delete$/)).toHaveLength(0);
+      expect(getOpenGroup('board-1')).toMatchObject({ groupId: 'G1', state: 'dangling' });
     });
 
     it('never proves not_applied when a layout class getter is missing', async () => {

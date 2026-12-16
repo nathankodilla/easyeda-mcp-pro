@@ -245,6 +245,17 @@ export function createSchematicCbbOperations(
     );
   }
 
+  /**
+   * The module must land in the project the write addressed (d.ts: landingLibraryUuid is the
+   * project). Checked here, before returning, against the re-resolved project identity, and
+   * that identity is returned so the server can compare it with its own pin.
+   */
+  function withLanding(result: Params, identity: SourceIdentity): Params {
+    const value = result.value;
+    if (result.placed !== true || !isRecord(value)) return result;
+    return { ...result, landingMatchesProject: value.landingLibraryUuid === identity.projectId };
+  }
+
   return {
     async placeCbbCircuit(params) {
       const request = parse(params);
@@ -264,8 +275,12 @@ export function createSchematicCbbOperations(
         nameConflict: request.nameConflict,
       });
       return {
-        ...normalizeResult(raw),
-        sourceIdentity: { schematicName: identity.schematicName, pageName: identity.pageName },
+        ...withLanding(normalizeResult(raw), identity),
+        sourceIdentity: {
+          projectUuid: identity.projectId,
+          schematicName: identity.schematicName,
+          pageName: identity.pageName,
+        },
         archive: { byteLength: file.size },
       };
     },
