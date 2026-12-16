@@ -30,6 +30,7 @@ import {
   recordClosed,
   reserveClose,
   reserveGroup,
+  ungroupedWriterCount,
   type CloseReservation,
   type TrackedCommandGroup,
 } from './pcb-command-group.js';
@@ -221,10 +222,28 @@ function openGroupProblem(tracked: TrackedCommandGroup | undefined): string[] {
   ];
 }
 
-function planBegin(input: CommandGroupInput, tracked?: TrackedCommandGroup): ActionPlan {
+/** An ungrouped PCB write is still in flight: a new group would absorb it (review R5 #5). */
+function ungroupedProblem(pcbUuid: string): string[] {
+  const writers = ungroupedWriterCount(pcbUuid);
+  if (writers === 0) return [];
+  return [
+    `COMMAND_GROUP_BUSY: ${writers} ungrouped PCB write(s) still in flight on this PCB; a new group would absorb them. Retry after they settle.`,
+  ];
+}
+
+function beginProblems(tracked: TrackedCommandGroup | undefined, pcbUuid: string): string[] {
+  const open = openGroupProblem(tracked);
+  return open.length > 0 ? open : ungroupedProblem(pcbUuid);
+}
+
+function planBegin(
+  input: CommandGroupInput,
+  tracked: TrackedCommandGroup | undefined,
+  pcbUuid: string,
+): ActionPlan {
   return {
     step: { path: PCB_COMMAND_GROUP_PATHS.begin, args: [input.name ?? DEFAULT_GROUP_NAME] },
-    problems: openGroupProblem(tracked),
+    problems: beginProblems(tracked, pcbUuid),
   };
 }
 
@@ -284,8 +303,12 @@ function planForget(
 async function applyBegin(call: GroupCall, step: Step): Promise<CommandGroupOutput> {
   // Same synchronous reservation as internal grouped writers (pcb-command-group.ts), taken
   // before the native begin is sent; ambiguous failures below replace it with a dangling record.
-  const reservation = reserveGroup(call.pin.pinned.uuid, String(step.args[0]), 'external');
-  if (!reservation) return refuse(call, openGroupProblem(getOpenGroup(call.pin.pinned.uuid)));
+  const uuid = call.pin.pinned.uuid;
+  const reservation = reserveGroup(uuid, String(step.args[0]), 'external');
+  if (!reservation) {
+    const problems = beginProblems(getOpenGroup(uuid), uuid);
+    return refuse(call, problems.length > 0 ? problems : [BEGIN_IN_FLIGHT]);
+  }
   const result = await send(call, step);
   if (result.kind === 'not_sent') {
     reservation.release();

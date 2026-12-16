@@ -1241,5 +1241,104 @@ describe('PCB pour and image tools', () => {
         expect(activeWriterCount('pcb-1', 'g-user')).toBe(0);
       });
     });
+
+    describe('shared writer admission (R5 #5)', () => {
+      const APPLY_IMAGE = { ...imageInput, mode: 'apply', confirmWrite: true };
+
+      it('refuses an image while an internal, closing or dangling group is tracked', async () => {
+        bridge(() => ({ outcome: 'created', primitiveId: 'img-1', errors: [] }), {
+          'PCB_PrimitiveImage.getAllPrimitiveId': () => [],
+        });
+        const internal = reserveGroup('pcb-1', 'other writer', 'internal')!;
+        const a = await imageTool().handler(context, APPLY_IMAGE);
+        expect(a).toMatchObject({ writeOutcome: 'not_attempted', errorCode: 'COMMAND_GROUP_BUSY' });
+        internal.release();
+        recordBegin('pcb-1', 'g-user', 'user batch', 'external');
+        const close = reserveClose('pcb-1', 'commit', 'g-user', {
+          name: 'user batch',
+          owner: 'external',
+        })!;
+        const b = await imageTool().handler(context, APPLY_IMAGE);
+        expect(b).toMatchObject({ writeOutcome: 'not_attempted', errorCode: 'COMMAND_GROUP_BUSY' });
+        close.dangling('commit timed out');
+        const c = await imageTool().handler(context, APPLY_IMAGE);
+        expect(c).toMatchObject({
+          writeOutcome: 'not_attempted',
+          errorCode: 'COMMAND_GROUP_DANGLING',
+        });
+        expect(methods()).not.toContain('pcb.addImage');
+      });
+
+      it('refuses an image whose preflight inventory has duplicate ids', async () => {
+        bridge(() => ({ outcome: 'created', primitiveId: 'img-1', errors: [] }), {
+          'PCB_PrimitiveImage.getAllPrimitiveId': () => ['img-0', 'img-0'],
+        });
+        const result = await imageTool().handler(context, APPLY_IMAGE);
+        expect(result).toMatchObject({ writeOutcome: 'not_attempted' });
+        expect(methods()).not.toContain('pcb.addImage');
+      });
+
+      it('refuses a standalone rebuild on a dangling or internal group', async () => {
+        bridge(() => ({ complete: true }));
+        markDangling('pcb-1', 'earlier timeout');
+        const a = await handlePcbRebuildPours(context, { strategy: 'layer', layer: 1 });
+        expect(a.writeOutcome).toBe('not_attempted');
+        expect(a.errors.join(' ')).toMatch(/COMMAND_GROUP_DANGLING/);
+        resetPcbCommandGroupsForTests();
+        const internal = reserveGroup('pcb-1', 'other writer', 'internal')!;
+        const b = await handlePcbRebuildPours(context, { strategy: 'layer', layer: 1 });
+        expect(b.writeOutcome).toBe('not_attempted');
+        expect(b.errors.join(' ')).toMatch(/COMMAND_GROUP_BUSY/);
+        internal.release();
+        expect(methods()).not.toContain('pcb.rebuildPours');
+      });
+
+      it('dangles the joined user group when a standalone rebuild times out', async () => {
+        recordBegin('pcb-1', 'g-user', 'user batch', 'external');
+        let fail!: (err: unknown) => void;
+        bridge(
+          () =>
+            new Promise((_resolve, reject) => {
+              fail = reject;
+            }),
+        );
+        const pending = handlePcbRebuildPours(context, { strategy: 'layer', layer: 1 });
+        for (let i = 0; i < 50 && !methods().includes('pcb.rebuildPours'); i++)
+          await Promise.resolve();
+        expect(activeWriterCount('pcb-1', 'g-user')).toBe(1);
+        expect(recordClosed('pcb-1', 'g-user')).toBe(false);
+        fail(timeoutError());
+        const result = await pending;
+        expect(result.writeOutcome).toBe('unknown');
+        expect(getOpenGroup('pcb-1')).toMatchObject({ groupId: 'g-user', state: 'dangling' });
+        expect(activeWriterCount('pcb-1', 'g-user')).toBe(0);
+      });
+
+      it('refuses a begin while an ungrouped rebuild is in flight', async () => {
+        let reply!: (value: unknown) => void;
+        bridge(
+          () =>
+            new Promise((resolve) => {
+              reply = resolve;
+            }),
+        );
+        const pending = handlePcbRebuildPours(context, { strategy: 'layer', layer: 1 });
+        for (let i = 0; i < 50 && !methods().includes('pcb.rebuildPours'); i++)
+          await Promise.resolve();
+        expect(reserveGroup('pcb-1', 'user batch', 'external')).toBeUndefined();
+        const pour = await pourTool().handler(context, {
+          ...POUR_INPUT,
+          mode: 'apply',
+          confirmWrite: true,
+        });
+        expect(pour).toMatchObject({ writeOutcome: 'not_attempted' });
+        expect(methods()).not.toContain('pcb.addPour');
+        reply({ complete: true, nativeStatus: 'ok', nativeReturnedCount: 0, results: [] });
+        await pending;
+        const after = reserveGroup('pcb-1', 'user batch', 'external');
+        expect(after).toBeDefined();
+        after?.release();
+      });
+    });
   });
 });

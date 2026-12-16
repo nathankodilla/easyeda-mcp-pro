@@ -46,12 +46,15 @@ import {
 } from './native-call-target.js';
 import {
   DANGLING_GROUP_HINT,
+  admitPcbWriter,
   getOpenGroup,
   isBeginInFlight,
+  isPcbCommandGroupError,
   markDanglingIfCurrent,
   reserveExternalWriter,
   reserveGroup,
   type GroupReservation,
+  type PcbWriterAdmission,
   type WriterReservation,
 } from './pcb-command-group.js';
 import { type ToolRegistry } from './registry.js';
@@ -128,6 +131,31 @@ function prefixedError(err: unknown): string {
   const code = bridgeErrorCode(err) ?? (isTargetDocumentError(err) ? err.code : undefined);
   const text = errorText(err);
   return code && !text.startsWith(code) ? `${code}: ${text}` : text;
+}
+
+/**
+ * Shared writer admission (pcb-command-group.ts) for a write that opens no group of its own:
+ * the admission, or the refusal text (nothing was sent). Call immediately before dispatch.
+ */
+function admitWriter(pcbUuid: string): PcbWriterAdmission | { refusal: string; code: string } {
+  try {
+    return admitPcbWriter(pcbUuid);
+  } catch (err) {
+    if (!isPcbCommandGroupError(err)) throw err;
+    return { refusal: `${err.code}: ${err.message}`, code: err.code };
+  }
+}
+
+/** An unknown verdict inside a joined user group leaves that generation dangling. */
+function settleAdmission<T extends { writeOutcome: WriteOutcome; errors: string[] }>(
+  admission: PcbWriterAdmission,
+  out: T,
+  what: string,
+): T {
+  if (out.writeOutcome !== 'unknown') return out;
+  if (!admission.settleAmbiguous(`${what} outcome unknown inside the joined command group`))
+    return out;
+  return { ...out, errors: [...out.errors, DANGLING_GROUP_HINT] };
 }
 
 function stringList(value: unknown): string[] {
@@ -935,7 +963,25 @@ export async function handlePcbRebuildPours(
   } catch (err) {
     return rebuildResult('not_attempted', { errors: [prefixedError(err)] });
   }
-  const { strategy, pourIds, layer } = parsed.data;
+  // Shared writer admission immediately before dispatch (review R5 #5): refused on a
+  // dangling/internal/closing group; a joined user group is reserved and settled.
+  const admission = admitWriter(pinned.uuid);
+  if ('refusal' in admission)
+    return rebuildResult('not_attempted', { errors: [admission.refusal] });
+  try {
+    const out = await sendRebuild(ctx, pinned, parsed.data);
+    return settleAdmission(admission, out, 'pcb.rebuildPours');
+  } finally {
+    admission.release();
+  }
+}
+
+async function sendRebuild(
+  ctx: ToolContext,
+  pinned: PinnedTargetDocument,
+  input: z.infer<typeof pcbRebuildPoursInputSchema>,
+): Promise<PcbRebuildPoursOutput> {
+  const { strategy, pourIds, layer } = input;
   try {
     const reply = await ctx.bridge.call(
       'pcb.rebuildPours',
@@ -1224,6 +1270,7 @@ function imageBridgeParams(input: ImageInput, prepared: PreparedImage) {
   };
 }
 
+/** A complete image inventory: unique, non-blank string ids, else it is unreadable. */
 async function readImageIds(ctx: ToolContext, pinned: PinnedTargetDocument): Promise<string[]> {
   const ids = await callNative(
     ctx,
@@ -1233,7 +1280,14 @@ async function readImageIds(ctx: ToolContext, pinned: PinnedTargetDocument): Pro
   );
   if (!Array.isArray(ids))
     throw new Error('PCB_PrimitiveImage.getAllPrimitiveId returned no id array.');
-  return ids.filter((id): id is string => typeof id === 'string');
+  if (
+    !ids.every((id) => typeof id === 'string' && id.trim() !== '') ||
+    new Set(ids).size !== ids.length
+  )
+    throw new Error(
+      'PCB_PrimitiveImage.getAllPrimitiveId returned blank, non-string or duplicate ids; the inventory is unreadable.',
+    );
+  return ids as string[];
 }
 
 async function imageFailure(
@@ -1320,34 +1374,23 @@ async function applyImage(
   } catch (err) {
     return imageResult('apply', 'not_attempted', { source, errors: [prefixedError(err)] });
   }
-  // Synchronous from the tracker read to the call: a user group open on this PCB absorbs the
-  // image write, so hold a writer reservation and dangle it on an unknown outcome (R4 #6/#11).
-  const joined = joinOpenUserGroup(pinned.uuid);
+  // Shared writer admission immediately before dispatch (review R5 #5): a dangling, internal,
+  // closing or in-flight group refuses; a user group is joined under a writer reservation and
+  // dangled on an unknown outcome; with no group, a begin cannot absorb the outstanding write.
+  const admission = admitWriter(pinned.uuid);
+  if ('refusal' in admission) {
+    return imageResult('apply', 'not_attempted', {
+      source,
+      errorCode: admission.code,
+      errors: [admission.refusal],
+    });
+  }
   try {
     const out = await sendImage(ctx, pinned, before, input, prepared);
-    if (joined && out.writeOutcome === 'unknown') {
-      markDanglingIfCurrent(
-        pinned.uuid,
-        joined.groupId,
-        'pcb.addImage outcome unknown inside the joined command group',
-      );
-      return { ...out, errors: [...out.errors, DANGLING_GROUP_HINT] };
-    }
-    return out;
+    return settleAdmission(admission, out, 'pcb.addImage');
   } finally {
-    joined?.writer.release();
+    admission.release();
   }
-}
-
-/** The open, established user group on this PCB (if any), joined under a writer reservation. */
-function joinOpenUserGroup(
-  pcbUuid: string,
-): { groupId: string; writer: WriterReservation } | undefined {
-  const tracked = getOpenGroup(pcbUuid);
-  if (tracked?.state !== 'open' || tracked.owner !== 'external' || tracked.closing)
-    return undefined;
-  if (tracked.groupId === undefined) return undefined;
-  return { groupId: tracked.groupId, writer: reserveExternalWriter(pcbUuid, tracked.groupId) };
 }
 
 async function sendImage(
