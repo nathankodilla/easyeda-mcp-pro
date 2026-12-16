@@ -45,6 +45,7 @@ import { registerEditorViewTools } from './L1_editor_view.js';
 import { registerDrcDetailsTools } from './L1_drc_details.js';
 import { registerPcbRulesEditTools } from './L1_pcb_rules_edit.js';
 import { registerDocumentManageTools } from './L1_document_manage.js';
+import { registerDocumentTargetingTools } from './L1_document_targeting.js';
 import { registerLibraryManageTools } from './L1_library_manage.js';
 import { registerPcbJobsTools } from './L1_pcb_jobs.js';
 import { registerPcbLayerTools } from './L1_pcb_layers.js';
@@ -105,4 +106,5 @@ export function registerBuiltinTools(registry: ToolRegistry, config: EnvConfig):
   registerSchematicLayoutTools(registry, config);
   registerAutoroutingTools(registry, config);
   registerSimulationTools(registry, config);
+  registerDocumentTargetingTools(registry);
 }

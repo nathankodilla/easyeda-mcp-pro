@@ -73,6 +73,7 @@ In **EasyEDA Pro**, open **Advanced → Extensions Manager**, import `easyeda-br
 ### Read, write and export are different permissions
 
 - **Read:** The focused document, current project and active tool profile determine what native data is available. Unknown facts remain unknown.
+- **Other documents:** Schematic, PCB, board, DRC/ERC, selection and canvas tools accept an optional `targetDocumentUuid` for any schematic page or PCB of the open project. The server validates it, focuses its tab, confirms the focus, runs the tool with the usual focused-document guard pinned to it, then re-activates the previous tab (`restoreFocus: false` keeps the target focused). The result reports `documentSwitch`; any switching failure refuses with nothing attempted. Tabs are never closed, so the target's tab may stay open. `easyeda_read_across_documents` (full profile) runs one read-only document tool on up to 20 pages or PCBs and restores the original focus once.
 - **Write:** Eligible mutations require a suitable tool profile, explicit `confirmWrite=true` and the correct project scope. Cloud operations have an additional owner approval boundary.
 - **Save and export:** Save is explicit. ERC, DRC, BOM and fabrication files are evidence for human review, **not** proof of safety, electrical correctness or manufacturing readiness.
 
@@ -128,9 +129,9 @@ Counts below are generated from the active registry, not copied from a release c
 | -------------- | ---------------: |
 | `core`         |               84 |
 | `pro`          |              119 |
-| `full`         |              193 |
-| `dev`          |              198 |
-| `experimental` |              200 |
+| `full`         |              194 |
+| `dev`          |              199 |
+| `experimental` |              201 |
 
 <!-- capability-counts:end -->
 

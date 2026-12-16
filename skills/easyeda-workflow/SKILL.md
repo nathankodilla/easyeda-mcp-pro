@@ -30,11 +30,21 @@ Collect:
 - Whether the server is running in `stdio` or `http` transport mode
 - Active `TOOL_PROFILE`: `core`, `pro`, `full`, `dev`, or `experimental`
 - EasyEDA Pro bridge status
-- **Which document tab is focused in EasyEDA Pro** — schematic tools need the schematic tab active, PCB tools need the PCB tab active. A tool called against the wrong tab does not error, it silently returns empty/`not_available` data (e.g. `easyeda_pcb_components` returns `total:0` with no PCB open). If a read tool that should have data returns nothing, check tab focus before assuming the project is empty.
+- **Which document tab is focused in EasyEDA Pro** — schematic tools need the schematic tab active, PCB tools need the PCB tab active. A tool called against the wrong tab does not error, it silently returns empty/`not_available` data (e.g. `easyeda_pcb_components` returns `total:0` with no PCB open). If a read tool that should have data returns nothing, check tab focus before assuming the project is empty. To act on another schematic page or PCB without asking the user to switch tabs, see "Targeting another document" below.
 - Whether the task is read-only or write-enabled
 - Project type: schematic, PCB, BOM, export, sourcing, or production review
 - User approval for any write operation
 - Output directory requirements for exports
+
+## Targeting another document
+
+Every schematic, PCB, board, DRC/ERC, selection and canvas tool that acts on the focused document accepts an optional `targetDocumentUuid` (a schematic page or PCB UUID of the open project; `easyeda_schematic_sheet_info` with `all_pages` lists pages, and the `scope` form of `easyeda_read_across_documents` reports every page or PCB with its UUID and name). Library editors, system/file tools, project-level tools and most exports do not take it.
+
+- The server reads the current focus, checks that the target belongs to the open project and matches the tool (a PCB tool refuses a schematic page), then opens and activates its tab, waits for it to load (bounded) and re-reads the focus. Only then does the tool run, with `expectedPcbUuid` / `expectedSchematicPageUuid` pinned to the target, so every existing focus guard still applies. Do not also pass a different `expected*Uuid`: a conflicting one is refused.
+- Any validation or switching failure refuses with `ERR_TARGET_DOCUMENT_SWITCH_FAILED` (`writeOutcome: not_attempted`, `details.reason` such as `open_failed`, `ready_timeout`, `focus_not_confirmed`, `domain_mismatch`, `project_mismatch`); the tool does not run.
+- Afterwards the previously focused tab is re-activated unless you pass `restoreFocus: false`. The result carries `documentSwitch` (`switched`, `previousDocumentUuid`, `restored`, `restoreError`) and, where the extension verified it, `targetDocument`. A failed restore is reported but does not change the tool's outcome. Tabs are never closed, so the target's tab may stay open.
+- Targeted calls take an exclusive per-session focus lock; all other document calls share it, so an untargeted write never runs while focus is parked on another tab. If the lock is not free within the bounded wait the call refuses with `ERR_DOCUMENT_FOCUS_BUSY` (`not_attempted`); retry later.
+- `easyeda_read_across_documents` (full profile) runs one low-risk read-only document tool on listed `documents` (max 20) or on `scope: all_schematic_pages | all_pcbs`, sequentially, restoring the original focus once at the end. It returns one `{ documentUuid, name, documentType, ok, result | error }` entry per document; one document's failure does not stop the others, but a switching or lock failure stops further switching (the rest are `skipped`). It refuses write tools and itself.
 
 ## Engineering review handoff
 
@@ -233,7 +243,8 @@ Stop and report clearly when:
 - The active tool profile does not expose the required tool
 - Required write permission is missing
 - A bridge API returns unsupported-method or unavailable-runtime errors
-- A read tool returns an empty/`not_available` result where data was expected — check document tab focus before concluding the project is empty
+- A read tool returns an empty/`not_available` result where data was expected — check document tab focus before concluding the project is empty (or rerun it with `targetDocumentUuid`)
+- A targeted call refuses with `ERR_TARGET_DOCUMENT_SWITCH_FAILED` or `ERR_DOCUMENT_FOCUS_BUSY` — nothing ran; report the reason instead of retrying blindly
 - A project cannot be saved or exported
 - `easyeda_pcb_add_zone` is requested directly — report that zone creation is unsupported instead of attempting the fail-closed call
 - `easyeda_pcb_place_component` returns `unknown` or `applied_unacknowledged` — read back `easyeda_pcb_components` and use the schematic place + sync fallback rather than retrying

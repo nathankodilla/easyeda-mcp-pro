@@ -149,6 +149,7 @@ These tools are profile-gated. Set the `TOOL_PROFILE` environment variable to en
 | `easyeda_project_rollback_transaction`             | `core`         | `medium` | Controlled write: restore applied schematic primitive snapshots in reverse order, verify each restored hash, and report partial rollback explicitly instead of hiding inconsistencies.                                                                                                                                       |
 | `easyeda_project_save`                             | `core`         | `medium` | Save only the exact focused EasyEDA project/document. Native acknowledgment is NOT durable persistence: success=false until verified after cold reopen. On Pro 3.2.209, use GUI Ctrl+S then reopen the document to verify. Never blindly retry unverified writes.                                                            |
 | `easyeda_project_validate_transaction`             | `core`         | `low`    | Run transaction consistency gates before commit: bridge availability, pending/failed operation checks, optional expected operation count, and optional requirement for at least one applied write.                                                                                                                           |
+| `easyeda_read_across_documents`                    | `full`         | `low`    | Run one read-only schematic or PCB tool on several documents of the open project (listed UUIDs or all pages or PCBs, max 20). Each document is focused in turn, then the original tab is re-activated once; opened tabs stay open. Refuses write tools.                                                                      |
 | `easyeda_rule_check_summary`                       | `core`         | `low`    | Get a summary of all design and electrical rule check results for the project.                                                                                                                                                                                                                                               |
 | `easyeda_run_self_test`                            | `core`         | `low`    | Run internal self-test to verify server integrity, config, and bridge connectivity.                                                                                                                                                                                                                                          |
 | `easyeda_schematic_add_bus`                        | `full`         | `medium` | Preview or add a named bus polyline to the focused schematic page. Segments must be horizontal or vertical and coordinates pass through unconverted. Apply needs confirmWrite and reads the buses back to confirm the new id and name.                                                                                       |
@@ -317,9 +318,11 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type     | Required | Description |
-| ----------- | -------- | -------- | ----------- |
-| `projectId` | `string` | Yes      |             |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -336,6 +339,8 @@ Returns a JSON object matching the schema:
   data_source: 'active_rule_configuration';
   not_available: boolean (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -349,9 +354,11 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type     | Required | Description |
-| ----------- | -------- | -------- | ----------- |
-| `projectId` | `string` | Yes      |             |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -373,6 +380,8 @@ Returns a JSON object matching the schema:
   unknown_fields: 'mounting_hole_count' | 'drilled_pad_count' | 'plated_drill_pad_count' | 'unplated_drill_pad_count' | 'min_drill_mm'[] (optional);
   not_available: boolean (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -386,9 +395,11 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type     | Required | Description |
-| ----------- | -------- | -------- | ----------- |
-| `projectId` | `string` | Yes      |             |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -406,6 +417,8 @@ Returns a JSON object matching the schema:
   unknown_features: 'vias' | 'tracks' | 'zones' | 'fills' | 'regions' | 'pads' | 'components'[];
   components: number (optional);
   not_available: boolean (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -419,9 +432,11 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type     | Required | Description |
-| ----------- | -------- | -------- | ----------- |
-| `projectId` | `string` | Yes      |             |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -434,6 +449,8 @@ Returns a JSON object matching the schema:
   total: number;
   not_available: boolean (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -447,9 +464,11 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type     | Required | Description |
-| ----------- | -------- | -------- | ----------- |
-| `projectId` | `string` | Yes      |             |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -464,6 +483,8 @@ Returns a JSON object matching the schema:
   data_source: 'physical_stackup' | 'copper_layer_count_only' (optional);
   not_available: boolean (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -707,9 +728,11 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter | Type                | Required | Description |
-| --------- | ------------------- | -------- | ----------- |
-| `tabId`   | `string (optional)` | No       |             |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `tabId`              | `string (optional)`  | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -728,6 +751,8 @@ Returns a JSON object matching the schema:
   payload_budget_bytes: number(optional);
   not_available: boolean(optional);
   error: string(optional);
+  targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -741,13 +766,15 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter | Type                | Required | Description                                            |
-| --------- | ------------------- | -------- | ------------------------------------------------------ |
-| `left`    | `number`            | Yes      | First horizontal edge in document/canvas coordinates.  |
-| `right`   | `number`            | Yes      | Second horizontal edge; either edge order is accepted. |
-| `top`     | `number`            | Yes      | First vertical edge in document/canvas coordinates.    |
-| `bottom`  | `number`            | Yes      | Second vertical edge; either edge order is accepted.   |
-| `tabId`   | `string (optional)` | No       |                                                        |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `left`               | `number`             | Yes      | First horizontal edge in document/canvas coordinates.                                                                                                  |
+| `right`              | `number`             | Yes      | Second horizontal edge; either edge order is accepted.                                                                                                 |
+| `top`                | `number`             | Yes      | First vertical edge in document/canvas coordinates.                                                                                                    |
+| `bottom`             | `number`             | Yes      | Second vertical edge; either edge order is accepted.                                                                                                   |
+| `tabId`              | `string (optional)`  | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -766,6 +793,8 @@ Returns a JSON object matching the schema:
   payload_budget_bytes: number(optional);
   not_available: boolean(optional);
   error: string(optional);
+  targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -779,12 +808,14 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter    | Type                | Required | Description |
-| ------------ | ------------------- | -------- | ----------- |
-| `x`          | `number (optional)` | No       |             |
-| `y`          | `number (optional)` | No       |             |
-| `scaleRatio` | `number (optional)` | No       |             |
-| `tabId`      | `string (optional)` | No       |             |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `x`                  | `number (optional)`  | No       |                                                                                                                                                        |
+| `y`                  | `number (optional)`  | No       |                                                                                                                                                        |
+| `scaleRatio`         | `number (optional)`  | No       |                                                                                                                                                        |
+| `tabId`              | `string (optional)`  | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -802,6 +833,8 @@ Returns a JSON object matching the schema:
   viewport_scale_applied: number(optional);
   not_available: boolean(optional);
   error: string(optional);
+  targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -1024,13 +1057,15 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter         | Type                | Required | Description                                                                                                                                |
-| ----------------- | ------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `source`          | `'run'` \| `'last'` | Yes      | run = PCB_Drc.checkDetailed (fresh check, refreshes DRC state); last = PCB_Drc.getDrcResult (no re-check). Use last to page through a run. |
-| `includeGroups`   | `boolean`           | Yes      | source=run only: also return per-group violation counts.                                                                                   |
-| `limit`           | `number`            | Yes      | Violations per page (1-500).                                                                                                               |
-| `offset`          | `number`            | Yes      | Index of the first violation to return.                                                                                                    |
-| `expectedPcbUuid` | `string (optional)` | No       | Expected focused PCB UUID; refuse to read another focused PCB.                                                                             |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `source`             | `'run'` \| `'last'`  | Yes      | run = PCB_Drc.checkDetailed (fresh check, refreshes DRC state); last = PCB_Drc.getDrcResult (no re-check). Use last to page through a run.             |
+| `includeGroups`      | `boolean`            | Yes      | source=run only: also return per-group violation counts.                                                                                               |
+| `limit`              | `number`             | Yes      | Violations per page (1-500).                                                                                                                           |
+| `offset`             | `number`             | Yes      | Index of the first violation to return.                                                                                                                |
+| `expectedPcbUuid`    | `string (optional)`  | No       | Expected focused PCB UUID; refuse to read another focused PCB.                                                                                         |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -1056,6 +1091,8 @@ Returns a JSON object matching the schema:
   units: object;
   evidence: object;
   errors: string[];
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -1075,10 +1112,12 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type                  | Required | Description |
-| ----------- | --------------------- | -------- | ----------- |
-| `projectId` | `string`              | Yes      |             |
-| `rules`     | `string[] (optional)` | No       |             |
+| Parameter            | Type                  | Required | Description                                                                                                                                            |
+| -------------------- | --------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`              | Yes      |                                                                                                                                                        |
+| `rules`              | `string[] (optional)` | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -1094,6 +1133,8 @@ Returns a JSON object matching the schema:
   passed: boolean | null;
   not_available: boolean (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -1107,9 +1148,11 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type     | Required | Description |
-| ----------- | -------- | -------- | ----------- |
-| `projectId` | `string` | Yes      |             |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -1129,6 +1172,8 @@ Returns a JSON object matching the schema:
   summary: object;
   human_review_required: string[];
   engineering_sign_off: 'false';
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -1142,12 +1187,14 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type                                                | Required | Description |
-| ----------- | --------------------------------------------------- | -------- | ----------- |
-| `projectId` | `string`                                            | Yes      |             |
-| `checks`    | `string[] (optional)`                               | No       |             |
-| `pageUuid`  | `string (optional)`                                 | No       |             |
-| `scope`     | `'focused'` \| `'page'` \| `'all_pages' (optional)` | No       |             |
+| Parameter            | Type                                                | Required | Description                                                                                                                                            |
+| -------------------- | --------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                                            | Yes      |                                                                                                                                                        |
+| `checks`             | `string[] (optional)`                               | No       |                                                                                                                                                        |
+| `pageUuid`           | `string (optional)`                                 | No       |                                                                                                                                                        |
+| `scope`              | `'focused'` \| `'page'` \| `'all_pages' (optional)` | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`                                 | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`                                | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -1168,6 +1215,8 @@ Returns a JSON object matching the schema:
   error_code: string (optional);
   error_data: object (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -1181,14 +1230,16 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter            | Type                                                                           | Required | Description |
-| -------------------- | ------------------------------------------------------------------------------ | -------- | ----------- |
-| `projectId`          | `string`                                                                       | Yes      |             |
-| `filePath`           | `string (optional)`                                                            | No       |             |
-| `fileType`           | `'step'` \| `'obj'`                                                            | Yes      |             |
-| `elements`           | `'Component Model'` \| `'Via'` \| `'Silkscreen'` \| `'Wire In Signal Layer'[]` | Yes      |             |
-| `modelMode`          | `'Outfit'` \| `'Parts'`                                                        | Yes      |             |
-| `autoGenerateModels` | `boolean`                                                                      | Yes      |             |
+| Parameter            | Type                                                                           | Required | Description                                                                                                                                            |
+| -------------------- | ------------------------------------------------------------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                                                                       | Yes      |                                                                                                                                                        |
+| `filePath`           | `string (optional)`                                                            | No       |                                                                                                                                                        |
+| `fileType`           | `'step'` \| `'obj'`                                                            | Yes      |                                                                                                                                                        |
+| `elements`           | `'Component Model'` \| `'Via'` \| `'Silkscreen'` \| `'Wire In Signal Layer'[]` | Yes      |                                                                                                                                                        |
+| `modelMode`          | `'Outfit'` \| `'Parts'`                                                        | Yes      |                                                                                                                                                        |
+| `autoGenerateModels` | `boolean`                                                                      | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`                                                            | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`                                                           | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -1204,6 +1255,8 @@ Returns a JSON object matching the schema:
   exported: boolean;
   not_available: boolean(optional);
   error: string(optional);
+  targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -1260,14 +1313,16 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter         | Type                  | Required | Description                                                                       |
-| ----------------- | --------------------- | -------- | --------------------------------------------------------------------------------- |
-| `projectId`       | `string`              | Yes      | EasyEDA project UUID of the focused PCB.                                          |
-| `expectedPcbUuid` | `string`              | Yes      | Focused PCB document UUID; the export is refused on any other focused document.   |
-| `target`          | `'jlcpcb'`            | Yes      | Manufacturer whose BOM and placement column layout the package follows.           |
-| `packageName`     | `string (optional)`   | No       | Folder name directly inside ARTIFACT_DIR. Defaults to the project id.             |
-| `includeAssembly` | `boolean`             | Yes      | Also export the BOM and placement file needed for an assembly order.              |
-| `consistencyMode` | `'block'` \| `'warn'` | Yes      | block writes nothing when the manifest checks fail; warn writes and reports them. |
+| Parameter            | Type                  | Required | Description                                                                                                                                            |
+| -------------------- | --------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`              | Yes      | EasyEDA project UUID of the focused PCB.                                                                                                               |
+| `expectedPcbUuid`    | `string`              | Yes      | Focused PCB document UUID; the export is refused on any other focused document.                                                                        |
+| `target`             | `'jlcpcb'`            | Yes      | Manufacturer whose BOM and placement column layout the package follows.                                                                                |
+| `packageName`        | `string (optional)`   | No       | Folder name directly inside ARTIFACT_DIR. Defaults to the project id.                                                                                  |
+| `includeAssembly`    | `boolean`             | Yes      | Also export the BOM and placement file needed for an assembly order.                                                                                   |
+| `consistencyMode`    | `'block'` \| `'warn'` | Yes      | block writes nothing when the manifest checks fail; warn writes and reports them.                                                                      |
+| `targetDocumentUuid` | `string (optional)`   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -1293,6 +1348,8 @@ Returns a JSON object matching the schema:
   manual_review_required: 'true';
   fabrication_approval: 'false';
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -1306,14 +1363,16 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter          | Type                                                  | Required | Description                                                                                                                                            |
-| ------------------ | ----------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `projectId`        | `string`                                              | Yes      |                                                                                                                                                        |
-| `filePath`         | `string (optional)`                                   | No       |                                                                                                                                                        |
-| `drillFormat`      | `'excellon'` \| `'millimeter'` \| `'inch' (optional)` | No       | millimeter or inch sets the native output unit of the Gerber and drill files together. excellon is rejected: there is no native drill-format selector. |
-| `excludeLayer`     | `string[] (optional)`                                 | No       | Not supported by the native export; a non-empty list is rejected.                                                                                      |
-| `ledPanel`         | `boolean (optional)`                                  | No       | Not supported by the native export; true is rejected.                                                                                                  |
-| `productionReview` | `object (optional)`                                   | No       |                                                                                                                                                        |
+| Parameter            | Type                                                  | Required | Description                                                                                                                                            |
+| -------------------- | ----------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                                              | Yes      |                                                                                                                                                        |
+| `filePath`           | `string (optional)`                                   | No       |                                                                                                                                                        |
+| `drillFormat`        | `'excellon'` \| `'millimeter'` \| `'inch' (optional)` | No       | millimeter or inch sets the native output unit of the Gerber and drill files together. excellon is rejected: there is no native drill-format selector. |
+| `excludeLayer`       | `string[] (optional)`                                 | No       | Not supported by the native export; a non-empty list is rejected.                                                                                      |
+| `ledPanel`           | `boolean (optional)`                                  | No       | Not supported by the native export; true is rejected.                                                                                                  |
+| `productionReview`   | `object (optional)`                                   | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`                                   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`                                  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -1330,6 +1389,8 @@ Returns a JSON object matching the schema:
   production_review: object(optional);
   not_available: boolean(optional);
   error: string(optional);
+  targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -1409,12 +1470,14 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter     | Type                                     | Required | Description                                                                                               |
-| ------------- | ---------------------------------------- | -------- | --------------------------------------------------------------------------------------------------------- |
-| `projectId`   | `string`                                 | Yes      |                                                                                                           |
-| `scope`       | `'schematic'` \| `'board'` \| `'both'`   | Yes      | Focused document to export. both is rejected: each native PDF export covers one focused schematic or PCB. |
-| `orientation` | `'portrait'` \| `'landscape' (optional)` | No       | Not supported by the native PDF export; supplying it is rejected.                                         |
-| `filePath`    | `string (optional)`                      | No       |                                                                                                           |
+| Parameter            | Type                                     | Required | Description                                                                                                                                            |
+| -------------------- | ---------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                                 | Yes      |                                                                                                                                                        |
+| `scope`              | `'schematic'` \| `'board'` \| `'both'`   | Yes      | Focused document to export. both is rejected: each native PDF export covers one focused schematic or PCB.                                              |
+| `orientation`        | `'portrait'` \| `'landscape' (optional)` | No       | Not supported by the native PDF export; supplying it is rejected.                                                                                      |
+| `filePath`           | `string (optional)`                      | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`                      | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`                     | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -1431,6 +1494,8 @@ Returns a JSON object matching the schema:
   exported: boolean;
   not_available: boolean(optional);
   error: string(optional);
+  targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -1444,11 +1509,13 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type                | Required | Description |
-| ----------- | ------------------- | -------- | ----------- |
-| `projectId` | `string`            | Yes      |             |
-| `format`    | `'csv'` \| `'txt'`  | Yes      |             |
-| `filePath`  | `string (optional)` | No       |             |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      |                                                                                                                                                        |
+| `format`             | `'csv'` \| `'txt'`   | Yes      |                                                                                                                                                        |
+| `filePath`           | `string (optional)`  | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -1464,6 +1531,8 @@ Returns a JSON object matching the schema:
   exported: boolean;
   not_available: boolean(optional);
   error: string(optional);
+  targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -1604,12 +1673,14 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                | Required | Description                                                                      |
-| --------------------------- | ------------------- | -------- | -------------------------------------------------------------------------------- |
-| `includePrimitives`         | `boolean`           | Yes      | Also return the serialised selected primitive objects (first `limit`).           |
-| `limit`                     | `number`            | Yes      | Maximum ids/primitives returned.                                                 |
-| `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB UUID; refuse to act on another focused document.            |
-| `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; refuse to act on another focused document. |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `includePrimitives`         | `boolean`            | Yes      | Also return the serialised selected primitive objects (first `limit`).                                                                                 |
+| `limit`                     | `number`             | Yes      | Maximum ids/primitives returned.                                                                                                                       |
+| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB UUID; refuse to act on another focused document.                                                                                  |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; refuse to act on another focused document.                                                                       |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -1626,6 +1697,8 @@ Returns a JSON object matching the schema:
   primitives: any[] (optional);
   evidence: object;
   errors: string[];
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -2742,11 +2815,13 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type                           | Required | Description |
-| ----------- | ------------------------------ | -------- | ----------- |
-| `projectId` | `string`                       | Yes      |             |
-| `pcbId`     | `string`                       | Yes      |             |
-| `view`      | `'isometric'` \| `'underside'` | Yes      |             |
+| Parameter            | Type                           | Required | Description                                                                                                                                            |
+| -------------------- | ------------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                       | Yes      |                                                                                                                                                        |
+| `pcbId`              | `string`                       | Yes      |                                                                                                                                                        |
+| `view`               | `'isometric'` \| `'underside'` | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`            | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`           | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -2770,6 +2845,8 @@ Returns a JSON object matching the schema:
   mime_type: 'image/png' (optional);
   not_available: boolean (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -2783,21 +2860,23 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                          | Required | Description                                                                            |
-| --------------------------- | ------------------------------------------------------------- | -------- | -------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                      | Yes      | preview returns the native plan without any bridge write; apply writes and reads back. |
-| `layer`                     | `number`                                                      | Yes      | Line layer id: TOP=1, BOTTOM=2, inner 15-44, silkscreen 3/4, document 13, etc.         |
-| `startX`                    | `number`                                                      | Yes      | Arc start X in native PCB mil (1 mil = 0.0254 mm).                                     |
-| `startY`                    | `number`                                                      | Yes      | Arc start Y in native PCB mil (1 mil = 0.0254 mm).                                     |
-| `endX`                      | `number`                                                      | Yes      | Arc end X in native PCB mil (1 mil = 0.0254 mm).                                       |
-| `endY`                      | `number`                                                      | Yes      | Arc end Y in native PCB mil (1 mil = 0.0254 mm).                                       |
-| `arcAngle`                  | `number`                                                      | Yes      | Arc sweep angle in degrees, 0 < \|arcAngle\| < 360.                                    |
-| `width`                     | `number (optional)`                                           | No       | Line width in mil; omitted uses the layer default width.                               |
-| `netName`                   | `string`                                                      | Yes      | Net name; empty string means no net.                                                   |
-| `confirmWrite`              | `'true' (optional)`                                           | No       | Must be the literal boolean true when mode is apply.                                   |
-| `writeMode`                 | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |                                                                                        |
-| `expectedPcbUuid`           | `string (optional)`                                           | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.     |
-| `expectedSchematicPageUuid` | `string (optional)`                                           | No       | Expected focused schematic page UUID; reject a different focused page before a write.  |
+| Parameter                   | Type                                                          | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                                      | Yes      | preview returns the native plan without any bridge write; apply writes and reads back.                                                                 |
+| `layer`                     | `number`                                                      | Yes      | Line layer id: TOP=1, BOTTOM=2, inner 15-44, silkscreen 3/4, document 13, etc.                                                                         |
+| `startX`                    | `number`                                                      | Yes      | Arc start X in native PCB mil (1 mil = 0.0254 mm).                                                                                                     |
+| `startY`                    | `number`                                                      | Yes      | Arc start Y in native PCB mil (1 mil = 0.0254 mm).                                                                                                     |
+| `endX`                      | `number`                                                      | Yes      | Arc end X in native PCB mil (1 mil = 0.0254 mm).                                                                                                       |
+| `endY`                      | `number`                                                      | Yes      | Arc end Y in native PCB mil (1 mil = 0.0254 mm).                                                                                                       |
+| `arcAngle`                  | `number`                                                      | Yes      | Arc sweep angle in degrees, 0 < \|arcAngle\| < 360.                                                                                                    |
+| `width`                     | `number (optional)`                                           | No       | Line width in mil; omitted uses the layer default width.                                                                                               |
+| `netName`                   | `string`                                                      | Yes      | Net name; empty string means no net.                                                                                                                   |
+| `confirmWrite`              | `'true' (optional)`                                           | No       | Must be the literal boolean true when mode is apply.                                                                                                   |
+| `writeMode`                 | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |                                                                                                                                                        |
+| `expectedPcbUuid`           | `string (optional)`                                           | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                           | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                           | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                          | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -2816,6 +2895,7 @@ Returns a JSON object matching the schema:
   primitiveId: string (optional);
   plan: object (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -2829,13 +2909,15 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                     | Required | Description                                                                           |
-| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
-| `name`                      | `string (optional)`      | No       | Optional name for the new layer.                                                      |
-| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true to allow mode=apply.                                 |
-| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                     | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                      |
+| `name`                      | `string (optional)`      | No       | Optional name for the new layer.                                                                                                                       |
+| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`      | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`     | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -2853,6 +2935,7 @@ Returns a JSON object matching the schema:
   plan: object[];
   preflight: object;
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -2883,6 +2966,8 @@ Returns a JSON object matching the schema:
 | `writeMode`                 | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |                                                                                                                                                                                                                        |
 | `expectedPcbUuid`           | `string (optional)`                                           | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                                                                                     |
 | `expectedSchematicPageUuid` | `string (optional)`                                           | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                           | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated.                                                                 |
+| `restoreFocus`              | `boolean (optional)`                                          | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                                                                                             |
 
 ### Output Format
 
@@ -2901,6 +2986,7 @@ Returns a JSON object matching the schema:
   primitiveId: string (optional);
   plan: object (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -2914,17 +3000,19 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                                       | Required | Description                                                                                                                                        |
-| --------------------------- | -------------------------------------------------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                                   | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                  |
-| `layer`                     | `number`                                                                   | Yes      | Fill layer: copper 1/2/15-44, silk/mask/paste/assembly 3-10, document 13, mechanical 14, custom 71-100, or 12 for a board cut-out.                 |
-| `polygon`                   | `number` \| `'L'` \| `'ARC'` \| `'CARC'` \| `'C'` \| `'R'` \| `'CIRCLE'[]` | Yes      | One polygon source array in mil (single contour; IPCB_Polygon). Multi-contour sources are rejected: the native API accepts only IPCB_Polygon here. |
-| `net`                       | `string`                                                                   | Yes      | Net name; empty for no net.                                                                                                                        |
-| `fillMode`                  | `'solid'`                                                                  | Yes      | EPCB_PrimitiveFillMode SOLID = 0; mesh and inner-plane modes are reserved natively.                                                                |
-| `lineWidth`                 | `number (optional)`                                                        | No       | Outline width in mil.                                                                                                                              |
-| `confirmWrite`              | `'true' (optional)`                                                        | No       | Must be the literal boolean true to allow mode=apply.                                                                                              |
-| `expectedPcbUuid`           | `string (optional)`                                                        | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                 |
-| `expectedSchematicPageUuid` | `string (optional)`                                                        | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                              |
+| Parameter                   | Type                                                                       | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                                                   | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                      |
+| `layer`                     | `number`                                                                   | Yes      | Fill layer: copper 1/2/15-44, silk/mask/paste/assembly 3-10, document 13, mechanical 14, custom 71-100, or 12 for a board cut-out.                     |
+| `polygon`                   | `number` \| `'L'` \| `'ARC'` \| `'CARC'` \| `'C'` \| `'R'` \| `'CIRCLE'[]` | Yes      | One polygon source array in mil (single contour; IPCB_Polygon). Multi-contour sources are rejected: the native API accepts only IPCB_Polygon here.     |
+| `net`                       | `string`                                                                   | Yes      | Net name; empty for no net.                                                                                                                            |
+| `fillMode`                  | `'solid'`                                                                  | Yes      | EPCB_PrimitiveFillMode SOLID = 0; mesh and inner-plane modes are reserved natively.                                                                    |
+| `lineWidth`                 | `number (optional)`                                                        | No       | Outline width in mil.                                                                                                                                  |
+| `confirmWrite`              | `'true' (optional)`                                                        | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`                                                        | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                                        | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                                        | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                                       | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -2948,6 +3036,7 @@ Returns a JSON object matching the schema:
   backup: object (optional);
   warnings: string[];
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -2966,26 +3055,28 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                          | Required | Description                                                                                                                                 |
-| --------------------------- | ------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                      | Yes      | preview performs no design write; apply writes and reads back.                                                                              |
-| `filePath`                  | `string (optional)`                                           | No       | PNG or JPEG inside ARTIFACT_DIR, relative to it. Local server only.                                                                         |
-| `contentBase64`             | `string (optional)`                                           | No       | PNG or JPEG bytes as canonical base64 (at most 512 KiB decoded).                                                                            |
-| `fileName`                  | `string (optional)`                                           | No       | File name for contentBase64; defaults to the filePath base name.                                                                            |
-| `expectedSha256`            | `string (optional)`                                           | No       |                                                                                                                                             |
-| `x`                         | `number`                                                      | Yes      | Bounding-box top-left X in native PCB mil (1 mil = 0.0254 mm).                                                                              |
-| `y`                         | `number`                                                      | Yes      | Bounding-box top-left Y in native PCB mil (1 mil = 0.0254 mm).                                                                              |
-| `layer`                     | `number`                                                      | Yes      | Image layer: copper 1/2/15-44, silkscreen 3/4, solder mask 5/6, assembly 9/10, document 13, mechanical 14, drill drawing 56, custom 71-100. |
-| `width`                     | `number (optional)`                                           | No       | Placed width in mil.                                                                                                                        |
-| `height`                    | `number (optional)`                                           | No       | Placed height in mil.                                                                                                                       |
-| `rotation`                  | `number (optional)`                                           | No       | Rotation in degrees.                                                                                                                        |
-| `mirror`                    | `boolean (optional)`                                          | No       | Mirror horizontally.                                                                                                                        |
-| `lock`                      | `boolean (optional)`                                          | No       | Lock the image primitive.                                                                                                                   |
-| `trace`                     | `object (optional)`                                           | No       | Bitmap trace options for convertImageToComplexPolygon.                                                                                      |
-| `confirmWrite`              | `'true' (optional)`                                           | No       | Must be the literal boolean true when mode is apply.                                                                                        |
-| `writeMode`                 | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |                                                                                                                                             |
-| `expectedPcbUuid`           | `string (optional)`                                           | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                          |
-| `expectedSchematicPageUuid` | `string (optional)`                                           | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                       |
+| Parameter                   | Type                                                          | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                                      | Yes      | preview performs no design write; apply writes and reads back.                                                                                         |
+| `filePath`                  | `string (optional)`                                           | No       | PNG or JPEG inside ARTIFACT_DIR, relative to it. Local server only.                                                                                    |
+| `contentBase64`             | `string (optional)`                                           | No       | PNG or JPEG bytes as canonical base64 (at most 512 KiB decoded).                                                                                       |
+| `fileName`                  | `string (optional)`                                           | No       | File name for contentBase64; defaults to the filePath base name.                                                                                       |
+| `expectedSha256`            | `string (optional)`                                           | No       |                                                                                                                                                        |
+| `x`                         | `number`                                                      | Yes      | Bounding-box top-left X in native PCB mil (1 mil = 0.0254 mm).                                                                                         |
+| `y`                         | `number`                                                      | Yes      | Bounding-box top-left Y in native PCB mil (1 mil = 0.0254 mm).                                                                                         |
+| `layer`                     | `number`                                                      | Yes      | Image layer: copper 1/2/15-44, silkscreen 3/4, solder mask 5/6, assembly 9/10, document 13, mechanical 14, drill drawing 56, custom 71-100.            |
+| `width`                     | `number (optional)`                                           | No       | Placed width in mil.                                                                                                                                   |
+| `height`                    | `number (optional)`                                           | No       | Placed height in mil.                                                                                                                                  |
+| `rotation`                  | `number (optional)`                                           | No       | Rotation in degrees.                                                                                                                                   |
+| `mirror`                    | `boolean (optional)`                                          | No       | Mirror horizontally.                                                                                                                                   |
+| `lock`                      | `boolean (optional)`                                          | No       | Lock the image primitive.                                                                                                                              |
+| `trace`                     | `object (optional)`                                           | No       | Bitmap trace options for convertImageToComplexPolygon.                                                                                                 |
+| `confirmWrite`              | `'true' (optional)`                                           | No       | Must be the literal boolean true when mode is apply.                                                                                                   |
+| `writeMode`                 | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |                                                                                                                                                        |
+| `expectedPcbUuid`           | `string (optional)`                                           | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                           | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                           | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                          | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3009,6 +3100,7 @@ Returns a JSON object matching the schema:
   candidateIds: string[] (optional);
   warnings: string[];
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -3022,21 +3114,23 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                     | Required | Description                                                                                |
-| --------------------------- | -------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------ |
-| `mode`                      | `'preview'` \| `'apply'`                                 | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.          |
-| `layer`                     | `'top'` \| `'bottom'` \| `'multi'`                       | Yes      | top 1 / bottom 2 SMD pad, multi 12 for a through-hole pad or NPTH hole.                    |
-| `padNumber`                 | `string`                                                 | Yes      | Pad number label.                                                                          |
-| `x`                         | `number`                                                 | Yes      | Centre X in native PCB mil.                                                                |
-| `y`                         | `number`                                                 | Yes      | Centre Y in native PCB mil.                                                                |
-| `rotation`                  | `number`                                                 | Yes      | Rotation in degrees.                                                                       |
-| `shape`                     | `object` \| `object` \| `object` \| `object` \| `object` | Yes      | Pad copper shape; rect cornerRatio is a ratio, not a radius.                               |
-| `net`                       | `string`                                                 | Yes      | Net name; empty for no net.                                                                |
-| `hole`                      | `object` \| `object` \| `object` \| `object (optional)`  | No       | Drill; required for layer multi, not allowed otherwise. Slot is width then overall length. |
-| `plated`                    | `boolean`                                                | Yes      | Plated hole wall; false makes an NPTH hole.                                                |
-| `confirmWrite`              | `'true' (optional)`                                      | No       | Must be the literal boolean true to allow mode=apply.                                      |
-| `expectedPcbUuid`           | `string (optional)`                                      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.         |
-| `expectedSchematicPageUuid` | `string (optional)`                                      | No       | Expected focused schematic page UUID; reject a different focused page before a write.      |
+| Parameter                   | Type                                                     | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                                 | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                      |
+| `layer`                     | `'top'` \| `'bottom'` \| `'multi'`                       | Yes      | top 1 / bottom 2 SMD pad, multi 12 for a through-hole pad or NPTH hole.                                                                                |
+| `padNumber`                 | `string`                                                 | Yes      | Pad number label.                                                                                                                                      |
+| `x`                         | `number`                                                 | Yes      | Centre X in native PCB mil.                                                                                                                            |
+| `y`                         | `number`                                                 | Yes      | Centre Y in native PCB mil.                                                                                                                            |
+| `rotation`                  | `number`                                                 | Yes      | Rotation in degrees.                                                                                                                                   |
+| `shape`                     | `object` \| `object` \| `object` \| `object` \| `object` | Yes      | Pad copper shape; rect cornerRatio is a ratio, not a radius.                                                                                           |
+| `net`                       | `string`                                                 | Yes      | Net name; empty for no net.                                                                                                                            |
+| `hole`                      | `object` \| `object` \| `object` \| `object (optional)`  | No       | Drill; required for layer multi, not allowed otherwise. Slot is width then overall length.                                                             |
+| `plated`                    | `boolean`                                                | Yes      | Plated hole wall; false makes an NPTH hole.                                                                                                            |
+| `confirmWrite`              | `'true' (optional)`                                      | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`                                      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                      | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                      | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                     | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3060,6 +3154,7 @@ Returns a JSON object matching the schema:
   backup: object (optional);
   warnings: string[];
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -3078,24 +3173,26 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                          | Required | Description                                                                           |
-| --------------------------- | ------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                      | Yes      | preview performs no design write; apply writes and reads back.                        |
-| `netName`                   | `string`                                                      | Yes      | Exact net name present on the PCB.                                                    |
-| `layer`                     | `number`                                                      | Yes      | Copper layer id: TOP=1, BOTTOM=2, inner layers 15-44.                                 |
-| `rectangle`                 | `object (optional)`                                           | No       | Rectangular outline; (x, y) is the top-left corner.                                   |
-| `polygon`                   | `object[] (optional)`                                         | No       | Simple polygon of 3-512 vertices in mil; closure is implicit.                         |
-| `fillMethod`                | `'solid'` \| `'45grid'` \| `'90grid'`                         | Yes      | Pour fill method.                                                                     |
-| `preserveSilos`             | `boolean`                                                     | Yes      | Keep isolated copper islands.                                                         |
-| `pourName`                  | `string (optional)`                                           | No       | Pour name; a reconciliation suffix mcp-<8 hex> is always appended.                    |
-| `priority`                  | `number (optional)`                                           | No       | Requested pour priority; the canvas may reorder it (reported as a warning).           |
-| `lineWidth`                 | `number (optional)`                                           | No       | Outline width in mil.                                                                 |
-| `lock`                      | `boolean (optional)`                                          | No       | Lock the pour primitive.                                                              |
-| `allowUnfilled`             | `boolean`                                                     | Yes      | Keep the pour when no copper fill could be generated (outcome created_unfilled).      |
-| `confirmWrite`              | `'true' (optional)`                                           | No       | Must be the literal boolean true when mode is apply.                                  |
-| `writeMode`                 | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |                                                                                       |
-| `expectedPcbUuid`           | `string (optional)`                                           | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`                                           | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                                                          | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                                      | Yes      | preview performs no design write; apply writes and reads back.                                                                                         |
+| `netName`                   | `string`                                                      | Yes      | Exact net name present on the PCB.                                                                                                                     |
+| `layer`                     | `number`                                                      | Yes      | Copper layer id: TOP=1, BOTTOM=2, inner layers 15-44.                                                                                                  |
+| `rectangle`                 | `object (optional)`                                           | No       | Rectangular outline; (x, y) is the top-left corner.                                                                                                    |
+| `polygon`                   | `object[] (optional)`                                         | No       | Simple polygon of 3-512 vertices in mil; closure is implicit.                                                                                          |
+| `fillMethod`                | `'solid'` \| `'45grid'` \| `'90grid'`                         | Yes      | Pour fill method.                                                                                                                                      |
+| `preserveSilos`             | `boolean`                                                     | Yes      | Keep isolated copper islands.                                                                                                                          |
+| `pourName`                  | `string (optional)`                                           | No       | Pour name; a reconciliation suffix mcp-<8 hex> is always appended.                                                                                     |
+| `priority`                  | `number (optional)`                                           | No       | Requested pour priority; the canvas may reorder it (reported as a warning).                                                                            |
+| `lineWidth`                 | `number (optional)`                                           | No       | Outline width in mil.                                                                                                                                  |
+| `lock`                      | `boolean (optional)`                                          | No       | Lock the pour primitive.                                                                                                                               |
+| `allowUnfilled`             | `boolean`                                                     | Yes      | Keep the pour when no copper fill could be generated (outcome created_unfilled).                                                                       |
+| `confirmWrite`              | `'true' (optional)`                                           | No       | Must be the literal boolean true when mode is apply.                                                                                                   |
+| `writeMode`                 | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |                                                                                                                                                        |
+| `expectedPcbUuid`           | `string (optional)`                                           | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                           | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                           | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                          | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3129,6 +3226,7 @@ Returns a JSON object matching the schema:
   boardGeometry: any (optional);
   warnings: string[];
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -3153,6 +3251,8 @@ Returns a JSON object matching the schema:
 | `confirmWrite`              | `'true'`                                                                                              | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                                                                   |
 | `expectedPcbUuid`           | `string (optional)`                                                                                   | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                                                              |
 | `expectedSchematicPageUuid` | `string (optional)`                                                                                   | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                                                           |
+| `targetDocumentUuid`        | `string (optional)`                                                                                   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated.                                          |
+| `restoreFocus`              | `boolean (optional)`                                                                                  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                                                                      |
 
 ### Output Format
 
@@ -3168,6 +3268,7 @@ Returns a JSON object matching the schema:
   rolledBack: boolean (optional);
   error: string (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -3181,17 +3282,19 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                | Required | Description                                                                           |
-| --------------------------- | ------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `layer`                     | `number`            | Yes      | Layer id, e.g. 3 = Top Silkscreen, 4 = Bottom Silkscreen                              |
-| `startX`                    | `number`            | Yes      | Line start X in native PCB mil.                                                       |
-| `startY`                    | `number`            | Yes      | Line start Y in native PCB mil.                                                       |
-| `endX`                      | `number`            | Yes      | Line end X in native PCB mil.                                                         |
-| `endY`                      | `number`            | Yes      | Line end Y in native PCB mil.                                                         |
-| `lineWidth`                 | `number (optional)` | No       | Line width in native PCB mil; defaults to 8 mil (about 0.2 mm).                       |
-| `confirmWrite`              | `'true'`            | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `layer`                     | `number`             | Yes      | Layer id, e.g. 3 = Top Silkscreen, 4 = Bottom Silkscreen                                                                                               |
+| `startX`                    | `number`             | Yes      | Line start X in native PCB mil.                                                                                                                        |
+| `startY`                    | `number`             | Yes      | Line start Y in native PCB mil.                                                                                                                        |
+| `endX`                      | `number`             | Yes      | Line end X in native PCB mil.                                                                                                                          |
+| `endY`                      | `number`             | Yes      | Line end Y in native PCB mil.                                                                                                                          |
+| `lineWidth`                 | `number (optional)`  | No       | Line width in native PCB mil; defaults to 8 mil (about 0.2 mm).                                                                                        |
+| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3203,6 +3306,7 @@ Returns a JSON object matching the schema:
   primitiveId: string(optional);
   error: string(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -3216,24 +3320,26 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                 | Required | Description                                                                           |
-| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `layer`                     | `number`             | Yes      | Layer id, e.g. 3 = Top Silkscreen, 4 = Bottom Silkscreen                              |
-| `x`                         | `number`             | Yes      | Text anchor X in native PCB mil.                                                      |
-| `y`                         | `number`             | Yes      | Text anchor Y in native PCB mil.                                                      |
-| `text`                      | `string`             | Yes      |                                                                                       |
-| `fontFamily`                | `string (optional)`  | No       |                                                                                       |
-| `fontSize`                  | `number (optional)`  | No       | Font height in native PCB mil; defaults to 45 mil.                                    |
-| `lineWidth`                 | `number (optional)`  | No       | Stroke width in native PCB mil; defaults to 6 mil.                                    |
-| `alignMode`                 | `number (optional)`  | No       |                                                                                       |
-| `rotation`                  | `number (optional)`  | No       |                                                                                       |
-| `reverse`                   | `boolean (optional)` | No       |                                                                                       |
-| `expansion`                 | `number (optional)`  | No       |                                                                                       |
-| `mirror`                    | `boolean (optional)` | No       |                                                                                       |
-| `locked`                    | `boolean (optional)` | No       |                                                                                       |
-| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `layer`                     | `number`             | Yes      | Layer id, e.g. 3 = Top Silkscreen, 4 = Bottom Silkscreen                                                                                               |
+| `x`                         | `number`             | Yes      | Text anchor X in native PCB mil.                                                                                                                       |
+| `y`                         | `number`             | Yes      | Text anchor Y in native PCB mil.                                                                                                                       |
+| `text`                      | `string`             | Yes      |                                                                                                                                                        |
+| `fontFamily`                | `string (optional)`  | No       |                                                                                                                                                        |
+| `fontSize`                  | `number (optional)`  | No       | Font height in native PCB mil; defaults to 45 mil.                                                                                                     |
+| `lineWidth`                 | `number (optional)`  | No       | Stroke width in native PCB mil; defaults to 6 mil.                                                                                                     |
+| `alignMode`                 | `number (optional)`  | No       |                                                                                                                                                        |
+| `rotation`                  | `number (optional)`  | No       |                                                                                                                                                        |
+| `reverse`                   | `boolean (optional)` | No       |                                                                                                                                                        |
+| `expansion`                 | `number (optional)`  | No       |                                                                                                                                                        |
+| `mirror`                    | `boolean (optional)` | No       |                                                                                                                                                        |
+| `locked`                    | `boolean (optional)` | No       |                                                                                                                                                        |
+| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3245,6 +3351,7 @@ Returns a JSON object matching the schema:
   primitiveId: string(optional);
   error: string(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -3258,15 +3365,17 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                | Required | Description                                                                           |
-| --------------------------- | ------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `points`                    | `object[]`          | Yes      | Track vertices in native PCB mil; one line segment per consecutive pair.              |
-| `layer`                     | `number`            | Yes      | Copper layer id: TOP=1, BOTTOM=2, INNER_1..30=15..44.                                 |
-| `width`                     | `number`            | Yes      | Track width in native PCB mil.                                                        |
-| `netName`                   | `string`            | Yes      | Net name; empty string means no net.                                                  |
-| `confirmWrite`              | `'true'`            | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `points`                    | `object[]`           | Yes      | Track vertices in native PCB mil; one line segment per consecutive pair.                                                                               |
+| `layer`                     | `number`             | Yes      | Copper layer id: TOP=1, BOTTOM=2, INNER_1..30=15..44.                                                                                                  |
+| `width`                     | `number`             | Yes      | Track width in native PCB mil.                                                                                                                         |
+| `netName`                   | `string`             | Yes      | Net name; empty string means no net.                                                                                                                   |
+| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3286,6 +3395,7 @@ Returns a JSON object matching the schema:
   stopReason: string (optional);
   error: string (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -3303,18 +3413,20 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                             | Required | Description                                                                           |
-| --------------------------- | ------------------------------------------------ | -------- | ------------------------------------------------------------------------------------- |
-| `x`                         | `number`                                         | Yes      | Via centre X in native PCB mil.                                                       |
-| `y`                         | `number`                                         | Yes      | Via centre Y in native PCB mil.                                                       |
-| `outerDiameter`             | `number`                                         | Yes      | Via outer diameter in native PCB mil; must exceed holeSize.                           |
-| `holeSize`                  | `number`                                         | Yes      | Drill hole diameter in native PCB mil.                                                |
-| `netName`                   | `string`                                         | Yes      | Net name; empty string means no net.                                                  |
-| `viaType`                   | `'through'` \| `'blind_buried'` \| `'stitching'` | Yes      | EPCB_PrimitiveViaType: through=0, blind_buried=1, stitching=2.                        |
-| `blindViaRuleName`          | `string (optional)`                              | No       | Blind/buried via design rule name (start and end layers); only for blind_buried.      |
-| `confirmWrite`              | `'true'`                                         | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)`                              | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`                              | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                                             | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `x`                         | `number`                                         | Yes      | Via centre X in native PCB mil.                                                                                                                        |
+| `y`                         | `number`                                         | Yes      | Via centre Y in native PCB mil.                                                                                                                        |
+| `outerDiameter`             | `number`                                         | Yes      | Via outer diameter in native PCB mil; must exceed holeSize.                                                                                            |
+| `holeSize`                  | `number`                                         | Yes      | Drill hole diameter in native PCB mil.                                                                                                                 |
+| `netName`                   | `string`                                         | Yes      | Net name; empty string means no net.                                                                                                                   |
+| `viaType`                   | `'through'` \| `'blind_buried'` \| `'stitching'` | Yes      | EPCB_PrimitiveViaType: through=0, blind_buried=1, stitching=2.                                                                                         |
+| `blindViaRuleName`          | `string (optional)`                              | No       | Blind/buried via design rule name (start and end layers); only for blind_buried.                                                                       |
+| `confirmWrite`              | `'true'`                                         | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`                              | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                              | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                              | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                             | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3328,6 +3440,7 @@ Returns a JSON object matching the schema:
   readBack: object(optional);
   error: string(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -3341,25 +3454,27 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                     | Required | Description                                                                                                                         |
-| --------------------------- | ------------------------ | -------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'` | Yes      |                                                                                                                                     |
-| `rectangle`                 | `object (optional)`      | No       | Native PCB rectangle. Required in preview mode.                                                                                     |
-| `points`                    | `object[] (optional)`    | No       |                                                                                                                                     |
-| `layer`                     | `number`                 | Yes      |                                                                                                                                     |
-| `netName`                   | `string (optional)`      | No       |                                                                                                                                     |
-| `clearance`                 | `number (optional)`      | No       |                                                                                                                                     |
-| `fillMethod`                | `'solid' (optional)`     | No       |                                                                                                                                     |
-| `preserveSilos`             | `boolean (optional)`     | No       |                                                                                                                                     |
-| `pourName`                  | `string (optional)`      | No       |                                                                                                                                     |
-| `pourPriority`              | `number (optional)`      | No       |                                                                                                                                     |
-| `lineWidth`                 | `number (optional)`      | No       |                                                                                                                                     |
-| `locked`                    | `boolean (optional)`     | No       |                                                                                                                                     |
-| `confirmWrite`              | `'true' (optional)`      | No       |                                                                                                                                     |
-| `expectedPcbUuid`           | `string (optional)`      | No       | Optional exact focused PCB UUID for guarded read-only live preview.                                                                 |
-| `expectedProjectUuid`       | `string (optional)`      | No       | Optional owning project UUID; requires inspectLive=true and expectedPcbUuid.                                                        |
-| `inspectLive`               | `boolean (optional)`     | No       | Preview only: also read live PCB focus, net, layer and board-containment evidence via the read-only bridge; never authorizes apply. |
-| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                               |
+| Parameter                   | Type                     | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'` | Yes      |                                                                                                                                                        |
+| `rectangle`                 | `object (optional)`      | No       | Native PCB rectangle. Required in preview mode.                                                                                                        |
+| `points`                    | `object[] (optional)`    | No       |                                                                                                                                                        |
+| `layer`                     | `number`                 | Yes      |                                                                                                                                                        |
+| `netName`                   | `string (optional)`      | No       |                                                                                                                                                        |
+| `clearance`                 | `number (optional)`      | No       |                                                                                                                                                        |
+| `fillMethod`                | `'solid' (optional)`     | No       |                                                                                                                                                        |
+| `preserveSilos`             | `boolean (optional)`     | No       |                                                                                                                                                        |
+| `pourName`                  | `string (optional)`      | No       |                                                                                                                                                        |
+| `pourPriority`              | `number (optional)`      | No       |                                                                                                                                                        |
+| `lineWidth`                 | `number (optional)`      | No       |                                                                                                                                                        |
+| `locked`                    | `boolean (optional)`     | No       |                                                                                                                                                        |
+| `confirmWrite`              | `'true' (optional)`      | No       |                                                                                                                                                        |
+| `expectedPcbUuid`           | `string (optional)`      | No       | Optional exact focused PCB UUID for guarded read-only live preview.                                                                                    |
+| `expectedProjectUuid`       | `string (optional)`      | No       | Optional owning project UUID; requires inspectLive=true and expectedPcbUuid.                                                                           |
+| `inspectLive`               | `boolean (optional)`     | No       | Preview only: also read live PCB focus, net, layer and board-containment evidence via the read-only bridge; never authorizes apply.                    |
+| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`      | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`     | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3376,6 +3491,7 @@ Returns a JSON object matching the schema:
   liveReadiness: object(optional);
   error: string(optional);
   remediation: string(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -3389,16 +3505,18 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                                       | Required | Description                                                                           |
-| --------------------------- | -------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                                   | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
-| `action`                    | `'start_route'` \| `'start_layout'` \| `'status'` \| `'cancel'` \| `'log'` | Yes      |                                                                                       |
-| `jobId`                     | `string (optional)`                                                        | No       | status/cancel/log: job id.                                                            |
-| `props`                     | `object (optional)`                                                        | No       | start_route: autorouter options.                                                      |
-| `acknowledgeRoutingRemoval` | `'true' (optional)`                                                        | No       |                                                                                       |
-| `confirmWrite`              | `'true' (optional)`                                                        | No       | Must be the literal boolean true to allow mode=apply.                                 |
-| `expectedPcbUuid`           | `string (optional)`                                                        | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`                                                        | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                                                                       | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                                                   | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                      |
+| `action`                    | `'start_route'` \| `'start_layout'` \| `'status'` \| `'cancel'` \| `'log'` | Yes      |                                                                                                                                                        |
+| `jobId`                     | `string (optional)`                                                        | No       | status/cancel/log: job id.                                                                                                                             |
+| `props`                     | `object (optional)`                                                        | No       | start_route: autorouter options.                                                                                                                       |
+| `acknowledgeRoutingRemoval` | `'true' (optional)`                                                        | No       |                                                                                                                                                        |
+| `confirmWrite`              | `'true' (optional)`                                                        | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`                                                        | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                                        | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                                        | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                                       | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3421,6 +3539,7 @@ Returns a JSON object matching the schema:
   job: any (optional);
   diff: any (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -3441,20 +3560,22 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                            | Required | Description                                                                           |
-| --------------------------- | --------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `projectId`                 | `string`                                                        | Yes      |                                                                                       |
-| `routingNets`               | `'selected'` \| `'selectedComponents'` \| `string[] (optional)` | No       |                                                                                       |
-| `cornerStyle`               | `'45'` \| `'90' (optional)`                                     | No       |                                                                                       |
-| `existingPrimitiveMode`     | `'keep'` \| `'remove' (optional)`                               | No       |                                                                                       |
-| `optimization`              | `'completion'` \| `'faster' (optional)`                         | No       |                                                                                       |
-| `layers`                    | `number[] (optional)`                                           | No       |                                                                                       |
-| `ignoreNets`                | `string[] (optional)`                                           | No       |                                                                                       |
-| `boardData`                 | `object (optional)`                                             | No       |                                                                                       |
-| `gateMode`                  | `'warn'` \| `'block' (optional)`                                | No       |                                                                                       |
-| `confirmWrite`              | `boolean (optional)`                                            | No       |                                                                                       |
-| `expectedPcbUuid`           | `string (optional)`                                             | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`                                             | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                                                            | Required | Description                                                                                                                                            |
+| --------------------------- | --------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`                 | `string`                                                        | Yes      |                                                                                                                                                        |
+| `routingNets`               | `'selected'` \| `'selectedComponents'` \| `string[] (optional)` | No       |                                                                                                                                                        |
+| `cornerStyle`               | `'45'` \| `'90' (optional)`                                     | No       |                                                                                                                                                        |
+| `existingPrimitiveMode`     | `'keep'` \| `'remove' (optional)`                               | No       |                                                                                                                                                        |
+| `optimization`              | `'completion'` \| `'faster' (optional)`                         | No       |                                                                                                                                                        |
+| `layers`                    | `number[] (optional)`                                           | No       |                                                                                                                                                        |
+| `ignoreNets`                | `string[] (optional)`                                           | No       |                                                                                                                                                        |
+| `boardData`                 | `object (optional)`                                             | No       |                                                                                                                                                        |
+| `gateMode`                  | `'warn'` \| `'block' (optional)`                                | No       |                                                                                                                                                        |
+| `confirmWrite`              | `boolean (optional)`                                            | No       |                                                                                                                                                        |
+| `expectedPcbUuid`           | `string (optional)`                                             | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                             | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                             | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                            | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3477,6 +3598,7 @@ Returns a JSON object matching the schema:
   not_available: boolean(optional);
   error: string(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -3496,14 +3618,16 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                     | Required | Description                                                                                |
-| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------ |
-| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.          |
-| `scope`                     | `'all'`                  | Yes      | Only all is exposed: the native net and connection scopes act on a prior editor selection. |
-| `acknowledgeRoutingLoss`    | `'true' (optional)`      | No       | Must be true for mode=apply: all routed tracks and vias may be removed.                    |
-| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true to allow mode=apply.                                      |
-| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.         |
-| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.      |
+| Parameter                   | Type                     | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                      |
+| `scope`                     | `'all'`                  | Yes      | Only all is exposed: the native net and connection scopes act on a prior editor selection.                                                             |
+| `acknowledgeRoutingLoss`    | `'true' (optional)`      | No       | Must be true for mode=apply: all routed tracks and vias may be removed.                                                                                |
+| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`      | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`     | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3521,6 +3645,7 @@ Returns a JSON object matching the schema:
   plan: object[];
   preflight: object;
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -3547,6 +3672,8 @@ Returns a JSON object matching the schema:
 | `confirmWrite`              | `'true' (optional)`                                                                                   | No       | Must be the literal boolean true to allow mode=apply.                                                                                                                        |
 | `expectedPcbUuid`           | `string (optional)`                                                                                   | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                                           |
 | `expectedSchematicPageUuid` | `string (optional)`                                                                                   | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                                        |
+| `targetDocumentUuid`        | `string (optional)`                                                                                   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated.                       |
+| `restoreFocus`              | `boolean (optional)`                                                                                  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                                                   |
 
 ### Output Format
 
@@ -3568,6 +3695,7 @@ Returns a JSON object matching the schema:
   serverRecordCleared: boolean (optional);
   warnings: string[];
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -3581,11 +3709,13 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type     | Required | Description                         |
-| ----------- | -------- | -------- | ----------------------------------- |
-| `projectId` | `string` | Yes      | Exact focused EasyEDA project UUID. |
-| `limit`     | `number` | Yes      |                                     |
-| `offset`    | `number` | Yes      |                                     |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      | Exact focused EasyEDA project UUID.                                                                                                                    |
+| `limit`              | `number`             | Yes      |                                                                                                                                                        |
+| `offset`             | `number`             | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3598,6 +3728,8 @@ Returns a JSON object matching the schema:
   total: number;
   not_available: boolean (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -3611,10 +3743,12 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type                | Required | Description |
-| ----------- | ------------------- | -------- | ----------- |
-| `projectId` | `string`            | Yes      |             |
-| `boardData` | `object (optional)` | No       |             |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      |                                                                                                                                                        |
+| `boardData`          | `object (optional)`  | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3629,6 +3763,8 @@ Returns a JSON object matching the schema:
   summary: object;
   unknown_checks: object[];
   not_available: boolean (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -3642,10 +3778,12 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type                | Required | Description |
-| ----------- | ------------------- | -------- | ----------- |
-| `projectId` | `string`            | Yes      |             |
-| `boardData` | `object (optional)` | No       |             |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      |                                                                                                                                                        |
+| `boardData`          | `object (optional)`  | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3658,6 +3796,8 @@ Returns a JSON object matching the schema:
   checked: object[];
   manualReviewRequired: object[];
   not_available: boolean (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -3671,12 +3811,14 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                | Required | Description                                                                           |
-| --------------------------- | ------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `primitiveIds`              | `string[]`          | Yes      |                                                                                       |
-| `confirmWrite`              | `'true'`            | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `primitiveIds`              | `string[]`           | Yes      |                                                                                                                                                        |
+| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3691,6 +3833,7 @@ Returns a JSON object matching the schema:
   failed: string[] (optional);
   error: string (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -3708,15 +3851,17 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                                                                                           | Required | Description                                                                           |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | -------- | ------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                                                                                       | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
-| `kind`                      | `'line'` \| `'arc'` \| `'via'` \| `'string'` \| `'region'` \| `'pour'` \| `'fill'` \| `'dimension'` \| `'pad'` \| `'polyline'` | Yes      | Primitive kind; components cannot be deleted here.                                    |
-| `primitiveIds`              | `string[]`                                                                                                                     | Yes      |                                                                                       |
-| `expectedCount`             | `number`                                                                                                                       | Yes      | Must equal the number of primitiveIds.                                                |
-| `confirmWrite`              | `'true' (optional)`                                                                                                            | No       | Must be the literal boolean true to allow mode=apply.                                 |
-| `expectedPcbUuid`           | `string (optional)`                                                                                                            | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`                                                                                                            | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                                                                                                                           | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                                                                                                       | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                      |
+| `kind`                      | `'line'` \| `'arc'` \| `'via'` \| `'string'` \| `'region'` \| `'pour'` \| `'fill'` \| `'dimension'` \| `'pad'` \| `'polyline'` | Yes      | Primitive kind; components cannot be deleted here.                                                                                                     |
+| `primitiveIds`              | `string[]`                                                                                                                     | Yes      |                                                                                                                                                        |
+| `expectedCount`             | `number`                                                                                                                       | Yes      | Must equal the number of primitiveIds.                                                                                                                 |
+| `confirmWrite`              | `'true' (optional)`                                                                                                            | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`                                                                                                            | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                                                                                            | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                                                                                            | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                                                                                           | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3740,6 +3885,7 @@ Returns a JSON object matching the schema:
   backup: object (optional);
   warnings: string[];
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -3758,18 +3904,20 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                   | Required | Description                                                                                                                                    |
-| --------------------------- | ------------------------------------------------------ | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                               | Yes      | preview reads and diffs only; apply writes and needs confirmWrite=true.                                                                        |
-| `target`                    | `'current'` \| `'net'` \| `'net_by_net'` \| `'region'` | Yes      | current = the PCB rule configuration (object); net = net rules (array); net_by_net = net-to-net rules (object); region = region rules (array). |
-| `patch`                     | `any (optional)`                                       | No       | RFC 7396 JSON merge patch applied to the current document (null deletes a key, arrays are replaced whole). Exactly one of patch or replace.    |
-| `replace`                   | `any (optional)`                                       | No       | Complete replacement document of the same JSON type. Exactly one of patch or replace.                                                          |
-| `saveAs`                    | `object (optional)`                                    | No       | target=current only: save the edited configuration under this name instead of overwriting the PCB current configuration.                       |
-| `allowEmptyBaseline`        | `boolean`                                              | Yes      | Allow editing an empty net_by_net or region document. The current configuration and net rules never accept an empty baseline.                  |
-| `expectedBaselineSha256`    | `string (optional)`                                    | No       | baselineSha256 from a preview; apply refuses when the rules changed since.                                                                     |
-| `confirmWrite`              | `'true' (optional)`                                    | No       | Must be the literal boolean true to allow mode=apply.                                                                                          |
-| `expectedPcbUuid`           | `string (optional)`                                    | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                             |
-| `expectedSchematicPageUuid` | `string (optional)`                                    | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                          |
+| Parameter                   | Type                                                   | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------------------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                               | Yes      | preview reads and diffs only; apply writes and needs confirmWrite=true.                                                                                |
+| `target`                    | `'current'` \| `'net'` \| `'net_by_net'` \| `'region'` | Yes      | current = the PCB rule configuration (object); net = net rules (array); net_by_net = net-to-net rules (object); region = region rules (array).         |
+| `patch`                     | `any (optional)`                                       | No       | RFC 7396 JSON merge patch applied to the current document (null deletes a key, arrays are replaced whole). Exactly one of patch or replace.            |
+| `replace`                   | `any (optional)`                                       | No       | Complete replacement document of the same JSON type. Exactly one of patch or replace.                                                                  |
+| `saveAs`                    | `object (optional)`                                    | No       | target=current only: save the edited configuration under this name instead of overwriting the PCB current configuration.                               |
+| `allowEmptyBaseline`        | `boolean`                                              | Yes      | Allow editing an empty net_by_net or region document. The current configuration and net rules never accept an empty baseline.                          |
+| `expectedBaselineSha256`    | `string (optional)`                                    | No       | baselineSha256 from a preview; apply refuses when the rules changed since.                                                                             |
+| `confirmWrite`              | `'true' (optional)`                                    | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`                                    | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                    | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                    | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                   | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3795,6 +3943,7 @@ Returns a JSON object matching the schema:
   backup: object (optional);
   preflight: object;
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -3808,10 +3957,12 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type                | Required | Description |
-| ----------- | ------------------- | -------- | ----------- |
-| `projectId` | `string`            | Yes      |             |
-| `filePath`  | `string (optional)` | No       |             |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      |                                                                                                                                                        |
+| `filePath`           | `string (optional)`  | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3825,6 +3976,8 @@ Returns a JSON object matching the schema:
   exported: boolean;
   not_available: boolean(optional);
   error: string(optional);
+  targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -3838,24 +3991,26 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                                                                                                                                                        | Required | Description                                                                           |
-| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                                                                                                                                                    | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
-| `componentIds`              | `string[]`                                                                                                                                                                                  | Yes      | PCB component primitive ids from the PCB component list.                              |
-| `fanoutType`                | `'BGA'` \| `'ViaInPad'` \| `'Top'` \| `'Bottom'` \| `'Left'` \| `'Right'` \| `'UpperLeft'` \| `'LowerLeft'` \| `'UpperRight'` \| `'LowerRight'` \| `'Outward'` \| `'Inward'` \| `'OutOrIn'` | Yes      |                                                                                       |
-| `operationType`             | `'Add'` \| `'Remove' (optional)`                                                                                                                                                            | No       | Native default is Add.                                                                |
-| `bgaFanoutDirect`           | `'45'` \| `'90' (optional)`                                                                                                                                                                 | No       |                                                                                       |
-| `viaPadSpacingType`         | `'PadCenter'` \| `'Custom' (optional)`                                                                                                                                                      | No       |                                                                                       |
-| `viaPadSpacing`             | `number (optional)`                                                                                                                                                                         | No       | Native units; for Custom spacing.                                                     |
-| `minChannelSpace`           | `number (optional)`                                                                                                                                                                         | No       |                                                                                       |
-| `includeNoNet`              | `boolean (optional)`                                                                                                                                                                        | No       |                                                                                       |
-| `fanoutOuter2Rows`          | `boolean (optional)`                                                                                                                                                                        | No       |                                                                                       |
-| `ignoreDRC`                 | `boolean (optional)`                                                                                                                                                                        | No       |                                                                                       |
-| `track`                     | `object (optional)`                                                                                                                                                                         | No       |                                                                                       |
-| `via`                       | `object (optional)`                                                                                                                                                                         | No       |                                                                                       |
-| `confirmWrite`              | `'true' (optional)`                                                                                                                                                                         | No       | Must be the literal boolean true to allow mode=apply.                                 |
-| `expectedPcbUuid`           | `string (optional)`                                                                                                                                                                         | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`                                                                                                                                                                         | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                                                                                                                                                                                        | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                                                                                                                                                                    | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                      |
+| `componentIds`              | `string[]`                                                                                                                                                                                  | Yes      | PCB component primitive ids from the PCB component list.                                                                                               |
+| `fanoutType`                | `'BGA'` \| `'ViaInPad'` \| `'Top'` \| `'Bottom'` \| `'Left'` \| `'Right'` \| `'UpperLeft'` \| `'LowerLeft'` \| `'UpperRight'` \| `'LowerRight'` \| `'Outward'` \| `'Inward'` \| `'OutOrIn'` | Yes      |                                                                                                                                                        |
+| `operationType`             | `'Add'` \| `'Remove' (optional)`                                                                                                                                                            | No       | Native default is Add.                                                                                                                                 |
+| `bgaFanoutDirect`           | `'45'` \| `'90' (optional)`                                                                                                                                                                 | No       |                                                                                                                                                        |
+| `viaPadSpacingType`         | `'PadCenter'` \| `'Custom' (optional)`                                                                                                                                                      | No       |                                                                                                                                                        |
+| `viaPadSpacing`             | `number (optional)`                                                                                                                                                                         | No       | Native units; for Custom spacing.                                                                                                                      |
+| `minChannelSpace`           | `number (optional)`                                                                                                                                                                         | No       |                                                                                                                                                        |
+| `includeNoNet`              | `boolean (optional)`                                                                                                                                                                        | No       |                                                                                                                                                        |
+| `fanoutOuter2Rows`          | `boolean (optional)`                                                                                                                                                                        | No       |                                                                                                                                                        |
+| `ignoreDRC`                 | `boolean (optional)`                                                                                                                                                                        | No       |                                                                                                                                                        |
+| `track`                     | `object (optional)`                                                                                                                                                                         | No       |                                                                                                                                                        |
+| `via`                       | `object (optional)`                                                                                                                                                                         | No       |                                                                                                                                                        |
+| `confirmWrite`              | `'true' (optional)`                                                                                                                                                                         | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`                                                                                                                                                                         | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                                                                                                                                                         | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                                                                                                                                                         | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                                                                                                                                                        | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3873,6 +4028,7 @@ Returns a JSON object matching the schema:
   plan: object[];
   preflight: object;
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -3890,11 +4046,13 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type     | Required | Description                         |
-| ----------- | -------- | -------- | ----------------------------------- |
-| `projectId` | `string` | Yes      | Exact focused EasyEDA project UUID. |
-| `limit`     | `number` | Yes      |                                     |
-| `offset`    | `number` | Yes      |                                     |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      | Exact focused EasyEDA project UUID.                                                                                                                    |
+| `limit`              | `number`             | Yes      |                                                                                                                                                        |
+| `offset`             | `number`             | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3907,6 +4065,8 @@ Returns a JSON object matching the schema:
   total: number;
   not_available: boolean (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -3920,26 +4080,28 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                          | Type                                                      | Required | Description                                                                           |
-| ---------------------------------- | --------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `circuitIR`                        | `any`                                                     | Yes      |                                                                                       |
-| `devices`                          | `object[]`                                                | Yes      |                                                                                       |
-| `projectId`                        | `string (optional)`                                       | No       |                                                                                       |
-| `mode`                             | `'preview'` \| `'apply'`                                  | Yes      |                                                                                       |
-| `board`                            | `object`                                                  | Yes      |                                                                                       |
-| `anchor`                           | `object`                                                  | Yes      |                                                                                       |
-| `columns`                          | `number (optional)`                                       | No       |                                                                                       |
-| `spacingMm`                        | `number (optional)`                                       | No       |                                                                                       |
-| `minSpacingMm`                     | `number (optional)`                                       | No       |                                                                                       |
-| `topLayer`                         | `number (optional)`                                       | No       |                                                                                       |
-| `bottomLayer`                      | `number (optional)`                                       | No       |                                                                                       |
-| `connectorEdge`                    | `'top'` \| `'bottom'` \| `'left'` \| `'right' (optional)` | No       |                                                                                       |
-| `connectorEdgeMarginMm`            | `number (optional)`                                       | No       |                                                                                       |
-| `thermalSpacingBoostMm`            | `number (optional)`                                       | No       |                                                                                       |
-| `thermalDissipationThresholdWatts` | `number (optional)`                                       | No       |                                                                                       |
-| `confirmWrite`                     | `boolean (optional)`                                      | No       |                                                                                       |
-| `expectedPcbUuid`                  | `string (optional)`                                       | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid`        | `string (optional)`                                       | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                          | Type                                                      | Required | Description                                                                                                                                            |
+| ---------------------------------- | --------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `circuitIR`                        | `any`                                                     | Yes      |                                                                                                                                                        |
+| `devices`                          | `object[]`                                                | Yes      |                                                                                                                                                        |
+| `projectId`                        | `string (optional)`                                       | No       |                                                                                                                                                        |
+| `mode`                             | `'preview'` \| `'apply'`                                  | Yes      |                                                                                                                                                        |
+| `board`                            | `object`                                                  | Yes      |                                                                                                                                                        |
+| `anchor`                           | `object`                                                  | Yes      |                                                                                                                                                        |
+| `columns`                          | `number (optional)`                                       | No       |                                                                                                                                                        |
+| `spacingMm`                        | `number (optional)`                                       | No       |                                                                                                                                                        |
+| `minSpacingMm`                     | `number (optional)`                                       | No       |                                                                                                                                                        |
+| `topLayer`                         | `number (optional)`                                       | No       |                                                                                                                                                        |
+| `bottomLayer`                      | `number (optional)`                                       | No       |                                                                                                                                                        |
+| `connectorEdge`                    | `'top'` \| `'bottom'` \| `'left'` \| `'right' (optional)` | No       |                                                                                                                                                        |
+| `connectorEdgeMarginMm`            | `number (optional)`                                       | No       |                                                                                                                                                        |
+| `thermalSpacingBoostMm`            | `number (optional)`                                       | No       |                                                                                                                                                        |
+| `thermalDissipationThresholdWatts` | `number (optional)`                                       | No       |                                                                                                                                                        |
+| `confirmWrite`                     | `boolean (optional)`                                      | No       |                                                                                                                                                        |
+| `expectedPcbUuid`                  | `string (optional)`                                       | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid`        | `string (optional)`                                       | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`               | `string (optional)`                                       | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`                     | `boolean (optional)`                                      | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -3964,6 +4126,7 @@ Returns a JSON object matching the schema:
   not_available: boolean (optional);
   error: string (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -3977,21 +4140,23 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                      | Required | Description                                                                           |
-| --------------------------- | ----------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `projectId`                 | `string`                                  | Yes      | EasyEDA project UUID of the focused PCB (not its display name).                       |
-| `expectedPcbUuid`           | `string`                                  | Yes      | Focused PCB document UUID; the write is refused on any other focused document.        |
-| `dxfPath`                   | `string`                                  | Yes      | ASCII DXF file inside ARTIFACT_DIR, as a path relative to it.                         |
-| `layers`                    | `string[] (optional)`                     | No       | DXF layer names to read as board outline. Defaults to every layer.                    |
-| `unit`                      | `'auto'` \| `'mm'` \| `'inch'` \| `'mil'` | Yes      | Drawing unit. auto uses the DXF header and falls back to mm.                          |
-| `joinToleranceMm`           | `number`                                  | Yes      | Largest gap between two segment ends that still counts as joined, in mm.              |
-| `expectedFileSha256`        | `string (optional)`                       | No       | file_sha256 from the preview; the import is refused if the file changed since.        |
-| `placement`                 | `'dxf_origin'` \| `'lower_left'`          | Yes      | Which point lands on xMm and yMm: the DXF origin or the outline lower-left corner.    |
-| `xMm`                       | `number`                                  | Yes      | Canvas X of that point, in mm.                                                        |
-| `yMm`                       | `number`                                  | Yes      | Canvas Y of that point, in mm, Y up as the canvas shows.                              |
-| `lineWidthMm`               | `number`                                  | Yes      |                                                                                       |
-| `confirmWrite`              | `'true'`                                  | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedSchematicPageUuid` | `string (optional)`                       | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                                      | Required | Description                                                                                                                                            |
+| --------------------------- | ----------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`                 | `string`                                  | Yes      | EasyEDA project UUID of the focused PCB (not its display name).                                                                                        |
+| `expectedPcbUuid`           | `string`                                  | Yes      | Focused PCB document UUID; the write is refused on any other focused document.                                                                         |
+| `dxfPath`                   | `string`                                  | Yes      | ASCII DXF file inside ARTIFACT_DIR, as a path relative to it.                                                                                          |
+| `layers`                    | `string[] (optional)`                     | No       | DXF layer names to read as board outline. Defaults to every layer.                                                                                     |
+| `unit`                      | `'auto'` \| `'mm'` \| `'inch'` \| `'mil'` | Yes      | Drawing unit. auto uses the DXF header and falls back to mm.                                                                                           |
+| `joinToleranceMm`           | `number`                                  | Yes      | Largest gap between two segment ends that still counts as joined, in mm.                                                                               |
+| `expectedFileSha256`        | `string (optional)`                       | No       | file_sha256 from the preview; the import is refused if the file changed since.                                                                         |
+| `placement`                 | `'dxf_origin'` \| `'lower_left'`          | Yes      | Which point lands on xMm and yMm: the DXF origin or the outline lower-left corner.                                                                     |
+| `xMm`                       | `number`                                  | Yes      | Canvas X of that point, in mm.                                                                                                                         |
+| `yMm`                       | `number`                                  | Yes      | Canvas Y of that point, in mm, Y up as the canvas shows.                                                                                               |
+| `lineWidthMm`               | `number`                                  | Yes      |                                                                                                                                                        |
+| `confirmWrite`              | `'true'`                                  | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedSchematicPageUuid` | `string (optional)`                       | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                       | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                      | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4015,6 +4180,7 @@ Returns a JSON object matching the schema:
   issues: object[] (optional);
   error: string (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4028,12 +4194,14 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                | Required | Description                                                                           |
-| --------------------------- | ------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `projectId`                 | `string`            | Yes      |                                                                                       |
-| `confirmWrite`              | `'true'`            | Yes      |                                                                                       |
-| `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`                 | `string`             | Yes      |                                                                                                                                                        |
+| `confirmWrite`              | `'true'`             | Yes      |                                                                                                                                                        |
+| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4048,6 +4216,7 @@ Returns a JSON object matching the schema:
   pcbId: string(optional);
   schematicId: string(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -4061,15 +4230,17 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                                                         | Required | Description                                                                           |
-| --------------------------- | -------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                                                     | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
-| `netlist`                   | `string`                                                                                     | Yes      | Netlist text, at most 2 MiB and within the bridge frame limit.                        |
-| `type`                      | `'EasyEDA'` \| `'JLCEDA'` \| `'Allegro'` \| `'PADS'` \| `'Protel2'` \| `'DISA'` \| `'DSNET'` | Yes      | ESYS_NetlistType of the text; the backup uses the same type.                          |
-| `expectedNetNames`          | `string[] (optional)`                                                                        | No       | Optional net names the board must have afterwards; enables exact verification.        |
-| `confirmWrite`              | `'true' (optional)`                                                                          | No       | Must be the literal boolean true to allow mode=apply.                                 |
-| `expectedPcbUuid`           | `string (optional)`                                                                          | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`                                                                          | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                                                                                         | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                                                                     | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                      |
+| `netlist`                   | `string`                                                                                     | Yes      | Netlist text, at most 2 MiB and within the bridge frame limit.                                                                                         |
+| `type`                      | `'EasyEDA'` \| `'JLCEDA'` \| `'Allegro'` \| `'PADS'` \| `'Protel2'` \| `'DISA'` \| `'DSNET'` | Yes      | ESYS_NetlistType of the text; the backup uses the same type.                                                                                           |
+| `expectedNetNames`          | `string[] (optional)`                                                                        | No       | Optional net names the board must have afterwards; enables exact verification.                                                                         |
+| `confirmWrite`              | `'true' (optional)`                                                                          | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`                                                                          | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                                                          | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                                                          | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                                                         | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4093,6 +4264,7 @@ Returns a JSON object matching the schema:
   backup: object (optional);
   warnings: string[];
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4111,17 +4283,19 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                   | Required | Description                                                                           |
-| --------------------------- | ------------------------------------------------------ | -------- | ------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                               | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
-| `action`                    | `'create'` \| `'delete'` \| `'rename'` \| `'set_nets'` | Yes      |                                                                                       |
-| `name`                      | `string`                                               | Yes      |                                                                                       |
-| `newName`                   | `string (optional)`                                    | No       | Required for rename.                                                                  |
-| `positiveNet`               | `string (optional)`                                    | No       |                                                                                       |
-| `negativeNet`               | `string (optional)`                                    | No       |                                                                                       |
-| `confirmWrite`              | `'true' (optional)`                                    | No       | Must be the literal boolean true to allow mode=apply.                                 |
-| `expectedPcbUuid`           | `string (optional)`                                    | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`                                    | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                                                   | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------------------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                               | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                      |
+| `action`                    | `'create'` \| `'delete'` \| `'rename'` \| `'set_nets'` | Yes      |                                                                                                                                                        |
+| `name`                      | `string`                                               | Yes      |                                                                                                                                                        |
+| `newName`                   | `string (optional)`                                    | No       | Required for rename.                                                                                                                                   |
+| `positiveNet`               | `string (optional)`                                    | No       |                                                                                                                                                        |
+| `negativeNet`               | `string (optional)`                                    | No       |                                                                                                                                                        |
+| `confirmWrite`              | `'true' (optional)`                                    | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`                                    | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                    | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                    | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                   | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4139,6 +4313,7 @@ Returns a JSON object matching the schema:
   plan: object[];
   preflight: object;
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4156,17 +4331,19 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                                      | Required | Description                                                                           |
-| --------------------------- | ------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                                  | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
-| `action`                    | `'create'` \| `'delete'` \| `'rename'` \| `'add_nets'` \| `'remove_nets'` | Yes      |                                                                                       |
-| `name`                      | `string`                                                                  | Yes      | Existing group name (new name for create).                                            |
-| `newName`                   | `string (optional)`                                                       | No       | Required for rename.                                                                  |
-| `nets`                      | `string[] (optional)`                                                     | No       | Net names: members for create, nets to add or remove otherwise.                       |
-| `color`                     | `object` \| `null (optional)`                                             | No       | Display color for create; omitted means no color.                                     |
-| `confirmWrite`              | `'true' (optional)`                                                       | No       | Must be the literal boolean true to allow mode=apply.                                 |
-| `expectedPcbUuid`           | `string (optional)`                                                       | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`                                                       | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                                                                      | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                                                  | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                      |
+| `action`                    | `'create'` \| `'delete'` \| `'rename'` \| `'add_nets'` \| `'remove_nets'` | Yes      |                                                                                                                                                        |
+| `name`                      | `string`                                                                  | Yes      | Existing group name (new name for create).                                                                                                             |
+| `newName`                   | `string (optional)`                                                       | No       | Required for rename.                                                                                                                                   |
+| `nets`                      | `string[] (optional)`                                                     | No       | Net names: members for create, nets to add or remove otherwise.                                                                                        |
+| `color`                     | `object` \| `null (optional)`                                             | No       | Display color for create; omitted means no color.                                                                                                      |
+| `confirmWrite`              | `'true' (optional)`                                                       | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`                                                       | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                                       | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                                       | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                                      | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4184,6 +4361,7 @@ Returns a JSON object matching the schema:
   plan: object[];
   preflight: object;
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4201,22 +4379,24 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                                           | Required | Description                                                                           |
-| --------------------------- | ------------------------------------------------------------------------------ | -------- | ------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                                       | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
-| `action`                    | `'lock'` \| `'unlock'` \| `'modify'` \| `'remove_custom'` \| `'set_net_color'` | Yes      |                                                                                       |
-| `layers`                    | `number[] (optional)`                                                          | No       | lock/unlock: EPCB_LayerId values to change.                                           |
-| `layer`                     | `number (optional)`                                                            | No       | modify/remove_custom: one EPCB_LayerId (custom 71-100).                               |
-| `name`                      | `string (optional)`                                                            | No       | modify: inner or custom layers.                                                       |
-| `color`                     | `string (optional)`                                                            | No       | modify: RGB hex like #FF6600.                                                         |
-| `transparency`              | `number (optional)`                                                            | No       | modify: percent 0-100.                                                                |
-| `type`                      | `'SIGNAL'` \| `'PLANE' (optional)`                                             | No       | modify: inner layers only.                                                            |
-| `net`                       | `string (optional)`                                                            | No       | set_net_color: net name.                                                              |
-| `netColor`                  | `object` \| `null (optional)`                                                  | No       | set_net_color: RGBA color, or null to clear the net color.                            |
-| `acknowledgeLayerLoss`      | `'true' (optional)`                                                            | No       | remove_custom apply: primitives on the removed layer may be lost.                     |
-| `confirmWrite`              | `'true' (optional)`                                                            | No       | Must be the literal boolean true to allow mode=apply.                                 |
-| `expectedPcbUuid`           | `string (optional)`                                                            | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`                                                            | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                                                                           | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------------------------------------------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                                                       | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                      |
+| `action`                    | `'lock'` \| `'unlock'` \| `'modify'` \| `'remove_custom'` \| `'set_net_color'` | Yes      |                                                                                                                                                        |
+| `layers`                    | `number[] (optional)`                                                          | No       | lock/unlock: EPCB_LayerId values to change.                                                                                                            |
+| `layer`                     | `number (optional)`                                                            | No       | modify/remove_custom: one EPCB_LayerId (custom 71-100).                                                                                                |
+| `name`                      | `string (optional)`                                                            | No       | modify: inner or custom layers.                                                                                                                        |
+| `color`                     | `string (optional)`                                                            | No       | modify: RGB hex like #FF6600.                                                                                                                          |
+| `transparency`              | `number (optional)`                                                            | No       | modify: percent 0-100.                                                                                                                                 |
+| `type`                      | `'SIGNAL'` \| `'PLANE' (optional)`                                             | No       | modify: inner layers only.                                                                                                                             |
+| `net`                       | `string (optional)`                                                            | No       | set_net_color: net name.                                                                                                                               |
+| `netColor`                  | `object` \| `null (optional)`                                                  | No       | set_net_color: RGBA color, or null to clear the net color.                                                                                             |
+| `acknowledgeLayerLoss`      | `'true' (optional)`                                                            | No       | remove_custom apply: primitives on the removed layer may be lost.                                                                                      |
+| `confirmWrite`              | `'true' (optional)`                                                            | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`                                                            | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                                            | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                                            | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                                           | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4237,6 +4417,7 @@ Returns a JSON object matching the schema:
   target: object (optional);
   warnings: string[];
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4255,17 +4436,19 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                                      | Required | Description                                                                           |
-| --------------------------- | ------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                                  | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
-| `action`                    | `'create'` \| `'delete'` \| `'rename'` \| `'add_nets'` \| `'remove_nets'` | Yes      |                                                                                       |
-| `name`                      | `string`                                                                  | Yes      | Existing group name (new name for create).                                            |
-| `newName`                   | `string (optional)`                                                       | No       | Required for rename.                                                                  |
-| `nets`                      | `string[] (optional)`                                                     | No       | Net names: members for create, nets to add or remove otherwise.                       |
-| `color`                     | `object` \| `null (optional)`                                             | No       | Display color for create; omitted means no color.                                     |
-| `confirmWrite`              | `'true' (optional)`                                                       | No       | Must be the literal boolean true to allow mode=apply.                                 |
-| `expectedPcbUuid`           | `string (optional)`                                                       | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`                                                       | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                                                                      | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                                                  | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                      |
+| `action`                    | `'create'` \| `'delete'` \| `'rename'` \| `'add_nets'` \| `'remove_nets'` | Yes      |                                                                                                                                                        |
+| `name`                      | `string`                                                                  | Yes      | Existing group name (new name for create).                                                                                                             |
+| `newName`                   | `string (optional)`                                                       | No       | Required for rename.                                                                                                                                   |
+| `nets`                      | `string[] (optional)`                                                     | No       | Net names: members for create, nets to add or remove otherwise.                                                                                        |
+| `color`                     | `object` \| `null (optional)`                                             | No       | Display color for create; omitted means no color.                                                                                                      |
+| `confirmWrite`              | `'true' (optional)`                                                       | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`                                                       | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                                       | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                                       | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                                      | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4283,6 +4466,7 @@ Returns a JSON object matching the schema:
   plan: object[];
   preflight: object;
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4300,16 +4484,18 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                                        | Required | Description                                                                           |
-| --------------------------- | --------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                                    | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
-| `action`                    | `'create'` \| `'delete'` \| `'rename'` \| `'add_pairs'` \| `'remove_pairs'` | Yes      |                                                                                       |
-| `name`                      | `string`                                                                    | Yes      | Existing group name (new name for create).                                            |
-| `newName`                   | `string (optional)`                                                         | No       | Required for rename.                                                                  |
-| `pairs`                     | `any[] (optional)`                                                          | No       | Pad pairs: free pad primitive ids or designator:padNumber, e.g. R1:1.                 |
-| `confirmWrite`              | `'true' (optional)`                                                         | No       | Must be the literal boolean true to allow mode=apply.                                 |
-| `expectedPcbUuid`           | `string (optional)`                                                         | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`                                                         | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                                                                        | Required | Description                                                                                                                                            |
+| --------------------------- | --------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                                                    | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                      |
+| `action`                    | `'create'` \| `'delete'` \| `'rename'` \| `'add_pairs'` \| `'remove_pairs'` | Yes      |                                                                                                                                                        |
+| `name`                      | `string`                                                                    | Yes      | Existing group name (new name for create).                                                                                                             |
+| `newName`                   | `string (optional)`                                                         | No       | Required for rename.                                                                                                                                   |
+| `pairs`                     | `any[] (optional)`                                                          | No       | Pad pairs: free pad primitive ids or designator:padNumber, e.g. R1:1.                                                                                  |
+| `confirmWrite`              | `'true' (optional)`                                                         | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`                                                         | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                                         | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                                         | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                                        | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4333,6 +4519,7 @@ Returns a JSON object matching the schema:
   backup: object (optional);
   warnings: string[];
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4351,17 +4538,19 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                             | Required | Description                                                                           |
-| --------------------------- | -------------------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `primitiveId`               | `string`                         | Yes      |                                                                                       |
-| `mode`                      | `'preview'` \| `'apply'`         | Yes      |                                                                                       |
-| `side`                      | `'top'` \| `'bottom' (optional)` | No       |                                                                                       |
-| `xMil`                      | `number (optional)`              | No       | Absolute native PCB X coordinate in mils.                                             |
-| `yMil`                      | `number (optional)`              | No       | Absolute native PCB Y coordinate in mils.                                             |
-| `rotationDeg`               | `number (optional)`              | No       | Component rotation in degrees; normalized modulo 360.                                 |
-| `confirmWrite`              | `'true' (optional)`              | No       |                                                                                       |
-| `expectedPcbUuid`           | `string (optional)`              | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`              | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                             | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `primitiveId`               | `string`                         | Yes      |                                                                                                                                                        |
+| `mode`                      | `'preview'` \| `'apply'`         | Yes      |                                                                                                                                                        |
+| `side`                      | `'top'` \| `'bottom' (optional)` | No       |                                                                                                                                                        |
+| `xMil`                      | `number (optional)`              | No       | Absolute native PCB X coordinate in mils.                                                                                                              |
+| `yMil`                      | `number (optional)`              | No       | Absolute native PCB Y coordinate in mils.                                                                                                              |
+| `rotationDeg`               | `number (optional)`              | No       | Component rotation in degrees; normalized modulo 360.                                                                                                  |
+| `confirmWrite`              | `'true' (optional)`              | No       |                                                                                                                                                        |
+| `expectedPcbUuid`           | `string (optional)`              | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`              | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`              | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`             | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4385,6 +4574,7 @@ Returns a JSON object matching the schema:
   rolled_back: boolean (optional);
   error: string (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4398,13 +4588,15 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                                                                                             | Required | Description                                                                           |
-| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                                                                                         | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
-| `primitive`                 | `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` | Yes      | Primitive kind, id and the typed properties to change (mil, degrees).                 |
-| `confirmWrite`              | `'true' (optional)`                                                                                                              | No       | Must be the literal boolean true to allow mode=apply.                                 |
-| `expectedPcbUuid`           | `string (optional)`                                                                                                              | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`                                                                                                              | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                                                                                                                             | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                                                                                                         | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                      |
+| `primitive`                 | `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` | Yes      | Primitive kind, id and the typed properties to change (mil, degrees).                                                                                  |
+| `confirmWrite`              | `'true' (optional)`                                                                                                              | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`                                                                                                              | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                                                                                              | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                                                                                              | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                                                                                             | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4428,6 +4620,7 @@ Returns a JSON object matching the schema:
   backup: object (optional);
   warnings: string[];
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4446,15 +4639,17 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                     | Required | Description                                                                                 |
-| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.           |
-| `action`                    | `'create'` \| `'modify'` | Yes      | create builds a new panel; modify changes an existing panel render primitive.               |
-| `renderPrimitiveId`         | `string (optional)`      | No       | modify only: the renderPrimitiveId a create returned.                                       |
-| `params`                    | `object`                 | Yes      | IPCB_PanelizeParam fields; omitted ones keep the native default (create) or value (modify). |
-| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true to allow mode=apply.                                       |
-| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.          |
-| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.       |
+| Parameter                   | Type                     | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                      |
+| `action`                    | `'create'` \| `'modify'` | Yes      | create builds a new panel; modify changes an existing panel render primitive.                                                                          |
+| `renderPrimitiveId`         | `string (optional)`      | No       | modify only: the renderPrimitiveId a create returned.                                                                                                  |
+| `params`                    | `object`                 | Yes      | IPCB_PanelizeParam fields; omitted ones keep the native default (create) or value (modify).                                                            |
+| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`      | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`     | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4483,6 +4678,7 @@ Returns a JSON object matching the schema:
   commandGroup: object (optional);
   warnings: string[];
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4501,13 +4697,15 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                     | Required | Description                                                                           |
-| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'` | Yes      |                                                                                       |
-| `placements`                | `object[]`               | Yes      |                                                                                       |
-| `confirmWrite`              | `'true' (optional)`      | No       |                                                                                       |
-| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                     | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'` | Yes      |                                                                                                                                                        |
+| `placements`                | `object[]`               | Yes      |                                                                                                                                                        |
+| `confirmWrite`              | `'true' (optional)`      | No       |                                                                                                                                                        |
+| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`      | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`     | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4527,6 +4725,7 @@ Returns a JSON object matching the schema:
   results: object[];
   error: string (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4540,18 +4739,20 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                     | Required | Description                                                                           |
-| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview resolves the CBB and reads state only; apply writes and needs confirmWrite.   |
-| `cbbUuid`                   | `string`                 | Yes      | CBB (reuse module) UUID, e.g. from easyeda_library_search kind cbb.                   |
-| `libraryUuid`               | `string`                 | Yes      | Library holding the CBB.                                                              |
-| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true to allow mode=apply.                                 |
-| `expectedProjectUuid`       | `string (optional)`      | No       | Optional owning project UUID checked together with the pinned document.               |
-| `innerUuid`                 | `string (optional)`      | No       | Optional CBB PCB UUID; resolved from LIB_Cbb.get when omitted.                        |
-| `x`                         | `number`                 | Yes      | X in mil.                                                                             |
-| `y`                         | `number`                 | Yes      | Y in mil.                                                                             |
-| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB; refused if another PCB is focused.                              |
-| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                     | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview resolves the CBB and reads state only; apply writes and needs confirmWrite.                                                                    |
+| `cbbUuid`                   | `string`                 | Yes      | CBB (reuse module) UUID, e.g. from easyeda_library_search kind cbb.                                                                                    |
+| `libraryUuid`               | `string`                 | Yes      | Library holding the CBB.                                                                                                                               |
+| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedProjectUuid`       | `string (optional)`      | No       | Optional owning project UUID checked together with the pinned document.                                                                                |
+| `innerUuid`                 | `string (optional)`      | No       | Optional CBB PCB UUID; resolved from LIB_Cbb.get when omitted.                                                                                         |
+| `x`                         | `number`                 | Yes      | X in mil.                                                                                                                                              |
+| `y`                         | `number`                 | Yes      | Y in mil.                                                                                                                                              |
+| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB; refused if another PCB is focused.                                                                                               |
+| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`      | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`     | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4579,6 +4780,7 @@ Returns a JSON object matching the schema:
   sourceError: object (optional);
   warnings: string[];
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4602,19 +4804,21 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                          | Required | Description                                                                            |
-| --------------------------- | ------------------------------------------------------------- | -------- | -------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                      | Yes      | preview returns the native plan without any bridge write; apply writes and reads back. |
-| `component`                 | `object (optional)`                                           | No       | Library item to place: libraryUuid plus the device or footprint uuid.                  |
-| `footprint`                 | `string (optional)`                                           | No       | Legacy v2 field; always rejected. Use component instead.                               |
-| `layer`                     | `'1'` \| `'2'`                                                | Yes      | Component side: TOP=1, BOTTOM=2.                                                       |
-| `x`                         | `number`                                                      | Yes      | Placement X in native PCB mil (1 mil = 0.0254 mm).                                     |
-| `y`                         | `number`                                                      | Yes      | Placement Y in native PCB mil (1 mil = 0.0254 mm).                                     |
-| `rotation`                  | `number`                                                      | Yes      | Rotation in degrees.                                                                   |
-| `confirmWrite`              | `'true' (optional)`                                           | No       | Must be the literal boolean true when mode is apply.                                   |
-| `writeMode`                 | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |                                                                                        |
-| `expectedPcbUuid`           | `string (optional)`                                           | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.     |
-| `expectedSchematicPageUuid` | `string (optional)`                                           | No       | Expected focused schematic page UUID; reject a different focused page before a write.  |
+| Parameter                   | Type                                                          | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                                      | Yes      | preview returns the native plan without any bridge write; apply writes and reads back.                                                                 |
+| `component`                 | `object (optional)`                                           | No       | Library item to place: libraryUuid plus the device or footprint uuid.                                                                                  |
+| `footprint`                 | `string (optional)`                                           | No       | Legacy v2 field; always rejected. Use component instead.                                                                                               |
+| `layer`                     | `'1'` \| `'2'`                                                | Yes      | Component side: TOP=1, BOTTOM=2.                                                                                                                       |
+| `x`                         | `number`                                                      | Yes      | Placement X in native PCB mil (1 mil = 0.0254 mm).                                                                                                     |
+| `y`                         | `number`                                                      | Yes      | Placement Y in native PCB mil (1 mil = 0.0254 mm).                                                                                                     |
+| `rotation`                  | `number`                                                      | Yes      | Rotation in degrees.                                                                                                                                   |
+| `confirmWrite`              | `'true' (optional)`                                           | No       | Must be the literal boolean true when mode is apply.                                                                                                   |
+| `writeMode`                 | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |                                                                                                                                                        |
+| `expectedPcbUuid`           | `string (optional)`                                           | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                           | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                           | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                          | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4637,6 +4841,7 @@ Returns a JSON object matching the schema:
   error: string (optional);
   remediation: string (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4650,21 +4855,23 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                     | Required | Description                                                                           |
-| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------- |
-| `projectId`                 | `string (optional)`      | No       |                                                                                       |
-| `mode`                      | `'preview'` \| `'apply'` | Yes      |                                                                                       |
-| `board`                     | `object`                 | Yes      |                                                                                       |
-| `anchor`                    | `object`                 | Yes      |                                                                                       |
-| `columns`                   | `number (optional)`      | No       |                                                                                       |
-| `spacingMm`                 | `number (optional)`      | No       |                                                                                       |
-| `layer`                     | `'1'` \| `'2'`           | Yes      |                                                                                       |
-| `minSpacingMm`              | `number (optional)`      | No       |                                                                                       |
-| `components`                | `object[]`               | Yes      |                                                                                       |
-| `keepouts`                  | `object[] (optional)`    | No       |                                                                                       |
-| `confirmWrite`              | `boolean (optional)`     | No       |                                                                                       |
-| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                     | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`                 | `string (optional)`      | No       |                                                                                                                                                        |
+| `mode`                      | `'preview'` \| `'apply'` | Yes      |                                                                                                                                                        |
+| `board`                     | `object`                 | Yes      |                                                                                                                                                        |
+| `anchor`                    | `object`                 | Yes      |                                                                                                                                                        |
+| `columns`                   | `number (optional)`      | No       |                                                                                                                                                        |
+| `spacingMm`                 | `number (optional)`      | No       |                                                                                                                                                        |
+| `layer`                     | `'1'` \| `'2'`           | Yes      |                                                                                                                                                        |
+| `minSpacingMm`              | `number (optional)`      | No       |                                                                                                                                                        |
+| `components`                | `object[]`               | Yes      |                                                                                                                                                        |
+| `keepouts`                  | `object[] (optional)`    | No       |                                                                                                                                                        |
+| `confirmWrite`              | `boolean (optional)`     | No       |                                                                                                                                                        |
+| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`      | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`     | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4687,6 +4894,7 @@ Returns a JSON object matching the schema:
   summary: string;
   error: string (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4700,12 +4908,14 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter         | Type      | Required | Description                                                                     |
-| ----------------- | --------- | -------- | ------------------------------------------------------------------------------- |
-| `projectId`       | `string`  | Yes      | EasyEDA project UUID of the focused PCB.                                        |
-| `expectedPcbUuid` | `string`  | Yes      | Focused PCB document UUID; every read is refused on any other focused document. |
-| `includeRatlines` | `boolean` | Yes      | Also read the native ratlines (unrouted connections) with their lengths.        |
-| `maxComponents`   | `number`  | Yes      | Refuse boards with more components instead of returning a partial context.      |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      | EasyEDA project UUID of the focused PCB.                                                                                                               |
+| `expectedPcbUuid`    | `string`             | Yes      | Focused PCB document UUID; every read is refused on any other focused document.                                                                        |
+| `includeRatlines`    | `boolean`            | Yes      | Also read the native ratlines (unrouted connections) with their lengths.                                                                               |
+| `maxComponents`      | `number`             | Yes      | Refuse boards with more components instead of returning a partial context.                                                                             |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4726,6 +4936,8 @@ Returns a JSON object matching the schema:
   nets: object[] (optional);
   ratlines: object (optional);
   summary: object (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4739,11 +4951,13 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type     | Required | Description                         |
-| ----------- | -------- | -------- | ----------------------------------- |
-| `projectId` | `string` | Yes      | Exact focused EasyEDA project UUID. |
-| `limit`     | `number` | Yes      |                                     |
-| `offset`    | `number` | Yes      |                                     |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      | Exact focused EasyEDA project UUID.                                                                                                                    |
+| `limit`              | `number`             | Yes      |                                                                                                                                                        |
+| `offset`             | `number`             | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4756,6 +4970,8 @@ Returns a JSON object matching the schema:
   total: number;
   not_available: boolean (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4807,12 +5023,14 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter             | Type                             | Required | Description |
-| --------------------- | -------------------------------- | -------- | ----------- |
-| `projectId`           | `string`                         | Yes      |             |
-| `boardData`           | `object (optional)`              | No       |             |
-| `gateMode`            | `'warn'` \| `'block'` \| `'off'` | Yes      |             |
-| `manufacturerProfile` | `object (optional)`              | No       |             |
+| Parameter             | Type                             | Required | Description                                                                                                                                            |
+| --------------------- | -------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`           | `string`                         | Yes      |                                                                                                                                                        |
+| `boardData`           | `object (optional)`              | No       |                                                                                                                                                        |
+| `gateMode`            | `'warn'` \| `'block'` \| `'off'` | Yes      |                                                                                                                                                        |
+| `manufacturerProfile` | `object (optional)`              | No       |                                                                                                                                                        |
+| `targetDocumentUuid`  | `string (optional)`              | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`        | `boolean (optional)`             | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4834,6 +5052,8 @@ Returns a JSON object matching the schema:
   manufacturing_profile_review: object (optional);
   manufacturing_approval: 'false' (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4856,6 +5076,8 @@ Returns a JSON object matching the schema:
 | `confirmWrite`              | `'true'`                                         | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                                                                                                                                                                                        |
 | `expectedPcbUuid`           | `string (optional)`                              | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                                                                                                                                                                                   |
 | `expectedSchematicPageUuid` | `string (optional)`                              | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                                                                                                                                                                                |
+| `targetDocumentUuid`        | `string (optional)`                              | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated.                                                                                                                                                               |
+| `restoreFocus`              | `boolean (optional)`                             | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                                                                                                                                                                                           |
 
 ### Output Format
 
@@ -4876,6 +5098,7 @@ Returns a JSON object matching the schema:
   fallbackReason: string (optional);
   classRebuild: object (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4889,11 +5112,13 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type     | Required | Description                         |
-| ----------- | -------- | -------- | ----------------------------------- |
-| `projectId` | `string` | Yes      | Exact focused EasyEDA project UUID. |
-| `limit`     | `number` | Yes      |                                     |
-| `offset`    | `number` | Yes      |                                     |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      | Exact focused EasyEDA project UUID.                                                                                                                    |
+| `limit`              | `number`             | Yes      |                                                                                                                                                        |
+| `offset`             | `number`             | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -4906,6 +5131,8 @@ Returns a JSON object matching the schema:
   total: number;
   not_available: boolean (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4935,6 +5162,8 @@ Returns a JSON object matching the schema:
 | `nativeViaPourAnnulus`     | `object (optional)`           | No       | Opt-in single exact via and individual source-linked filled contour with caller-sourced calibration/dimensions; geometric overlap candidate only, no electrical contact.                   |
 | `nativeViaAdjacency`       | `object[] (optional)`         | No       | Opt-in beta native reciprocal via/line observations for at most four exact via IDs and nets; no electrical continuity or span proof.                                                       |
 | `traceCurrent`             | `object (optional)`           | No       | Optional source-bound native net-width check against a caller-declared empirical current reference; never a thermal design pass.                                                           |
+| `targetDocumentUuid`       | `string (optional)`           | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated.                                     |
+| `restoreFocus`             | `boolean (optional)`          | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                                                                 |
 
 ### Output Format
 
@@ -4963,6 +5192,8 @@ Returns a JSON object matching the schema:
   native_pour_annulus_review: object (optional);
   native_via_pour_annulus_review: object (optional);
   engineering_sign_off: 'false';
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -4976,21 +5207,23 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                     | Required | Description                                                                           |
-| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------- |
-| `projectId`                 | `string (optional)`      | No       |                                                                                       |
-| `mode`                      | `'preview'` \| `'apply'` | Yes      |                                                                                       |
-| `board`                     | `object (optional)`      | No       |                                                                                       |
-| `netName`                   | `string`                 | Yes      |                                                                                       |
-| `layer`                     | `number`                 | Yes      |                                                                                       |
-| `widthMm`                   | `number`                 | Yes      |                                                                                       |
-| `waypoints`                 | `object[]`               | Yes      |                                                                                       |
-| `keepouts`                  | `object[] (optional)`    | No       |                                                                                       |
-| `maxLengthMm`               | `number (optional)`      | No       |                                                                                       |
-| `minWidthMm`                | `number (optional)`      | No       |                                                                                       |
-| `confirmWrite`              | `boolean (optional)`     | No       |                                                                                       |
-| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                     | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`                 | `string (optional)`      | No       |                                                                                                                                                        |
+| `mode`                      | `'preview'` \| `'apply'` | Yes      |                                                                                                                                                        |
+| `board`                     | `object (optional)`      | No       |                                                                                                                                                        |
+| `netName`                   | `string`                 | Yes      |                                                                                                                                                        |
+| `layer`                     | `number`                 | Yes      |                                                                                                                                                        |
+| `widthMm`                   | `number`                 | Yes      |                                                                                                                                                        |
+| `waypoints`                 | `object[]`               | Yes      |                                                                                                                                                        |
+| `keepouts`                  | `object[] (optional)`    | No       |                                                                                                                                                        |
+| `maxLengthMm`               | `number (optional)`      | No       |                                                                                                                                                        |
+| `minWidthMm`                | `number (optional)`      | No       |                                                                                                                                                        |
+| `confirmWrite`              | `boolean (optional)`     | No       |                                                                                                                                                        |
+| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`      | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`     | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -5014,6 +5247,7 @@ Returns a JSON object matching the schema:
   summary: string;
   error: string (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -5027,17 +5261,19 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                | Required | Description                                                                           |
-| --------------------------- | ------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `projectId`                 | `string`            | Yes      | EasyEDA project UUID of the focused PCB (not its display name).                       |
-| `expectedPcbUuid`           | `string`            | Yes      | Focused PCB document UUID; the write is refused on any other focused document.        |
-| `widthMm`                   | `number`            | Yes      |                                                                                       |
-| `heightMm`                  | `number`            | Yes      |                                                                                       |
-| `xMm`                       | `number`            | Yes      | X of the first corner, in mm, in EasyEDA native PCB axes.                             |
-| `yMm`                       | `number`            | Yes      | Y of the first corner, in mm, in EasyEDA native PCB axes.                             |
-| `lineWidthMm`               | `number`            | Yes      |                                                                                       |
-| `confirmWrite`              | `'true'`            | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`                 | `string`             | Yes      | EasyEDA project UUID of the focused PCB (not its display name).                                                                                        |
+| `expectedPcbUuid`           | `string`             | Yes      | Focused PCB document UUID; the write is refused on any other focused document.                                                                         |
+| `widthMm`                   | `number`             | Yes      |                                                                                                                                                        |
+| `heightMm`                  | `number`             | Yes      |                                                                                                                                                        |
+| `xMm`                       | `number`             | Yes      | X of the first corner, in mm, in EasyEDA native PCB axes.                                                                                              |
+| `yMm`                       | `number`             | Yes      | Y of the first corner, in mm, in EasyEDA native PCB axes.                                                                                              |
+| `lineWidthMm`               | `number`             | Yes      |                                                                                                                                                        |
+| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -5056,6 +5292,7 @@ Returns a JSON object matching the schema:
   leftoverPrimitiveIds: string[] (optional);
   error: string (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -5069,14 +5306,16 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                     | Required | Description                                                                           |
-| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
-| `layerCount`                | `number`                 | Yes      | Target copper layer count: an even number from 2 to 32.                               |
-| `allowReduction`            | `boolean`                | Yes      | Must be true to lower the count; reducing can discard inner copper layers.            |
-| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true to allow mode=apply.                                 |
-| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                     | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                      |
+| `layerCount`                | `number`                 | Yes      | Target copper layer count: an even number from 2 to 32.                                                                                                |
+| `allowReduction`            | `boolean`                | Yes      | Must be true to lower the count; reducing can discard inner copper layers.                                                                             |
+| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`      | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`     | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -5094,6 +5333,7 @@ Returns a JSON object matching the schema:
   plan: object[];
   preflight: object;
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -5111,18 +5351,20 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                                             | Required | Description                                                                           |
-| --------------------------- | -------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                                         | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
-| `action`                    | `'overwrite_current'` \| `'save'` \| `'rename'` \| `'delete'` \| `'set_default'` | Yes      |                                                                                       |
-| `configuration`             | `object (optional)`                                                              | No       | overwrite_current/save: a physical stacking configuration (name, list, layerCount).   |
-| `configurationName`         | `string (optional)`                                                              | No       | save: name to store under; rename/delete/set_default: existing configuration.         |
-| `newName`                   | `string (optional)`                                                              | No       | rename: new name.                                                                     |
-| `physicalProps`             | `object (optional)`                                                              | No       | Substrate the configuration belongs to; native default is the current PCB.            |
-| `allowOverwrite`            | `boolean`                                                                        | Yes      | save: replace a same-name configuration (needs physicalProps).                        |
-| `confirmWrite`              | `'true' (optional)`                                                              | No       | Must be the literal boolean true to allow mode=apply.                                 |
-| `expectedPcbUuid`           | `string (optional)`                                                              | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`                                                              | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                                                                             | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                                                         | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                      |
+| `action`                    | `'overwrite_current'` \| `'save'` \| `'rename'` \| `'delete'` \| `'set_default'` | Yes      |                                                                                                                                                        |
+| `configuration`             | `object (optional)`                                                              | No       | overwrite_current/save: a physical stacking configuration (name, list, layerCount).                                                                    |
+| `configurationName`         | `string (optional)`                                                              | No       | save: name to store under; rename/delete/set_default: existing configuration.                                                                          |
+| `newName`                   | `string (optional)`                                                              | No       | rename: new name.                                                                                                                                      |
+| `physicalProps`             | `object (optional)`                                                              | No       | Substrate the configuration belongs to; native default is the current PCB.                                                                             |
+| `allowOverwrite`            | `boolean`                                                                        | Yes      | save: replace a same-name configuration (needs physicalProps).                                                                                         |
+| `confirmWrite`              | `'true' (optional)`                                                              | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`                                                              | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                                              | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                                              | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                                             | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -5143,6 +5385,7 @@ Returns a JSON object matching the schema:
   target: object (optional);
   warnings: string[];
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -5161,11 +5404,13 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type     | Required | Description                         |
-| ----------- | -------- | -------- | ----------------------------------- |
-| `projectId` | `string` | Yes      | Exact focused EasyEDA project UUID. |
-| `limit`     | `number` | Yes      |                                     |
-| `offset`    | `number` | Yes      |                                     |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      | Exact focused EasyEDA project UUID.                                                                                                                    |
+| `limit`              | `number`             | Yes      |                                                                                                                                                        |
+| `offset`             | `number`             | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -5178,6 +5423,8 @@ Returns a JSON object matching the schema:
   total: number;
   not_available: boolean (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -5191,11 +5438,13 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type     | Required | Description                         |
-| ----------- | -------- | -------- | ----------------------------------- |
-| `projectId` | `string` | Yes      | Exact focused EasyEDA project UUID. |
-| `limit`     | `number` | Yes      |                                     |
-| `offset`    | `number` | Yes      |                                     |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      | Exact focused EasyEDA project UUID.                                                                                                                    |
+| `limit`              | `number`             | Yes      |                                                                                                                                                        |
+| `offset`             | `number`             | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -5208,6 +5457,8 @@ Returns a JSON object matching the schema:
   total: number;
   not_available: boolean (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -5221,20 +5472,22 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter         | Type                                                                                                                                                                                                                                  | Required | Description                                                           |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | --------------------------------------------------------------------- |
-| `action`          | `'layer_visibility'` \| `'active_layer'` \| `'color_configuration'` \| `'inactive_transparency'` \| `'inactive_display_mode'` \| `'net_highlight'` \| `'net_select'` \| `'open_3d_preview'` \| `'get_3d_camera'` \| `'set_3d_camera'` | Yes      | Which PCB view state to change or read.                               |
-| `layers`          | `number[] (optional)`                                                                                                                                                                                                                 | No       | layer_visibility: EPCB_LayerId values; omit for all layers.           |
-| `visible`         | `boolean (optional)`                                                                                                                                                                                                                  | No       | layer_visibility: show (true) or hide (false).                        |
-| `exclusive`       | `boolean`                                                                                                                                                                                                                             | Yes      | layer_visibility: give every other layer the opposite visibility.     |
-| `layer`           | `number (optional)`                                                                                                                                                                                                                   | No       | active_layer: EPCB_LayerId to make active.                            |
-| `configuration`   | `'easyeda'` \| `'altium_designer'` \| `'pads'` \| `'kicad' (optional)`                                                                                                                                                                | No       | color_configuration: layer colour scheme.                             |
-| `transparency`    | `number (optional)`                                                                                                                                                                                                                   | No       | inactive_transparency: 0-100 percent.                                 |
-| `displayMode`     | `'normal'` \| `'gray'` \| `'hide' (optional)`                                                                                                                                                                                         | No       | inactive_display_mode.                                                |
-| `net`             | `string (optional)`                                                                                                                                                                                                                   | No       | net_highlight / net_select: net name.                                 |
-| `state`           | `'on'` \| `'off'` \| `'clear' (optional)`                                                                                                                                                                                             | No       | net_highlight / net_select: on or off for net, clear for all nets.    |
-| `camera`          | `object (optional)`                                                                                                                                                                                                                   | No       | set_3d_camera: fields to change (partial update).                     |
-| `expectedPcbUuid` | `string (optional)`                                                                                                                                                                                                                   | No       | Expected focused PCB UUID; refuse to act on another focused document. |
+| Parameter            | Type                                                                                                                                                                                                                                  | Required | Description                                                                                                                                            |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `action`             | `'layer_visibility'` \| `'active_layer'` \| `'color_configuration'` \| `'inactive_transparency'` \| `'inactive_display_mode'` \| `'net_highlight'` \| `'net_select'` \| `'open_3d_preview'` \| `'get_3d_camera'` \| `'set_3d_camera'` | Yes      | Which PCB view state to change or read.                                                                                                                |
+| `layers`             | `number[] (optional)`                                                                                                                                                                                                                 | No       | layer_visibility: EPCB_LayerId values; omit for all layers.                                                                                            |
+| `visible`            | `boolean (optional)`                                                                                                                                                                                                                  | No       | layer_visibility: show (true) or hide (false).                                                                                                         |
+| `exclusive`          | `boolean`                                                                                                                                                                                                                             | Yes      | layer_visibility: give every other layer the opposite visibility.                                                                                      |
+| `layer`              | `number (optional)`                                                                                                                                                                                                                   | No       | active_layer: EPCB_LayerId to make active.                                                                                                             |
+| `configuration`      | `'easyeda'` \| `'altium_designer'` \| `'pads'` \| `'kicad' (optional)`                                                                                                                                                                | No       | color_configuration: layer colour scheme.                                                                                                              |
+| `transparency`       | `number (optional)`                                                                                                                                                                                                                   | No       | inactive_transparency: 0-100 percent.                                                                                                                  |
+| `displayMode`        | `'normal'` \| `'gray'` \| `'hide' (optional)`                                                                                                                                                                                         | No       | inactive_display_mode.                                                                                                                                 |
+| `net`                | `string (optional)`                                                                                                                                                                                                                   | No       | net_highlight / net_select: net name.                                                                                                                  |
+| `state`              | `'on'` \| `'off'` \| `'clear' (optional)`                                                                                                                                                                                             | No       | net_highlight / net_select: on or off for net, clear for all nets.                                                                                     |
+| `camera`             | `object (optional)`                                                                                                                                                                                                                   | No       | set_3d_camera: fields to change (partial update).                                                                                                      |
+| `expectedPcbUuid`    | `string (optional)`                                                                                                                                                                                                                   | No       | Expected focused PCB UUID; refuse to act on another focused document.                                                                                  |
+| `targetDocumentUuid` | `string (optional)`                                                                                                                                                                                                                   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`                                                                                                                                                                                                                  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -5254,6 +5507,8 @@ Returns a JSON object matching the schema:
   preflight: object;
   pcbUuid: string (optional);
   result: any (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -5267,11 +5522,13 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type                | Required | Description                                                                                                                                                                                                                                                                                                                                                                         |
-| ----------- | ------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `netName`   | `string`            | Yes      |                                                                                                                                                                                                                                                                                                                                                                                     |
-| `layer`     | `'1'` \| `'2'`      | Yes      |                                                                                                                                                                                                                                                                                                                                                                                     |
-| `rectangle` | `object (optional)` | No       | Optional native R rectangle: x is the left X anchor, y is the top Y anchor, width is positive and extends to x + width, height is positive and extends DOWN to y - height (native negative-Y). Native coordinates, not millimetres; the rectangle must stay within the +/-1,000,000 native coordinate limits. An intersection is a read-only diagnostic, never permission to write. |
+| Parameter            | Type                 | Required | Description                                                                                                                                                                                                                                                                                                                                                                         |
+| -------------------- | -------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `netName`            | `string`             | Yes      |                                                                                                                                                                                                                                                                                                                                                                                     |
+| `layer`              | `'1'` \| `'2'`       | Yes      |                                                                                                                                                                                                                                                                                                                                                                                     |
+| `rectangle`          | `object (optional)`  | No       | Optional native R rectangle: x is the left X anchor, y is the top Y anchor, width is positive and extends to x + width, height is positive and extends DOWN to y - height (native negative-Y). Native coordinates, not millimetres; the rectangle must stay within the +/-1,000,000 native coordinate limits. An intersection is a read-only diagnostic, never permission to write. |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated.                                                                                                                                                                                                                              |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                                                                                                                                                                                                                                                          |
 
 ### Output Format
 
@@ -5290,6 +5547,8 @@ Returns a JSON object matching the schema:
   blockers: string[];
   not_available: boolean (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -5307,15 +5566,17 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter           | Type                                  | Required | Description                                                                                       |
-| ------------------- | ------------------------------------- | -------- | ------------------------------------------------------------------------------------------------- |
-| `projectId`         | `string`                              | Yes      |                                                                                                   |
-| `policy`            | `'circuit'` \| `'diagnostic-fixture'` | Yes      |                                                                                                   |
-| `useNativeChecks`   | `boolean`                             | Yes      |                                                                                                   |
-| `manualDrcMessages` | `string[] (optional)`                 | No       | Optional user-copied EasyEDA DRC log lines for classification when native details are unavailable |
-| `manualErcMessages` | `string[] (optional)`                 | No       | Optional user-copied EasyEDA ERC log lines for classification when native details are unavailable |
-| `drc`               | `object (optional)`                   | No       | Optional explicit DRC result override for tests or log ingestion                                  |
-| `erc`               | `object (optional)`                   | No       | Optional explicit ERC result override for tests or log ingestion                                  |
+| Parameter            | Type                                  | Required | Description                                                                                                                                            |
+| -------------------- | ------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                              | Yes      |                                                                                                                                                        |
+| `policy`             | `'circuit'` \| `'diagnostic-fixture'` | Yes      |                                                                                                                                                        |
+| `useNativeChecks`    | `boolean`                             | Yes      |                                                                                                                                                        |
+| `manualDrcMessages`  | `string[] (optional)`                 | No       | Optional user-copied EasyEDA DRC log lines for classification when native details are unavailable                                                      |
+| `manualErcMessages`  | `string[] (optional)`                 | No       | Optional user-copied EasyEDA ERC log lines for classification when native details are unavailable                                                      |
+| `drc`                | `object (optional)`                   | No       | Optional explicit DRC result override for tests or log ingestion                                                                                       |
+| `erc`                | `object (optional)`                   | No       | Optional explicit ERC result override for tests or log ingestion                                                                                       |
+| `targetDocumentUuid` | `string (optional)`                   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`                  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -5335,6 +5596,8 @@ Returns a JSON object matching the schema:
   issues: object[];
   summary: string;
   detail_source: 'native' | 'manual' | 'override' | 'mixed' (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -5871,6 +6134,39 @@ Returns a JSON object matching the schema:
 
 ---
 
+## `easyeda_read_across_documents`
+
+**Profile:** `full` | **Risk Level:** `low`
+
+> Run one read-only schematic or PCB tool on several documents of the open project (listed UUIDs or all pages or PCBs, max 20). Each document is focused in turn, then the original tab is re-activated once; opened tabs stay open. Refuses write tools.
+
+### Input Parameters
+
+| Parameter   | Type                                               | Required | Description                                                                  |
+| ----------- | -------------------------------------------------- | -------- | ---------------------------------------------------------------------------- |
+| `toolName`  | `string`                                           | Yes      | Registered read-only schematic or PCB tool to run on each document.          |
+| `arguments` | `Record<string, any>`                              | Yes      | Arguments for that tool, without targetDocumentUuid or expected UUIDs.       |
+| `documents` | `string[] (optional)`                              | No       | Schematic page or PCB UUIDs of the open project (max 20). Use this or scope. |
+| `scope`     | `'all_schematic_pages'` \| `'all_pcbs' (optional)` | No       | Every schematic page or every PCB of the open project (first 20).            |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  toolName: string;
+  status: 'completed' | 'stopped';
+  stoppedReason: string (optional);
+  totalDocuments: number;
+  truncated: boolean;
+  documents: object[];
+  focusRestore: object;
+}
+```
+
+---
+
 ## `easyeda_rule_check_summary`
 
 **Profile:** `core` | **Risk Level:** `low`
@@ -5931,17 +6227,19 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                          | Required | Description                                                                        |
-| --------------------------- | ------------------------------------------------------------- | -------- | ---------------------------------------------------------------------------------- |
-| `busName`                   | `string`                                                      | Yes      | Bus name, for example DATA[0..7].                                                  |
-| `points`                    | `object[]`                                                    | Yes      | Connected polyline vertices; each segment must be horizontal or vertical.          |
-| `color`                     | `string (optional)`                                           | No       | Hex color such as #FF0000. Omit for the default.                                   |
-| `lineWidth`                 | `number (optional)`                                           | No       |                                                                                    |
-| `expectedSchematicPageUuid` | `string (optional)`                                           | No       | Expected focused schematic page UUID; the write is refused on any other page.      |
-| `mode`                      | `'preview'` \| `'apply'`                                      | Yes      | preview makes no bridge call; apply writes and requires confirmWrite=true.         |
-| `confirmWrite`              | `boolean (optional)`                                          | No       | Must be true for mode=apply.                                                       |
-| `writeMode`                 | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |                                                                                    |
-| `expectedPcbUuid`           | `string (optional)`                                           | No       | Expected focused PCB document UUID; reject a different focused PCB before a write. |
+| Parameter                   | Type                                                          | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `busName`                   | `string`                                                      | Yes      | Bus name, for example DATA[0..7].                                                                                                                      |
+| `points`                    | `object[]`                                                    | Yes      | Connected polyline vertices; each segment must be horizontal or vertical.                                                                              |
+| `color`                     | `string (optional)`                                           | No       | Hex color such as #FF0000. Omit for the default.                                                                                                       |
+| `lineWidth`                 | `number (optional)`                                           | No       |                                                                                                                                                        |
+| `expectedSchematicPageUuid` | `string (optional)`                                           | No       | Expected focused schematic page UUID; the write is refused on any other page.                                                                          |
+| `mode`                      | `'preview'` \| `'apply'`                                      | Yes      | preview makes no bridge call; apply writes and requires confirmWrite=true.                                                                             |
+| `confirmWrite`              | `boolean (optional)`                                          | No       | Must be true for mode=apply.                                                                                                                           |
+| `writeMode`                 | `'plan'` \| `'preview'` \| `'apply'` \| `'verify' (optional)` | No       |                                                                                                                                                        |
+| `expectedPcbUuid`           | `string (optional)`                                           | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `targetDocumentUuid`        | `string (optional)`                                           | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                          | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -5963,6 +6261,7 @@ Returns a JSON object matching the schema:
   primitiveId: string (optional);
   hint: string (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -5976,19 +6275,21 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                | Required | Description                                                                           |
-| --------------------------- | ------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `centerX`                   | `number`            | Yes      |                                                                                       |
-| `centerY`                   | `number`            | Yes      |                                                                                       |
-| `radius`                    | `number`            | Yes      |                                                                                       |
-| `color`                     | `string (optional)` | No       |                                                                                       |
-| `fillColor`                 | `string (optional)` | No       | Fill color, hex string, or "none" for unfilled                                        |
-| `lineWidth`                 | `number (optional)` | No       |                                                                                       |
-| `lineType`                  | `number (optional)` | No       |                                                                                       |
-| `fillStyle`                 | `string (optional)` | No       |                                                                                       |
-| `confirmWrite`              | `'true'`            | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `centerX`                   | `number`             | Yes      |                                                                                                                                                        |
+| `centerY`                   | `number`             | Yes      |                                                                                                                                                        |
+| `radius`                    | `number`             | Yes      |                                                                                                                                                        |
+| `color`                     | `string (optional)`  | No       |                                                                                                                                                        |
+| `fillColor`                 | `string (optional)`  | No       | Fill color, hex string, or "none" for unfilled                                                                                                         |
+| `lineWidth`                 | `number (optional)`  | No       |                                                                                                                                                        |
+| `lineType`                  | `number (optional)`  | No       |                                                                                                                                                        |
+| `fillStyle`                 | `string (optional)`  | No       |                                                                                                                                                        |
+| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6000,6 +6301,7 @@ Returns a JSON object matching the schema:
   circle: any(optional);
   error: string(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -6013,32 +6315,34 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                                       | Required | Description                                                                           |
-| --------------------------- | -------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                                   | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.     |
-| `kind`                      | `'off_page'` \| `'short_circuit_flag'` \| `'generic_port'`                 | Yes      |                                                                                       |
-| `x`                         | `number`                                                                   | Yes      | Schematic X (native units, passed through unconverted).                               |
-| `y`                         | `number`                                                                   | Yes      | Schematic Y (native units, passed through unconverted).                               |
-| `rotation`                  | `'0'` \| `'90'` \| `'180'` \| `'270' (optional)`                           | No       | Rotation in degrees; native default when omitted.                                     |
-| `mirror`                    | `boolean (optional)`                                                       | No       | off_page / short_circuit_flag only.                                                   |
-| `direction`                 | `'IN'` \| `'OUT'` \| `'BI' (optional)`                                     | No       | off_page: connector direction.                                                        |
-| `net`                       | `string (optional)`                                                        | No       | off_page: net name (same name on other pages connects).                               |
-| `value`                     | `string (optional)`                                                        | No       | generic_port: net name.                                                               |
-| `width`                     | `number (optional)`                                                        | No       | generic_port: width.                                                                  |
-| `height`                    | `number (optional)`                                                        | No       | generic_port: height.                                                                 |
-| `ioType`                    | `'unspecified'` \| `'input'` \| `'output'` \| `'bidirectional' (optional)` | No       |                                                                                       |
-| `harnessType`               | `string (optional)`                                                        | No       |                                                                                       |
-| `strokeWidth`               | `number (optional)`                                                        | No       |                                                                                       |
-| `strokeStyle`               | `'solid'` \| `'dashed'` \| `'dotted'` \| `'dotdashed' (optional)`          | No       |                                                                                       |
-| `strokeColor`               | `string (optional)`                                                        | No       |                                                                                       |
-| `fillColor`                 | `string (optional)`                                                        | No       |                                                                                       |
-| `fontColor`                 | `string (optional)`                                                        | No       |                                                                                       |
-| `fontFamily`                | `string (optional)`                                                        | No       |                                                                                       |
-| `fontSize`                  | `number (optional)`                                                        | No       |                                                                                       |
-| `textAlign`                 | `'left'` \| `'center'` \| `'right' (optional)`                             | No       |                                                                                       |
-| `confirmWrite`              | `'true' (optional)`                                                        | No       | Must be the literal boolean true to allow mode=apply.                                 |
-| `expectedPcbUuid`           | `string (optional)`                                                        | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`                                                        | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                                                                       | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                                                   | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.                                                                      |
+| `kind`                      | `'off_page'` \| `'short_circuit_flag'` \| `'generic_port'`                 | Yes      |                                                                                                                                                        |
+| `x`                         | `number`                                                                   | Yes      | Schematic X (native units, passed through unconverted).                                                                                                |
+| `y`                         | `number`                                                                   | Yes      | Schematic Y (native units, passed through unconverted).                                                                                                |
+| `rotation`                  | `'0'` \| `'90'` \| `'180'` \| `'270' (optional)`                           | No       | Rotation in degrees; native default when omitted.                                                                                                      |
+| `mirror`                    | `boolean (optional)`                                                       | No       | off_page / short_circuit_flag only.                                                                                                                    |
+| `direction`                 | `'IN'` \| `'OUT'` \| `'BI' (optional)`                                     | No       | off_page: connector direction.                                                                                                                         |
+| `net`                       | `string (optional)`                                                        | No       | off_page: net name (same name on other pages connects).                                                                                                |
+| `value`                     | `string (optional)`                                                        | No       | generic_port: net name.                                                                                                                                |
+| `width`                     | `number (optional)`                                                        | No       | generic_port: width.                                                                                                                                   |
+| `height`                    | `number (optional)`                                                        | No       | generic_port: height.                                                                                                                                  |
+| `ioType`                    | `'unspecified'` \| `'input'` \| `'output'` \| `'bidirectional' (optional)` | No       |                                                                                                                                                        |
+| `harnessType`               | `string (optional)`                                                        | No       |                                                                                                                                                        |
+| `strokeWidth`               | `number (optional)`                                                        | No       |                                                                                                                                                        |
+| `strokeStyle`               | `'solid'` \| `'dashed'` \| `'dotted'` \| `'dotdashed' (optional)`          | No       |                                                                                                                                                        |
+| `strokeColor`               | `string (optional)`                                                        | No       |                                                                                                                                                        |
+| `fillColor`                 | `string (optional)`                                                        | No       |                                                                                                                                                        |
+| `fontColor`                 | `string (optional)`                                                        | No       |                                                                                                                                                        |
+| `fontFamily`                | `string (optional)`                                                        | No       |                                                                                                                                                        |
+| `fontSize`                  | `number (optional)`                                                        | No       |                                                                                                                                                        |
+| `textAlign`                 | `'left'` \| `'center'` \| `'right' (optional)`                             | No       |                                                                                                                                                        |
+| `confirmWrite`              | `'true' (optional)`                                                        | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedPcbUuid`           | `string (optional)`                                                        | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                                        | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                                        | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                                       | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6059,6 +6363,7 @@ Returns a JSON object matching the schema:
   target: object (optional);
   warnings: string[];
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -6077,16 +6382,18 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                | Required | Description                                                                           |
-| --------------------------- | ------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `points`                    | `object[]`          | Yes      |                                                                                       |
-| `color`                     | `string (optional)` | No       |                                                                                       |
-| `fillColor`                 | `string (optional)` | No       | Fill color, hex string, or "none" for unfilled                                        |
-| `lineWidth`                 | `number (optional)` | No       |                                                                                       |
-| `lineType`                  | `number (optional)` | No       |                                                                                       |
-| `confirmWrite`              | `'true'`            | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `points`                    | `object[]`           | Yes      |                                                                                                                                                        |
+| `color`                     | `string (optional)`  | No       |                                                                                                                                                        |
+| `fillColor`                 | `string (optional)`  | No       | Fill color, hex string, or "none" for unfilled                                                                                                         |
+| `lineWidth`                 | `number (optional)`  | No       |                                                                                                                                                        |
+| `lineType`                  | `number (optional)`  | No       |                                                                                                                                                        |
+| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6098,6 +6405,7 @@ Returns a JSON object matching the schema:
   polygon: any(optional);
   error: string(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -6111,22 +6419,24 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                | Required | Description                                                                           |
-| --------------------------- | ------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `x`                         | `number`            | Yes      | Top-left X coordinate                                                                 |
-| `y`                         | `number`            | Yes      | Top-left Y coordinate                                                                 |
-| `width`                     | `number`            | Yes      |                                                                                       |
-| `height`                    | `number`            | Yes      |                                                                                       |
-| `cornerRadius`              | `number (optional)` | No       |                                                                                       |
-| `rotation`                  | `number (optional)` | No       |                                                                                       |
-| `color`                     | `string (optional)` | No       | Border/line color, hex string (e.g. "#FF0000")                                        |
-| `fillColor`                 | `string (optional)` | No       | Fill color, hex string, or "none" for unfilled                                        |
-| `lineWidth`                 | `number (optional)` | No       |                                                                                       |
-| `lineType`                  | `number (optional)` | No       |                                                                                       |
-| `fillStyle`                 | `string (optional)` | No       |                                                                                       |
-| `confirmWrite`              | `'true'`            | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `x`                         | `number`             | Yes      | Top-left X coordinate                                                                                                                                  |
+| `y`                         | `number`             | Yes      | Top-left Y coordinate                                                                                                                                  |
+| `width`                     | `number`             | Yes      |                                                                                                                                                        |
+| `height`                    | `number`             | Yes      |                                                                                                                                                        |
+| `cornerRadius`              | `number (optional)`  | No       |                                                                                                                                                        |
+| `rotation`                  | `number (optional)`  | No       |                                                                                                                                                        |
+| `color`                     | `string (optional)`  | No       | Border/line color, hex string (e.g. "#FF0000")                                                                                                         |
+| `fillColor`                 | `string (optional)`  | No       | Fill color, hex string, or "none" for unfilled                                                                                                         |
+| `lineWidth`                 | `number (optional)`  | No       |                                                                                                                                                        |
+| `lineType`                  | `number (optional)`  | No       |                                                                                                                                                        |
+| `fillStyle`                 | `string (optional)`  | No       |                                                                                                                                                        |
+| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6138,6 +6448,7 @@ Returns a JSON object matching the schema:
   rectangle: any(optional);
   error: string(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -6151,22 +6462,24 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                 | Required | Description                                                                           |
-| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `x`                         | `number`             | Yes      |                                                                                       |
-| `y`                         | `number`             | Yes      |                                                                                       |
-| `content`                   | `string`             | Yes      |                                                                                       |
-| `rotation`                  | `number (optional)`  | No       |                                                                                       |
-| `color`                     | `string (optional)`  | No       |                                                                                       |
-| `fontName`                  | `string (optional)`  | No       |                                                                                       |
-| `fontSize`                  | `number (optional)`  | No       |                                                                                       |
-| `bold`                      | `boolean (optional)` | No       |                                                                                       |
-| `italic`                    | `boolean (optional)` | No       |                                                                                       |
-| `underline`                 | `boolean (optional)` | No       |                                                                                       |
-| `alignMode`                 | `number (optional)`  | No       |                                                                                       |
-| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `x`                         | `number`             | Yes      |                                                                                                                                                        |
+| `y`                         | `number`             | Yes      |                                                                                                                                                        |
+| `content`                   | `string`             | Yes      |                                                                                                                                                        |
+| `rotation`                  | `number (optional)`  | No       |                                                                                                                                                        |
+| `color`                     | `string (optional)`  | No       |                                                                                                                                                        |
+| `fontName`                  | `string (optional)`  | No       |                                                                                                                                                        |
+| `fontSize`                  | `number (optional)`  | No       |                                                                                                                                                        |
+| `bold`                      | `boolean (optional)` | No       |                                                                                                                                                        |
+| `italic`                    | `boolean (optional)` | No       |                                                                                                                                                        |
+| `underline`                 | `boolean (optional)` | No       |                                                                                                                                                        |
+| `alignMode`                 | `number (optional)`  | No       |                                                                                                                                                        |
+| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6178,6 +6491,7 @@ Returns a JSON object matching the schema:
   text: any(optional);
   error: string(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -6191,16 +6505,18 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                | Required | Description                                                                           |
-| --------------------------- | ------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `points`                    | `object[]`          | Yes      |                                                                                       |
-| `netName`                   | `string (optional)` | No       |                                                                                       |
-| `color`                     | `string (optional)` | No       |                                                                                       |
-| `lineWidth`                 | `number (optional)` | No       |                                                                                       |
-| `lineType`                  | `string (optional)` | No       |                                                                                       |
-| `confirmWrite`              | `'true'`            | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `points`                    | `object[]`           | Yes      |                                                                                                                                                        |
+| `netName`                   | `string (optional)`  | No       |                                                                                                                                                        |
+| `color`                     | `string (optional)`  | No       |                                                                                                                                                        |
+| `lineWidth`                 | `number (optional)`  | No       |                                                                                                                                                        |
+| `lineType`                  | `string (optional)`  | No       |                                                                                                                                                        |
+| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6212,6 +6528,7 @@ Returns a JSON object matching the schema:
   wire: any(optional);
   error: string(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -6225,11 +6542,13 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter        | Type      | Required | Description                                                      |
-| ---------------- | --------- | -------- | ---------------------------------------------------------------- |
-| `projectId`      | `string`  | Yes      | The project/schematic ID to audit                                |
-| `includeInfo`    | `boolean` | Yes      | Include informational imported-alias and power-flag findings     |
-| `componentLimit` | `number`  | Yes      | Maximum number of component records to read from the live bridge |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      | The project/schematic ID to audit                                                                                                                      |
+| `includeInfo`        | `boolean`            | Yes      | Include informational imported-alias and power-flag findings                                                                                           |
+| `componentLimit`     | `number`             | Yes      | Maximum number of component records to read from the live bridge                                                                                       |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6249,6 +6568,8 @@ Returns a JSON object matching the schema:
   normalization_preview: object;
   not_available: boolean (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -6271,6 +6592,8 @@ Returns a JSON object matching the schema:
 | `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true to allow mode=apply.                                                                                                         |
 | `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                            |
 | `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                         |
+| `targetDocumentUuid`        | `string (optional)`      | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated.        |
+| `restoreFocus`              | `boolean (optional)`     | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                                    |
 
 ### Output Format
 
@@ -6293,6 +6616,7 @@ Returns a JSON object matching the schema:
   backup: object (optional);
   diff: any (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -6311,16 +6635,18 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                                                                                               | Required | Description |
-| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | -------- | ----------- |
-| `projectId`                 | `string`                                                                                                                           | Yes      |             |
-| `transactionId`             | `string (optional)`                                                                                                                | No       |             |
-| `expectedSchematicPageUuid` | `string (optional)`                                                                                                                | No       |             |
-| `expectedPcbUuid`           | `string (optional)`                                                                                                                | No       |             |
-| `operations`                | `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object[]` | Yes      |             |
-| `atomic`                    | `'true'`                                                                                                                           | Yes      |             |
-| `dryRun`                    | `boolean`                                                                                                                          | Yes      |             |
-| `confirmWrite`              | `'true'`                                                                                                                           | Yes      |             |
+| Parameter                   | Type                                                                                                                               | Required | Description                                                                                                                                            |
+| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`                 | `string`                                                                                                                           | Yes      |                                                                                                                                                        |
+| `transactionId`             | `string (optional)`                                                                                                                | No       |                                                                                                                                                        |
+| `expectedSchematicPageUuid` | `string (optional)`                                                                                                                | No       |                                                                                                                                                        |
+| `expectedPcbUuid`           | `string (optional)`                                                                                                                | No       |                                                                                                                                                        |
+| `operations`                | `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object` \| `object[]` | Yes      |                                                                                                                                                        |
+| `atomic`                    | `'true'`                                                                                                                           | Yes      |                                                                                                                                                        |
+| `dryRun`                    | `boolean`                                                                                                                          | Yes      |                                                                                                                                                        |
+| `confirmWrite`              | `'true'`                                                                                                                           | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid`        | `string (optional)`                                                                                                                | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                                                                                               | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6342,6 +6668,7 @@ Returns a JSON object matching the schema:
   rollback_error: string (optional);
   prior_operations_rolled_back: number (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -6359,12 +6686,14 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter         | Type                | Required | Description |
-| ----------------- | ------------------- | -------- | ----------- |
-| `projectId`       | `string`            | Yes      |             |
-| `tabId`           | `string (optional)` | No       |             |
-| `padding`         | `number`            | Yes      |             |
-| `allowInferredA4` | `boolean`           | Yes      |             |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      |                                                                                                                                                        |
+| `tabId`              | `string (optional)`  | No       |                                                                                                                                                        |
+| `padding`            | `number`             | Yes      |                                                                                                                                                        |
+| `allowInferredA4`    | `boolean`            | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6390,6 +6719,8 @@ Returns a JSON object matching the schema:
   selection_overlays_removed: boolean (optional);
   deterministic_viewport: boolean;
   warnings: string[];
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -6403,9 +6734,11 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type     | Required | Description              |
-| ----------- | -------- | -------- | ------------------------ |
-| `projectId` | `string` | Yes      | The project/schematic ID |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      | The project/schematic ID                                                                                                                               |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6420,6 +6753,8 @@ Returns a JSON object matching the schema:
   scan_diagnostics: object (optional);
   success: boolean;
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -6433,13 +6768,15 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter             | Type                  | Required | Description |
-| --------------------- | --------------------- | -------- | ----------- |
-| `projectId`           | `string`              | Yes      |             |
-| `candidate`           | `object`              | Yes      |             |
-| `reservedRegions`     | `object[] (optional)` | No       |             |
-| `minimumClearance`    | `number (optional)`   | No       |             |
-| `excludePrimitiveIds` | `string[] (optional)` | No       |             |
+| Parameter             | Type                  | Required | Description                                                                                                                                            |
+| --------------------- | --------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`           | `string`              | Yes      |                                                                                                                                                        |
+| `candidate`           | `object`              | Yes      |                                                                                                                                                        |
+| `reservedRegions`     | `object[] (optional)` | No       |                                                                                                                                                        |
+| `minimumClearance`    | `number (optional)`   | No       |                                                                                                                                                        |
+| `excludePrimitiveIds` | `string[] (optional)` | No       |                                                                                                                                                        |
+| `targetDocumentUuid`  | `string (optional)`   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`        | `boolean (optional)`  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6460,6 +6797,8 @@ Returns a JSON object matching the schema:
   candidate: object (optional);
   check: object (optional);
   rationale: string[] (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -6473,9 +6812,11 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter     | Type     | Required | Description |
-| ------------- | -------- | -------- | ----------- |
-| `primitiveId` | `string` | Yes      |             |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `primitiveId`        | `string`             | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6489,6 +6830,8 @@ Returns a JSON object matching the schema:
   error: string (optional);
   error_code: 'CONTEXT_UNAVAILABLE' | 'PIN_READ_UNAVAILABLE' (optional);
   not_available: boolean (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -6502,13 +6845,15 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type                                                | Required | Description              |
-| ----------- | --------------------------------------------------- | -------- | ------------------------ |
-| `projectId` | `string`                                            | Yes      | The project/schematic ID |
-| `limit`     | `number`                                            | Yes      |                          |
-| `offset`    | `number`                                            | Yes      |                          |
-| `pageUuid`  | `string (optional)`                                 | No       |                          |
-| `scope`     | `'focused'` \| `'page'` \| `'all_pages' (optional)` | No       |                          |
+| Parameter            | Type                                                | Required | Description                                                                                                                                            |
+| -------------------- | --------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                                            | Yes      | The project/schematic ID                                                                                                                               |
+| `limit`              | `number`                                            | Yes      |                                                                                                                                                        |
+| `offset`             | `number`                                            | Yes      |                                                                                                                                                        |
+| `pageUuid`           | `string (optional)`                                 | No       |                                                                                                                                                        |
+| `scope`              | `'focused'` \| `'page'` \| `'all_pages' (optional)` | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`                                 | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`                                | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6525,6 +6870,8 @@ Returns a JSON object matching the schema:
   error_code: string (optional);
   error_data: object (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -6538,16 +6885,18 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                | Required | Description                                                                           |
-| --------------------------- | ------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `projectId`                 | `string`            | Yes      | The project/schematic ID                                                              |
-| `primitiveId`               | `string`            | Yes      | The primitive ID of the component                                                     |
-| `pinNumber`                 | `string`            | Yes      | The pin number or pin name on the component (e.g. "1", "VCC", "GND")                  |
-| `netName`                   | `string`            | Yes      | The net name to connect the pin to (e.g. VCC, GND, DATA0)                             |
-| `stubLength`                | `number (optional)` | No       | Length of the wire stub drawn outward from the pin. Defaults to 10.                   |
-| `confirmWrite`              | `'true'`            | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`                 | `string`             | Yes      | The project/schematic ID                                                                                                                               |
+| `primitiveId`               | `string`             | Yes      | The primitive ID of the component                                                                                                                      |
+| `pinNumber`                 | `string`             | Yes      | The pin number or pin name on the component (e.g. "1", "VCC", "GND")                                                                                   |
+| `netName`                   | `string`             | Yes      | The net name to connect the pin to (e.g. VCC, GND, DATA0)                                                                                              |
+| `stubLength`                | `number (optional)`  | No       | Length of the wire stub drawn outward from the pin. Defaults to 10.                                                                                    |
+| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6562,6 +6911,7 @@ Returns a JSON object matching the schema:
   connection: object(optional);
   error: string(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -6575,15 +6925,17 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                | Required | Description                                                                           |
-| --------------------------- | ------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `projectId`                 | `string`            | Yes      | The project/schematic ID                                                              |
-| `netName`                   | `string`            | Yes      | The net name to assign pins to                                                        |
-| `pins`                      | `object[]`          | Yes      | List of component pins to connect to the net                                          |
-| `stubLength`                | `number (optional)` | No       | Length of the wire stub drawn outward from each pin. Defaults to 10.                  |
-| `confirmWrite`              | `'true'`            | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`                 | `string`             | Yes      | The project/schematic ID                                                                                                                               |
+| `netName`                   | `string`             | Yes      | The net name to assign pins to                                                                                                                         |
+| `pins`                      | `object[]`           | Yes      | List of component pins to connect to the net                                                                                                           |
+| `stubLength`                | `number (optional)`  | No       | Length of the wire stub drawn outward from each pin. Defaults to 10.                                                                                   |
+| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6599,6 +6951,7 @@ Returns a JSON object matching the schema:
   count: number;
   error: string (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -6612,9 +6965,11 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type     | Required | Description |
-| ----------- | -------- | -------- | ----------- |
-| `projectId` | `string` | Yes      |             |
+| Parameter            | Type                 | Required | Description                                                                                                                                            |
+| -------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`             | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6630,6 +6985,8 @@ Returns a JSON object matching the schema:
   netCount: number;
   normalized: object;
   diagnosticCount: number;
+  targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -6643,17 +7000,19 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                                        | Required | Description                                                                                                                                           |
-| --------------------------- | --------------------------------------------------------------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `projectId`                 | `string`                                                                    | Yes      | The project/schematic ID                                                                                                                              |
-| `netName`                   | `string`                                                                    | Yes      | The net name to assign (e.g. VCC, GND, TEST_NET)                                                                                                      |
-| `x`                         | `number`                                                                    | Yes      | X coordinate on the schematic canvas                                                                                                                  |
-| `y`                         | `number`                                                                    | Yes      | Y coordinate on the schematic canvas                                                                                                                  |
-| `rotation`                  | `number (optional)`                                                         | No       | Rotation in degrees (0, 90, 180, 270)                                                                                                                 |
-| `identification`            | `'Power'` \| `'Ground'` \| `'AnalogGround'` \| `'ProtectGround' (optional)` | No       | Power-flag identification. When set, places an EasyEDA power/ground flag symbol of this type. When omitted, places a generic named net label instead. |
-| `confirmWrite`              | `'true'`                                                                    | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                         |
-| `expectedPcbUuid`           | `string (optional)`                                                         | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                    |
-| `expectedSchematicPageUuid` | `string (optional)`                                                         | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                 |
+| Parameter                   | Type                                                                        | Required | Description                                                                                                                                            |
+| --------------------------- | --------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`                 | `string`                                                                    | Yes      | The project/schematic ID                                                                                                                               |
+| `netName`                   | `string`                                                                    | Yes      | The net name to assign (e.g. VCC, GND, TEST_NET)                                                                                                       |
+| `x`                         | `number`                                                                    | Yes      | X coordinate on the schematic canvas                                                                                                                   |
+| `y`                         | `number`                                                                    | Yes      | Y coordinate on the schematic canvas                                                                                                                   |
+| `rotation`                  | `number (optional)`                                                         | No       | Rotation in degrees (0, 90, 180, 270)                                                                                                                  |
+| `identification`            | `'Power'` \| `'Ground'` \| `'AnalogGround'` \| `'ProtectGround' (optional)` | No       | Power-flag identification. When set, places an EasyEDA power/ground flag symbol of this type. When omitted, places a generic named net label instead.  |
+| `confirmWrite`              | `'true'`                                                                    | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`                                                         | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                                         | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                                         | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                                        | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6665,6 +7024,7 @@ Returns a JSON object matching the schema:
   netFlag: object(optional);
   error: string(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -6678,17 +7038,19 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                                                   | Required | Description                                                                           |
-| --------------------------- | -------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `projectId`                 | `string`                                                                               | Yes      | The project/schematic ID                                                              |
-| `netName`                   | `string`                                                                               | Yes      | The net name for the port (e.g. VCC, GND, DATA_BUS)                                   |
-| `x`                         | `number`                                                                               | Yes      | X coordinate on the schematic canvas                                                  |
-| `y`                         | `number`                                                                               | Yes      | Y coordinate on the schematic canvas                                                  |
-| `portType`                  | `'input'` \| `'output'` \| `'bidirectional'` \| `'triState'` \| `'passive' (optional)` | No       | Electrical type of the port                                                           |
-| `rotation`                  | `number (optional)`                                                                    | No       | Rotation in degrees (0, 90, 180, 270)                                                 |
-| `confirmWrite`              | `'true'`                                                                               | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)`                                                                    | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`                                                                    | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                                                                                   | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`                 | `string`                                                                               | Yes      | The project/schematic ID                                                                                                                               |
+| `netName`                   | `string`                                                                               | Yes      | The net name for the port (e.g. VCC, GND, DATA_BUS)                                                                                                    |
+| `x`                         | `number`                                                                               | Yes      | X coordinate on the schematic canvas                                                                                                                   |
+| `y`                         | `number`                                                                               | Yes      | Y coordinate on the schematic canvas                                                                                                                   |
+| `portType`                  | `'input'` \| `'output'` \| `'bidirectional'` \| `'triState'` \| `'passive' (optional)` | No       | Electrical type of the port                                                                                                                            |
+| `rotation`                  | `number (optional)`                                                                    | No       | Rotation in degrees (0, 90, 180, 270)                                                                                                                  |
+| `confirmWrite`              | `'true'`                                                                               | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`                                                                    | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`                                                                    | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`                                                                    | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                                                   | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6700,6 +7062,7 @@ Returns a JSON object matching the schema:
   netPort: object(optional);
   error: string(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -6713,14 +7076,16 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                | Required | Description                                                                           |
-| --------------------------- | ------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `primitiveIds`              | `string[]`          | Yes      |                                                                                       |
-| `projectId`                 | `string (optional)` | No       | Required when transactionId is supplied; must match the transaction document.         |
-| `transactionId`             | `string (optional)` | No       | Optional snapshot-backed project transaction ID.                                      |
-| `confirmWrite`              | `'true'`            | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `primitiveIds`              | `string[]`           | Yes      |                                                                                                                                                        |
+| `projectId`                 | `string (optional)`  | No       | Required when transactionId is supplied; must match the transaction document.                                                                          |
+| `transactionId`             | `string (optional)`  | No       | Optional snapshot-backed project transaction ID.                                                                                                       |
+| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6735,6 +7100,7 @@ Returns a JSON object matching the schema:
   error: string(optional);
   details: Record<string, any>(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -6781,14 +7147,16 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter          | Type                  | Required | Description |
-| ------------------ | --------------------- | -------- | ----------- |
-| `projectId`        | `string`              | Yes      |             |
-| `allowlist`        | `object (optional)`   | No       |             |
-| `hardKeepouts`     | `object[] (optional)` | No       |             |
-| `reservedRegions`  | `object[] (optional)` | No       |             |
-| `minimumClearance` | `number (optional)`   | No       |             |
-| `maxMoves`         | `number (optional)`   | No       |             |
+| Parameter            | Type                  | Required | Description                                                                                                                                            |
+| -------------------- | --------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`              | Yes      |                                                                                                                                                        |
+| `allowlist`          | `object (optional)`   | No       |                                                                                                                                                        |
+| `hardKeepouts`       | `object[] (optional)` | No       |                                                                                                                                                        |
+| `reservedRegions`    | `object[] (optional)` | No       |                                                                                                                                                        |
+| `minimumClearance`   | `number (optional)`   | No       |                                                                                                                                                        |
+| `maxMoves`           | `number (optional)`   | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6805,6 +7173,8 @@ Returns a JSON object matching the schema:
   allowlist: object;
   primitiveCount: number;
   unavailablePrimitiveIds: string[];
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -6818,19 +7188,21 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                  | Required | Description                                                                           |
-| --------------------------- | --------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `projectId`                 | `string`              | Yes      |                                                                                       |
-| `allowlist`                 | `object (optional)`   | No       |                                                                                       |
-| `hardKeepouts`              | `object[] (optional)` | No       |                                                                                       |
-| `reservedRegions`           | `object[] (optional)` | No       |                                                                                       |
-| `minimumClearance`          | `number (optional)`   | No       |                                                                                       |
-| `maxMoves`                  | `number (optional)`   | No       |                                                                                       |
-| `batchSize`                 | `number (optional)`   | No       |                                                                                       |
-| `dryRun`                    | `boolean`             | Yes      |                                                                                       |
-| `confirmWrite`              | `'true'`              | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)`   | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`   | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                  | Required | Description                                                                                                                                            |
+| --------------------------- | --------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`                 | `string`              | Yes      |                                                                                                                                                        |
+| `allowlist`                 | `object (optional)`   | No       |                                                                                                                                                        |
+| `hardKeepouts`              | `object[] (optional)` | No       |                                                                                                                                                        |
+| `reservedRegions`           | `object[] (optional)` | No       |                                                                                                                                                        |
+| `minimumClearance`          | `number (optional)`   | No       |                                                                                                                                                        |
+| `maxMoves`                  | `number (optional)`   | No       |                                                                                                                                                        |
+| `batchSize`                 | `number (optional)`   | No       |                                                                                                                                                        |
+| `dryRun`                    | `boolean`             | Yes      |                                                                                                                                                        |
+| `confirmWrite`              | `'true'`              | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`   | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`   | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6860,6 +7232,7 @@ Returns a JSON object matching the schema:
   nativeFailureCode: 'CONNECTED_COMPONENT_MOVE_UNSAFE' | 'NATIVE_MODIFY_RESULT_UNVERIFIED' (optional);
   error: string (optional);
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -6873,17 +7246,19 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter               | Type                  | Required | Description |
-| ----------------------- | --------------------- | -------- | ----------- |
-| `projectId`             | `string`              | Yes      |             |
-| `expectedComponentRefs` | `string[] (optional)` | No       |             |
-| `expectedNetNames`      | `string[] (optional)` | No       |             |
-| `expectedPinMappings`   | `object[] (optional)` | No       |             |
-| `relationships`         | `object[] (optional)` | No       |             |
-| `connectivity`          | `object (optional)`   | No       |             |
-| `thresholds`            | `object (optional)`   | No       |             |
-| `visualFindings`        | `object[] (optional)` | No       |             |
-| `runVisualCapture`      | `boolean`             | Yes      |             |
+| Parameter               | Type                  | Required | Description                                                                                                                                            |
+| ----------------------- | --------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`             | `string`              | Yes      |                                                                                                                                                        |
+| `expectedComponentRefs` | `string[] (optional)` | No       |                                                                                                                                                        |
+| `expectedNetNames`      | `string[] (optional)` | No       |                                                                                                                                                        |
+| `expectedPinMappings`   | `object[] (optional)` | No       |                                                                                                                                                        |
+| `relationships`         | `object[] (optional)` | No       |                                                                                                                                                        |
+| `connectivity`          | `object (optional)`   | No       |                                                                                                                                                        |
+| `thresholds`            | `object (optional)`   | No       |                                                                                                                                                        |
+| `visualFindings`        | `object[] (optional)` | No       |                                                                                                                                                        |
+| `runVisualCapture`      | `boolean`             | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid`    | `string (optional)`   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`          | `boolean (optional)`  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6900,6 +7275,8 @@ Returns a JSON object matching the schema:
   scores: object;
   evidence: object;
   summary: object;
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -6913,15 +7290,17 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                  | Required | Description                                                                           |
-| --------------------------- | --------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `primitiveId`               | `string`              | Yes      |                                                                                       |
-| `property`                  | `Record<string, any>` | Yes      |                                                                                       |
-| `projectId`                 | `string (optional)`   | No       | Required when transactionId is supplied; must match the transaction document.         |
-| `transactionId`             | `string (optional)`   | No       | Optional snapshot-backed project transaction ID.                                      |
-| `confirmWrite`              | `'true'`              | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)`   | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)`   | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                  | Required | Description                                                                                                                                            |
+| --------------------------- | --------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `primitiveId`               | `string`              | Yes      |                                                                                                                                                        |
+| `property`                  | `Record<string, any>` | Yes      |                                                                                                                                                        |
+| `projectId`                 | `string (optional)`   | No       | Required when transactionId is supplied; must match the transaction document.                                                                          |
+| `transactionId`             | `string (optional)`   | No       | Optional snapshot-backed project transaction ID.                                                                                                       |
+| `confirmWrite`              | `'true'`              | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`   | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`   | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6936,6 +7315,7 @@ Returns a JSON object matching the schema:
   error: string(optional);
   details: Record<string, any>(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -6949,12 +7329,14 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type                                                | Required | Description              |
-| ----------- | --------------------------------------------------- | -------- | ------------------------ |
-| `projectId` | `string`                                            | Yes      | The project/schematic ID |
-| `netName`   | `string`                                            | Yes      |                          |
-| `pageUuid`  | `string (optional)`                                 | No       |                          |
-| `scope`     | `'focused'` \| `'page'` \| `'all_pages' (optional)` | No       |                          |
+| Parameter            | Type                                                | Required | Description                                                                                                                                            |
+| -------------------- | --------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                                            | Yes      | The project/schematic ID                                                                                                                               |
+| `netName`            | `string`                                            | Yes      |                                                                                                                                                        |
+| `pageUuid`           | `string (optional)`                                 | No       |                                                                                                                                                        |
+| `scope`              | `'focused'` \| `'page'` \| `'all_pages' (optional)` | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`                                 | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`                                | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -6974,6 +7356,8 @@ Returns a JSON object matching the schema:
   timeout_stage: string (optional);
   timeout_component: string (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -6987,11 +7371,13 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type                                                | Required | Description              |
-| ----------- | --------------------------------------------------- | -------- | ------------------------ |
-| `projectId` | `string`                                            | Yes      | The project/schematic ID |
-| `pageUuid`  | `string (optional)`                                 | No       |                          |
-| `scope`     | `'focused'` \| `'page'` \| `'all_pages' (optional)` | No       |                          |
+| Parameter            | Type                                                | Required | Description                                                                                                                                            |
+| -------------------- | --------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                                            | Yes      | The project/schematic ID                                                                                                                               |
+| `pageUuid`           | `string (optional)`                                 | No       |                                                                                                                                                        |
+| `scope`              | `'focused'` \| `'page'` \| `'all_pages' (optional)` | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`                                 | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`                                | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7008,6 +7394,8 @@ Returns a JSON object matching the schema:
   error_code: string (optional);
   error_data: object (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -7021,22 +7409,24 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                                                | Required | Description                                                                                                                            |
-| --------------------------- | ------------------------------------------------------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------- |
-| `mode`                      | `'preview'` \| `'apply'`                                            | Yes      | preview resolves the CBB and reads state only; apply writes and needs confirmWrite.                                                    |
-| `cbbUuid`                   | `string`                                                            | Yes      | CBB (reuse module) UUID, e.g. from easyeda_library_search kind cbb.                                                                    |
-| `libraryUuid`               | `string`                                                            | Yes      | Library holding the CBB.                                                                                                               |
-| `confirmWrite`              | `'true' (optional)`                                                 | No       | Must be the literal boolean true to allow mode=apply.                                                                                  |
-| `expectedProjectUuid`       | `string (optional)`                                                 | No       | Optional owning project UUID checked together with the pinned document.                                                                |
-| `target`                    | `'schematic_page'` \| `'schematic_symbol'` \| `'schematic_circuit'` | Yes      | schematic_page (recommended): module page; schematic_symbol: module symbol; schematic_circuit: not implemented natively in API 0.4.33. |
-| `innerUuid`                 | `string (optional)`                                                 | No       | Optional CBB symbol / page UUID; resolved from LIB_Cbb.get when omitted.                                                               |
-| `x`                         | `number`                                                            | Yes      | X in schematic 10 mil units. Circuit: content top-left.                                                                                |
-| `y`                         | `number`                                                            | Yes      | Y in schematic 10 mil units (Y up).                                                                                                    |
-| `rotation`                  | `'0'` \| `'90'` \| `'180'` \| `'270' (optional)`                    | No       | schematic_symbol only.                                                                                                                 |
-| `mirror`                    | `boolean (optional)`                                                | No       | schematic_symbol only.                                                                                                                 |
-| `nameConflict`              | `'reject'` \| `'rename' (optional)`                                 | No       | schematic_circuit only; default reject. rename creates module_N (next free number).                                                    |
-| `expectedSchematicPageUuid` | `string (optional)`                                                 | No       | Expected focused page; refused if another page is focused.                                                                             |
-| `expectedPcbUuid`           | `string (optional)`                                                 | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                     |
+| Parameter                   | Type                                                                | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `mode`                      | `'preview'` \| `'apply'`                                            | Yes      | preview resolves the CBB and reads state only; apply writes and needs confirmWrite.                                                                    |
+| `cbbUuid`                   | `string`                                                            | Yes      | CBB (reuse module) UUID, e.g. from easyeda_library_search kind cbb.                                                                                    |
+| `libraryUuid`               | `string`                                                            | Yes      | Library holding the CBB.                                                                                                                               |
+| `confirmWrite`              | `'true' (optional)`                                                 | No       | Must be the literal boolean true to allow mode=apply.                                                                                                  |
+| `expectedProjectUuid`       | `string (optional)`                                                 | No       | Optional owning project UUID checked together with the pinned document.                                                                                |
+| `target`                    | `'schematic_page'` \| `'schematic_symbol'` \| `'schematic_circuit'` | Yes      | schematic_page (recommended): module page; schematic_symbol: module symbol; schematic_circuit: not implemented natively in API 0.4.33.                 |
+| `innerUuid`                 | `string (optional)`                                                 | No       | Optional CBB symbol / page UUID; resolved from LIB_Cbb.get when omitted.                                                                               |
+| `x`                         | `number`                                                            | Yes      | X in schematic 10 mil units. Circuit: content top-left.                                                                                                |
+| `y`                         | `number`                                                            | Yes      | Y in schematic 10 mil units (Y up).                                                                                                                    |
+| `rotation`                  | `'0'` \| `'90'` \| `'180'` \| `'270' (optional)`                    | No       | schematic_symbol only.                                                                                                                                 |
+| `mirror`                    | `boolean (optional)`                                                | No       | schematic_symbol only.                                                                                                                                 |
+| `nameConflict`              | `'reject'` \| `'rename' (optional)`                                 | No       | schematic_circuit only; default reject. rename creates module_N (next free number).                                                                    |
+| `expectedSchematicPageUuid` | `string (optional)`                                                 | No       | Expected focused page; refused if another page is focused.                                                                                             |
+| `expectedPcbUuid`           | `string (optional)`                                                 | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `targetDocumentUuid`        | `string (optional)`                                                 | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                                                | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7064,6 +7454,7 @@ Returns a JSON object matching the schema:
   sourceError: object (optional);
   warnings: string[];
   targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -7087,27 +7478,29 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                 | Required | Description                                                                             |
-| --------------------------- | -------------------- | -------- | --------------------------------------------------------------------------------------- |
-| `deviceItem`                | `object`             | Yes      |                                                                                         |
-| `x`                         | `number`             | Yes      |                                                                                         |
-| `y`                         | `number`             | Yes      |                                                                                         |
-| `subPartName`               | `string (optional)`  | No       | Exact native device unit name. Requires matching designator and uniqueId for all units. |
-| `designator`                | `string (optional)`  | No       | Shared reference for units of one physical component.                                   |
-| `uniqueId`                  | `string (optional)`  | No       | Shared native physical identity for units of one component.                             |
-| `rotation`                  | `number (optional)`  | No       |                                                                                         |
-| `mirror`                    | `boolean (optional)` | No       |                                                                                         |
-| `addIntoBom`                | `boolean (optional)` | No       |                                                                                         |
-| `addIntoPcb`                | `boolean (optional)` | No       |                                                                                         |
-| `dryRun`                    | `boolean (optional)` | No       |                                                                                         |
-| `verifyAfterWrite`          | `boolean (optional)` | No       |                                                                                         |
-| `checkPlacementCollision`   | `boolean (optional)` | No       |                                                                                         |
-| `collisionRadius`           | `number (optional)`  | No       |                                                                                         |
-| `projectId`                 | `string (optional)`  | No       | Required when transactionId is supplied; must match the transaction document.           |
-| `transactionId`             | `string (optional)`  | No       | Optional snapshot-backed project transaction ID.                                        |
-| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.           |
-| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.      |
-| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.   |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `deviceItem`                | `object`             | Yes      |                                                                                                                                                        |
+| `x`                         | `number`             | Yes      |                                                                                                                                                        |
+| `y`                         | `number`             | Yes      |                                                                                                                                                        |
+| `subPartName`               | `string (optional)`  | No       | Exact native device unit name. Requires matching designator and uniqueId for all units.                                                                |
+| `designator`                | `string (optional)`  | No       | Shared reference for units of one physical component.                                                                                                  |
+| `uniqueId`                  | `string (optional)`  | No       | Shared native physical identity for units of one component.                                                                                            |
+| `rotation`                  | `number (optional)`  | No       |                                                                                                                                                        |
+| `mirror`                    | `boolean (optional)` | No       |                                                                                                                                                        |
+| `addIntoBom`                | `boolean (optional)` | No       |                                                                                                                                                        |
+| `addIntoPcb`                | `boolean (optional)` | No       |                                                                                                                                                        |
+| `dryRun`                    | `boolean (optional)` | No       |                                                                                                                                                        |
+| `verifyAfterWrite`          | `boolean (optional)` | No       |                                                                                                                                                        |
+| `checkPlacementCollision`   | `boolean (optional)` | No       |                                                                                                                                                        |
+| `collisionRadius`           | `number (optional)`  | No       |                                                                                                                                                        |
+| `projectId`                 | `string (optional)`  | No       | Required when transactionId is supplied; must match the transaction document.                                                                          |
+| `transactionId`             | `string (optional)`  | No       | Optional snapshot-backed project transaction ID.                                                                                                       |
+| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7128,6 +7521,7 @@ Returns a JSON object matching the schema:
   error: string(optional);
   details: Record<string, any>(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -7141,13 +7535,15 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter         | Type                  | Required | Description |
-| ----------------- | --------------------- | -------- | ----------- |
-| `projectId`       | `string`              | Yes      |             |
-| `components`      | `object[]`            | Yes      |             |
-| `allowA3Fallback` | `boolean`             | Yes      |             |
-| `hardKeepouts`    | `object[] (optional)` | No       |             |
-| `constraints`     | `object (optional)`   | No       |             |
+| Parameter            | Type                  | Required | Description                                                                                                                                            |
+| -------------------- | --------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`              | Yes      |                                                                                                                                                        |
+| `components`         | `object[]`            | Yes      |                                                                                                                                                        |
+| `allowA3Fallback`    | `boolean`             | Yes      |                                                                                                                                                        |
+| `hardKeepouts`       | `object[] (optional)` | No       |                                                                                                                                                        |
+| `constraints`        | `object (optional)`   | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7167,6 +7563,8 @@ Returns a JSON object matching the schema:
   conflicts: object[];
   pageSuitability: object;
   score: object;
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -7180,14 +7578,16 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter           | Type                                                                                                                                                                | Required | Description                                                                       |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | --------------------------------------------------------------------------------- |
-| `projectId`         | `string (optional)`                                                                                                                                                 | No       |                                                                                   |
-| `contentWidth`      | `number`                                                                                                                                                            | Yes      | Estimated width of the planned circuit block in EasyEDA coordinates               |
-| `contentHeight`     | `number`                                                                                                                                                            | Yes      | Estimated height of the planned circuit block in EasyEDA coordinates              |
-| `preferredRegion`   | `'upper-left'` \| `'upper-center'` \| `'upper-right'` \| `'center-left'` \| `'center'` \| `'center-right'` \| `'lower-left'` \| `'lower-center'` \| `'lower-right'` | Yes      |                                                                                   |
-| `margin`            | `number (optional)`                                                                                                                                                 | No       |                                                                                   |
-| `titleBlockKeepout` | `object (optional)`                                                                                                                                                 | No       | Optional explicit title-block keep-out rectangle when the sheet template is known |
+| Parameter            | Type                                                                                                                                                                | Required | Description                                                                                                                                            |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string (optional)`                                                                                                                                                 | No       |                                                                                                                                                        |
+| `contentWidth`       | `number`                                                                                                                                                            | Yes      | Estimated width of the planned circuit block in EasyEDA coordinates                                                                                    |
+| `contentHeight`      | `number`                                                                                                                                                            | Yes      | Estimated height of the planned circuit block in EasyEDA coordinates                                                                                   |
+| `preferredRegion`    | `'upper-left'` \| `'upper-center'` \| `'upper-right'` \| `'center-left'` \| `'center'` \| `'center-right'` \| `'lower-left'` \| `'lower-center'` \| `'lower-right'` | Yes      |                                                                                                                                                        |
+| `margin`             | `number (optional)`                                                                                                                                                 | No       |                                                                                                                                                        |
+| `titleBlockKeepout`  | `object (optional)`                                                                                                                                                 | No       | Optional explicit title-block keep-out rectangle when the sheet template is known                                                                      |
+| `targetDocumentUuid` | `string (optional)`                                                                                                                                                 | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`                                                                                                                                                | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7208,6 +7608,8 @@ Returns a JSON object matching the schema:
   issues: object[];
   not_available: boolean (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -7221,14 +7623,16 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                    | Type       | Required | Description                         |
-| ---------------------------- | ---------- | -------- | ----------------------------------- |
-| `projectId`                  | `string`   | Yes      | The project/schematic ID to preview |
-| `componentLimit`             | `number`   | Yes      |                                     |
-| `normalizeNetNames`          | `boolean`  | Yes      |                                     |
-| `annotateReferences`         | `boolean`  | Yes      |                                     |
-| `resolveMetadataExpressions` | `boolean`  | Yes      |                                     |
-| `componentOverrides`         | `object[]` | Yes      |                                     |
+| Parameter                    | Type                 | Required | Description                                                                                                                                            |
+| ---------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`                  | `string`             | Yes      | The project/schematic ID to preview                                                                                                                    |
+| `componentLimit`             | `number`             | Yes      |                                                                                                                                                        |
+| `normalizeNetNames`          | `boolean`            | Yes      |                                                                                                                                                        |
+| `annotateReferences`         | `boolean`            | Yes      |                                                                                                                                                        |
+| `resolveMetadataExpressions` | `boolean`            | Yes      |                                                                                                                                                        |
+| `componentOverrides`         | `object[]`           | Yes      |                                                                                                                                                        |
+| `targetDocumentUuid`         | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`               | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7241,6 +7645,8 @@ Returns a JSON object matching the schema:
   plan: object;
   not_available: boolean(optional);
   error: string(optional);
+  targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -7254,10 +7660,12 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter      | Type                  | Required | Description |
-| -------------- | --------------------- | -------- | ----------- |
-| `projectId`    | `string`              | Yes      |             |
-| `primitiveIds` | `string[] (optional)` | No       |             |
+| Parameter            | Type                  | Required | Description                                                                                                                                            |
+| -------------------- | --------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`              | Yes      |                                                                                                                                                        |
+| `primitiveIds`       | `string[] (optional)` | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7270,6 +7678,8 @@ Returns a JSON object matching the schema:
   notAvailableCount: number;
   units: string;
   coordinateOrigins: object[];
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -7317,15 +7727,17 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                | Required | Description                                                                           |
-| --------------------------- | ------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `projectId`                 | `string`            | Yes      | The project/schematic ID                                                              |
-| `primitiveId`               | `string`            | Yes      | The component primitive ID                                                            |
-| `pinNumber`                 | `string`            | Yes      | The exact component pin number                                                        |
-| `noConnected`               | `boolean`           | Yes      | true places the native No Connect marker; false removes it                            |
-| `confirmWrite`              | `'true'`            | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`                 | `string`             | Yes      | The project/schematic ID                                                                                                                               |
+| `primitiveId`               | `string`             | Yes      | The component primitive ID                                                                                                                             |
+| `pinNumber`                 | `string`             | Yes      | The exact component pin number                                                                                                                         |
+| `noConnected`               | `boolean`            | Yes      | true places the native No Connect marker; false removes it                                                                                             |
+| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7345,6 +7757,7 @@ Returns a JSON object matching the schema:
   error_code: string(optional);
   error: string(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -7358,13 +7771,15 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                 | Required | Description                                                                                                           |
-| --------------------------- | -------------------- | -------- | --------------------------------------------------------------------------------------------------------------------- |
-| `fields`                    | `object`             | Yes      | Map of title block field name to the sub-fields to change, e.g. { "Company": { "value": "ACME", "showValue": true } } |
-| `showTitleBlock`            | `boolean (optional)` | No       | Show/hide the whole title block                                                                                       |
-| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                         |
-| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                    |
-| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                 |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `fields`                    | `object`             | Yes      | Map of title block field name to the sub-fields to change, e.g. { "Company": { "value": "ACME", "showValue": true } }                                  |
+| `showTitleBlock`            | `boolean (optional)` | No       | Show/hide the whole title block                                                                                                                        |
+| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7375,6 +7790,7 @@ Returns a JSON object matching the schema:
   success: boolean;
   error: string(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -7388,11 +7804,13 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type                                                | Required | Description |
-| ----------- | --------------------------------------------------- | -------- | ----------- |
-| `projectId` | `string (optional)`                                 | No       |             |
-| `pageUuid`  | `string (optional)`                                 | No       |             |
-| `scope`     | `'focused'` \| `'page'` \| `'all_pages' (optional)` | No       |             |
+| Parameter            | Type                                                | Required | Description                                                                                                                                            |
+| -------------------- | --------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string (optional)`                                 | No       |                                                                                                                                                        |
+| `pageUuid`           | `string (optional)`                                 | No       |                                                                                                                                                        |
+| `scope`              | `'focused'` \| `'page'` \| `'all_pages' (optional)` | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`                                 | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`                                | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7418,6 +7836,8 @@ Returns a JSON object matching the schema:
   error_code: string (optional);
   error_data: object (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -7431,12 +7851,14 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                | Required | Description                                                                           |
-| --------------------------- | ------------------- | -------- | ------------------------------------------------------------------------------------- |
-| `projectId`                 | `string (optional)` | No       |                                                                                       |
-| `confirmWrite`              | `'true'`            | Yes      | Must be the literal boolean true (not the string "true") to allow this write.         |
-| `expectedPcbUuid`           | `string (optional)` | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.    |
-| `expectedSchematicPageUuid` | `string (optional)` | No       | Expected focused schematic page UUID; reject a different focused page before a write. |
+| Parameter                   | Type                 | Required | Description                                                                                                                                            |
+| --------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`                 | `string (optional)`  | No       |                                                                                                                                                        |
+| `confirmWrite`              | `'true'`             | Yes      | Must be the literal boolean true (not the string "true") to allow this write.                                                                          |
+| `expectedPcbUuid`           | `string (optional)`  | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.                                                                     |
+| `expectedSchematicPageUuid` | `string (optional)`  | No       | Expected focused schematic page UUID; reject a different focused page before a write.                                                                  |
+| `targetDocumentUuid`        | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7449,6 +7871,7 @@ Returns a JSON object matching the schema:
   note: string(optional);
   error: string(optional);
   targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -7462,12 +7885,14 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter          | Type                                                | Required | Description                                                            |
-| ------------------ | --------------------------------------------------- | -------- | ---------------------------------------------------------------------- |
-| `projectId`        | `string`                                            | Yes      | The project/schematic ID                                               |
-| `includeWireCheck` | `boolean`                                           | Yes      | When true, also check for graphical wires without netlist connectivity |
-| `pageUuid`         | `string (optional)`                                 | No       |                                                                        |
-| `scope`            | `'focused'` \| `'page'` \| `'all_pages' (optional)` | No       |                                                                        |
+| Parameter            | Type                                                | Required | Description                                                                                                                                            |
+| -------------------- | --------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                                            | Yes      | The project/schematic ID                                                                                                                               |
+| `includeWireCheck`   | `boolean`                                           | Yes      | When true, also check for graphical wires without netlist connectivity                                                                                 |
+| `pageUuid`           | `string (optional)`                                 | No       |                                                                                                                                                        |
+| `scope`              | `'focused'` \| `'page'` \| `'all_pages' (optional)` | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`                                 | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`                                | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7488,6 +7913,8 @@ Returns a JSON object matching the schema:
   error_code: string (optional);
   error_data: object (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -7501,13 +7928,15 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                     | Type                 | Required | Description |
-| ----------------------------- | -------------------- | -------- | ----------- |
-| `projectId`                   | `string (optional)`  | No       |             |
-| `netName`                     | `string (optional)`  | No       |             |
-| `beforeComponentCount`        | `number (optional)`  | No       |             |
-| `expectedComponentCountDelta` | `number (optional)`  | No       |             |
-| `includeWireCheck`            | `boolean (optional)` | No       |             |
+| Parameter                     | Type                 | Required | Description                                                                                                                                            |
+| ----------------------------- | -------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`                   | `string (optional)`  | No       |                                                                                                                                                        |
+| `netName`                     | `string (optional)`  | No       |                                                                                                                                                        |
+| `beforeComponentCount`        | `number (optional)`  | No       |                                                                                                                                                        |
+| `expectedComponentCountDelta` | `number (optional)`  | No       |                                                                                                                                                        |
+| `includeWireCheck`            | `boolean (optional)` | No       |                                                                                                                                                        |
+| `targetDocumentUuid`          | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`                | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7525,6 +7954,8 @@ Returns a JSON object matching the schema:
   netlist_validation: any (optional);
   warnings: string[];
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -7538,13 +7969,15 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter   | Type                                                | Required | Description              |
-| ----------- | --------------------------------------------------- | -------- | ------------------------ |
-| `projectId` | `string`                                            | Yes      | The project/schematic ID |
-| `limit`     | `number`                                            | Yes      |                          |
-| `offset`    | `number`                                            | Yes      |                          |
-| `pageUuid`  | `string (optional)`                                 | No       |                          |
-| `scope`     | `'focused'` \| `'page'` \| `'all_pages' (optional)` | No       |                          |
+| Parameter            | Type                                                | Required | Description                                                                                                                                            |
+| -------------------- | --------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                                            | Yes      | The project/schematic ID                                                                                                                               |
+| `limit`              | `number`                                            | Yes      |                                                                                                                                                        |
+| `offset`             | `number`                                            | Yes      |                                                                                                                                                        |
+| `pageUuid`           | `string (optional)`                                 | No       |                                                                                                                                                        |
+| `scope`              | `'focused'` \| `'page'` \| `'all_pages' (optional)` | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`                                 | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`                                | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7561,6 +7994,8 @@ Returns a JSON object matching the schema:
   error_code: string (optional);
   error_data: object (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -7574,18 +8009,20 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                   | Type                                       | Required | Description                                                                      |
-| --------------------------- | ------------------------------------------ | -------- | -------------------------------------------------------------------------------- |
-| `action`                    | `'select'` \| `'clear'` \| `'cross_probe'` | Yes      | select primitive ids, clear the selection, or cross_probe by designator/pin/net. |
-| `primitiveIds`              | `string[] (optional)`                      | No       | action=select: primitive ids to select (1-500).                                  |
-| `clearFirst`                | `boolean`                                  | Yes      | action=select: clear the current selection before selecting.                     |
-| `components`                | `string[] (optional)`                      | No       | action=cross_probe: designators such as U1.                                      |
-| `pins`                      | `string[] (optional)`                      | No       | action=cross_probe: designator_pin entries such as U1_1.                         |
-| `nets`                      | `string[] (optional)`                      | No       | action=cross_probe: net names.                                                   |
-| `highlight`                 | `boolean`                                  | Yes      | action=cross_probe: highlight the matches.                                       |
-| `select`                    | `boolean`                                  | Yes      | action=cross_probe: select the matches.                                          |
-| `expectedPcbUuid`           | `string (optional)`                        | No       | Expected focused PCB UUID; refuse to act on another focused document.            |
-| `expectedSchematicPageUuid` | `string (optional)`                        | No       | Expected focused schematic page UUID; refuse to act on another focused document. |
+| Parameter                   | Type                                       | Required | Description                                                                                                                                            |
+| --------------------------- | ------------------------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `action`                    | `'select'` \| `'clear'` \| `'cross_probe'` | Yes      | select primitive ids, clear the selection, or cross_probe by designator/pin/net.                                                                       |
+| `primitiveIds`              | `string[] (optional)`                      | No       | action=select: primitive ids to select (1-500).                                                                                                        |
+| `clearFirst`                | `boolean`                                  | Yes      | action=select: clear the current selection before selecting.                                                                                           |
+| `components`                | `string[] (optional)`                      | No       | action=cross_probe: designators such as U1.                                                                                                            |
+| `pins`                      | `string[] (optional)`                      | No       | action=cross_probe: designator_pin entries such as U1_1.                                                                                               |
+| `nets`                      | `string[] (optional)`                      | No       | action=cross_probe: net names.                                                                                                                         |
+| `highlight`                 | `boolean`                                  | Yes      | action=cross_probe: highlight the matches.                                                                                                             |
+| `select`                    | `boolean`                                  | Yes      | action=cross_probe: select the matches.                                                                                                                |
+| `expectedPcbUuid`           | `string (optional)`                        | No       | Expected focused PCB UUID; refuse to act on another focused document.                                                                                  |
+| `expectedSchematicPageUuid` | `string (optional)`                        | No       | Expected focused schematic page UUID; refuse to act on another focused document.                                                                       |
+| `targetDocumentUuid`        | `string (optional)`                        | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`              | `boolean (optional)`                       | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7607,6 +8044,8 @@ Returns a JSON object matching the schema:
   documentUuid: string (optional);
   selection: object (optional);
   missingIds: string[] (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -7620,10 +8059,12 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter              | Type                                                                  | Required | Description |
-| ---------------------- | --------------------------------------------------------------------- | -------- | ----------- |
-| `projectId`            | `string`                                                              | Yes      |             |
-| `datasheetConstraints` | `object` \| `object` \| `object` \| `object` \| `object[] (optional)` | No       |             |
+| Parameter              | Type                                                                  | Required | Description                                                                                                                                            |
+| ---------------------- | --------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`            | `string`                                                              | Yes      |                                                                                                                                                        |
+| `datasheetConstraints` | `object` \| `object` \| `object` \| `object` \| `object[] (optional)` | No       |                                                                                                                                                        |
+| `targetDocumentUuid`   | `string (optional)`                                                   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`         | `boolean (optional)`                                                  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7644,6 +8085,8 @@ Returns a JSON object matching the schema:
   electrical_approval: 'false' (optional);
   not_available: boolean (optional);
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -7785,19 +8228,21 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter       | Type                     | Required | Description |
-| --------------- | ------------------------ | -------- | ----------- |
-| `projectId`     | `string`                 | Yes      |             |
-| `mode`          | `'preview'` \| `'apply'` | Yes      |             |
-| `anchor`        | `object`                 | Yes      |             |
-| `netPortAnchor` | `object (optional)`      | No       |             |
-| `connectorRef`  | `string`                 | Yes      |             |
-| `connector`     | `object`                 | Yes      |             |
-| `rotation`      | `number (optional)`      | No       |             |
-| `mirror`        | `boolean (optional)`     | No       |             |
-| `subPartName`   | `string (optional)`      | No       |             |
-| `pins`          | `object[]`               | Yes      |             |
-| `confirmWrite`  | `boolean (optional)`     | No       |             |
+| Parameter            | Type                     | Required | Description                                                                                                                                            |
+| -------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                 | Yes      |                                                                                                                                                        |
+| `mode`               | `'preview'` \| `'apply'` | Yes      |                                                                                                                                                        |
+| `anchor`             | `object`                 | Yes      |                                                                                                                                                        |
+| `netPortAnchor`      | `object (optional)`      | No       |                                                                                                                                                        |
+| `connectorRef`       | `string`                 | Yes      |                                                                                                                                                        |
+| `connector`          | `object`                 | Yes      |                                                                                                                                                        |
+| `rotation`           | `number (optional)`      | No       |                                                                                                                                                        |
+| `mirror`             | `boolean (optional)`     | No       |                                                                                                                                                        |
+| `subPartName`        | `string (optional)`      | No       |                                                                                                                                                        |
+| `pins`               | `object[]`               | Yes      |                                                                                                                                                        |
+| `confirmWrite`       | `boolean (optional)`     | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`      | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`     | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7819,6 +8264,8 @@ Returns a JSON object matching the schema:
   summary: string;
   rollback_notes: string[];
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -7832,18 +8279,20 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter            | Type                                                                                                  | Required | Description |
-| -------------------- | ----------------------------------------------------------------------------------------------------- | -------- | ----------- |
-| `projectId`          | `string`                                                                                              | Yes      |             |
-| `mode`               | `'preview'` \| `'apply'`                                                                              | Yes      |             |
-| `anchor`             | `object`                                                                                              | Yes      |             |
-| `spacing`            | `number (optional)`                                                                                   | No       |             |
-| `groundNetName`      | `string`                                                                                              | Yes      |             |
-| `icPowerPins`        | `object[]`                                                                                            | Yes      |             |
-| `capacitor`          | `object`                                                                                              | Yes      |             |
-| `capacitorPins`      | `object`                                                                                              | Yes      |             |
-| `decouplingCategory` | `'digital-logic'` \| `'mcu'` \| `'analog'` \| `'rf'` \| `'crystal-oscillator'` \| `'power-regulator'` | Yes      |             |
-| `confirmWrite`       | `boolean (optional)`                                                                                  | No       |             |
+| Parameter            | Type                                                                                                  | Required | Description                                                                                                                                            |
+| -------------------- | ----------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                                                                                              | Yes      |                                                                                                                                                        |
+| `mode`               | `'preview'` \| `'apply'`                                                                              | Yes      |                                                                                                                                                        |
+| `anchor`             | `object`                                                                                              | Yes      |                                                                                                                                                        |
+| `spacing`            | `number (optional)`                                                                                   | No       |                                                                                                                                                        |
+| `groundNetName`      | `string`                                                                                              | Yes      |                                                                                                                                                        |
+| `icPowerPins`        | `object[]`                                                                                            | Yes      |                                                                                                                                                        |
+| `capacitor`          | `object`                                                                                              | Yes      |                                                                                                                                                        |
+| `capacitorPins`      | `object`                                                                                              | Yes      |                                                                                                                                                        |
+| `decouplingCategory` | `'digital-logic'` \| `'mcu'` \| `'analog'` \| `'rf'` \| `'crystal-oscillator'` \| `'power-regulator'` | Yes      |                                                                                                                                                        |
+| `confirmWrite`       | `boolean (optional)`                                                                                  | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`                                                                                   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`                                                                                  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7866,6 +8315,8 @@ Returns a JSON object matching the schema:
   rollback_notes: string[];
   error: string (optional);
   decoupling_guidance: object (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -7879,20 +8330,22 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter                     | Type                     | Required | Description                                                                   |
-| ----------------------------- | ------------------------ | -------- | ----------------------------------------------------------------------------- |
-| `projectId`                   | `string`                 | Yes      |                                                                               |
-| `mode`                        | `'preview'` \| `'apply'` | Yes      |                                                                               |
-| `componentPrimitiveIds`       | `string[]`               | Yes      | Components belonging to this section — their pin extents define the box.      |
-| `title`                       | `string`                 | Yes      |                                                                               |
-| `margin`                      | `number`                 | Yes      | Padding between the component cluster and the box edge.                       |
-| `componentPadding`            | `number`                 | Yes      | Per-component padding around its pins, approximating body extent beyond them. |
-| `titleGap`                    | `number`                 | Yes      | Gap between the title and the box top edge.                                   |
-| `titleFontSize`               | `number`                 | Yes      |                                                                               |
-| `color`                       | `string`                 | Yes      |                                                                               |
-| `replaceRectanglePrimitiveId` | `string (optional)`      | No       | An existing section rectangle to delete and replace with the newly-sized one. |
-| `replaceTitlePrimitiveId`     | `string (optional)`      | No       | An existing section title to delete and replace with the repositioned one.    |
-| `confirmWrite`                | `boolean (optional)`     | No       |                                                                               |
+| Parameter                     | Type                     | Required | Description                                                                                                                                            |
+| ----------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`                   | `string`                 | Yes      |                                                                                                                                                        |
+| `mode`                        | `'preview'` \| `'apply'` | Yes      |                                                                                                                                                        |
+| `componentPrimitiveIds`       | `string[]`               | Yes      | Components belonging to this section — their pin extents define the box.                                                                               |
+| `title`                       | `string`                 | Yes      |                                                                                                                                                        |
+| `margin`                      | `number`                 | Yes      | Padding between the component cluster and the box edge.                                                                                                |
+| `componentPadding`            | `number`                 | Yes      | Per-component padding around its pins, approximating body extent beyond them.                                                                          |
+| `titleGap`                    | `number`                 | Yes      | Gap between the title and the box top edge.                                                                                                            |
+| `titleFontSize`               | `number`                 | Yes      |                                                                                                                                                        |
+| `color`                       | `string`                 | Yes      |                                                                                                                                                        |
+| `replaceRectanglePrimitiveId` | `string (optional)`      | No       | An existing section rectangle to delete and replace with the newly-sized one.                                                                          |
+| `replaceTitlePrimitiveId`     | `string (optional)`      | No       | An existing section title to delete and replace with the repositioned one.                                                                             |
+| `confirmWrite`                | `boolean (optional)`     | No       |                                                                                                                                                        |
+| `targetDocumentUuid`          | `string (optional)`      | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`                | `boolean (optional)`     | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7909,6 +8362,8 @@ Returns a JSON object matching the schema:
   title_primitive_id: string (optional);
   deleted_primitive_ids: string[];
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -7922,22 +8377,24 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter         | Type                                                                                                                                                                | Required | Description |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ----------- |
-| `projectId`       | `string`                                                                                                                                                            | Yes      |             |
-| `mode`            | `'preview'` \| `'apply'`                                                                                                                                            | Yes      |             |
-| `devices`         | `object`                                                                                                                                                            | Yes      |             |
-| `anchor`          | `object (optional)`                                                                                                                                                 | No       |             |
-| `preferredRegion` | `'upper-left'` \| `'upper-center'` \| `'upper-right'` \| `'center-left'` \| `'center'` \| `'center-right'` \| `'lower-left'` \| `'lower-center'` \| `'lower-right'` | Yes      |             |
-| `margin`          | `number (optional)`                                                                                                                                                 | No       |             |
-| `createNetPorts`  | `boolean`                                                                                                                                                           | Yes      |             |
-| `createWireStubs` | `boolean`                                                                                                                                                           | Yes      |             |
-| `refs`            | `object (optional)`                                                                                                                                                 | No       |             |
-| `nets`            | `object (optional)`                                                                                                                                                 | No       |             |
-| `values`          | `object (optional)`                                                                                                                                                 | No       |             |
-| `pinMaps`         | `object (optional)`                                                                                                                                                 | No       |             |
-| `runPostWriteQa`  | `boolean`                                                                                                                                                           | Yes      |             |
-| `confirmWrite`    | `boolean (optional)`                                                                                                                                                | No       |             |
+| Parameter            | Type                                                                                                                                                                | Required | Description                                                                                                                                            |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                                                                                                                                                            | Yes      |                                                                                                                                                        |
+| `mode`               | `'preview'` \| `'apply'`                                                                                                                                            | Yes      |                                                                                                                                                        |
+| `devices`            | `object`                                                                                                                                                            | Yes      |                                                                                                                                                        |
+| `anchor`             | `object (optional)`                                                                                                                                                 | No       |                                                                                                                                                        |
+| `preferredRegion`    | `'upper-left'` \| `'upper-center'` \| `'upper-right'` \| `'center-left'` \| `'center'` \| `'center-right'` \| `'lower-left'` \| `'lower-center'` \| `'lower-right'` | Yes      |                                                                                                                                                        |
+| `margin`             | `number (optional)`                                                                                                                                                 | No       |                                                                                                                                                        |
+| `createNetPorts`     | `boolean`                                                                                                                                                           | Yes      |                                                                                                                                                        |
+| `createWireStubs`    | `boolean`                                                                                                                                                           | Yes      |                                                                                                                                                        |
+| `refs`               | `object (optional)`                                                                                                                                                 | No       |                                                                                                                                                        |
+| `nets`               | `object (optional)`                                                                                                                                                 | No       |                                                                                                                                                        |
+| `values`             | `object (optional)`                                                                                                                                                 | No       |                                                                                                                                                        |
+| `pinMaps`            | `object (optional)`                                                                                                                                                 | No       |                                                                                                                                                        |
+| `runPostWriteQa`     | `boolean`                                                                                                                                                           | Yes      |                                                                                                                                                        |
+| `confirmWrite`       | `boolean (optional)`                                                                                                                                                | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`                                                                                                                                                 | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`                                                                                                                                                | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -7962,6 +8419,8 @@ Returns a JSON object matching the schema:
   safe_region: object;
   design: object;
   post_write_qa: object (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -7975,22 +8434,24 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter         | Type                                                                                                                                                                | Required | Description |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ----------- |
-| `projectId`       | `string`                                                                                                                                                            | Yes      |             |
-| `mode`            | `'preview'` \| `'apply'`                                                                                                                                            | Yes      |             |
-| `devices`         | `object`                                                                                                                                                            | Yes      |             |
-| `anchor`          | `object (optional)`                                                                                                                                                 | No       |             |
-| `preferredRegion` | `'upper-left'` \| `'upper-center'` \| `'upper-right'` \| `'center-left'` \| `'center'` \| `'center-right'` \| `'lower-left'` \| `'lower-center'` \| `'lower-right'` | Yes      |             |
-| `margin`          | `number (optional)`                                                                                                                                                 | No       |             |
-| `createNetPorts`  | `boolean`                                                                                                                                                           | Yes      |             |
-| `createWireStubs` | `boolean`                                                                                                                                                           | Yes      |             |
-| `refs`            | `object (optional)`                                                                                                                                                 | No       |             |
-| `nets`            | `object (optional)`                                                                                                                                                 | No       |             |
-| `values`          | `object (optional)`                                                                                                                                                 | No       |             |
-| `pinMaps`         | `object (optional)`                                                                                                                                                 | No       |             |
-| `runPostWriteQa`  | `boolean`                                                                                                                                                           | Yes      |             |
-| `confirmWrite`    | `boolean (optional)`                                                                                                                                                | No       |             |
+| Parameter            | Type                                                                                                                                                                | Required | Description                                                                                                                                            |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                                                                                                                                                            | Yes      |                                                                                                                                                        |
+| `mode`               | `'preview'` \| `'apply'`                                                                                                                                            | Yes      |                                                                                                                                                        |
+| `devices`            | `object`                                                                                                                                                            | Yes      |                                                                                                                                                        |
+| `anchor`             | `object (optional)`                                                                                                                                                 | No       |                                                                                                                                                        |
+| `preferredRegion`    | `'upper-left'` \| `'upper-center'` \| `'upper-right'` \| `'center-left'` \| `'center'` \| `'center-right'` \| `'lower-left'` \| `'lower-center'` \| `'lower-right'` | Yes      |                                                                                                                                                        |
+| `margin`             | `number (optional)`                                                                                                                                                 | No       |                                                                                                                                                        |
+| `createNetPorts`     | `boolean`                                                                                                                                                           | Yes      |                                                                                                                                                        |
+| `createWireStubs`    | `boolean`                                                                                                                                                           | Yes      |                                                                                                                                                        |
+| `refs`               | `object (optional)`                                                                                                                                                 | No       |                                                                                                                                                        |
+| `nets`               | `object (optional)`                                                                                                                                                 | No       |                                                                                                                                                        |
+| `values`             | `object (optional)`                                                                                                                                                 | No       |                                                                                                                                                        |
+| `pinMaps`            | `object (optional)`                                                                                                                                                 | No       |                                                                                                                                                        |
+| `runPostWriteQa`     | `boolean`                                                                                                                                                           | Yes      |                                                                                                                                                        |
+| `confirmWrite`       | `boolean (optional)`                                                                                                                                                | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`                                                                                                                                                 | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`                                                                                                                                                | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -8015,6 +8476,8 @@ Returns a JSON object matching the schema:
   safe_region: object;
   design: object;
   post_write_qa: object (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -8028,19 +8491,21 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter            | Type                     | Required | Description |
-| -------------------- | ------------------------ | -------- | ----------- |
-| `projectId`          | `string`                 | Yes      |             |
-| `mode`               | `'preview'` \| `'apply'` | Yes      |             |
-| `anchor`             | `object`                 | Yes      |             |
-| `spacing`            | `number (optional)`      | No       |             |
-| `blockName`          | `string (optional)`      | No       |             |
-| `components`         | `object[]`               | Yes      |             |
-| `existingComponents` | `object[]`               | Yes      |             |
-| `netPorts`           | `object[]`               | Yes      |             |
-| `netPortAnchor`      | `object (optional)`      | No       |             |
-| `wires`              | `object[]`               | Yes      |             |
-| `confirmWrite`       | `boolean (optional)`     | No       |             |
+| Parameter            | Type                     | Required | Description                                                                                                                                            |
+| -------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                 | Yes      |                                                                                                                                                        |
+| `mode`               | `'preview'` \| `'apply'` | Yes      |                                                                                                                                                        |
+| `anchor`             | `object`                 | Yes      |                                                                                                                                                        |
+| `spacing`            | `number (optional)`      | No       |                                                                                                                                                        |
+| `blockName`          | `string (optional)`      | No       |                                                                                                                                                        |
+| `components`         | `object[]`               | Yes      |                                                                                                                                                        |
+| `existingComponents` | `object[]`               | Yes      |                                                                                                                                                        |
+| `netPorts`           | `object[]`               | Yes      |                                                                                                                                                        |
+| `netPortAnchor`      | `object (optional)`      | No       |                                                                                                                                                        |
+| `wires`              | `object[]`               | Yes      |                                                                                                                                                        |
+| `confirmWrite`       | `boolean (optional)`     | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`      | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`     | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -8062,6 +8527,8 @@ Returns a JSON object matching the schema:
   summary: string;
   rollback_notes: string[];
   error: string (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -8075,18 +8542,20 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter       | Type                     | Required | Description |
-| --------------- | ------------------------ | -------- | ----------- |
-| `projectId`     | `string`                 | Yes      |             |
-| `mode`          | `'preview'` \| `'apply'` | Yes      |             |
-| `anchor`        | `object`                 | Yes      |             |
-| `spacing`       | `number (optional)`      | No       |             |
-| `groundNetName` | `string`                 | Yes      |             |
-| `inputNetName`  | `string`                 | Yes      |             |
-| `outputNetName` | `string`                 | Yes      |             |
-| `components`    | `object[]`               | Yes      |             |
-| `verifyRail`    | `object (optional)`      | No       |             |
-| `confirmWrite`  | `boolean (optional)`     | No       |             |
+| Parameter            | Type                     | Required | Description                                                                                                                                            |
+| -------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                 | Yes      |                                                                                                                                                        |
+| `mode`               | `'preview'` \| `'apply'` | Yes      |                                                                                                                                                        |
+| `anchor`             | `object`                 | Yes      |                                                                                                                                                        |
+| `spacing`            | `number (optional)`      | No       |                                                                                                                                                        |
+| `groundNetName`      | `string`                 | Yes      |                                                                                                                                                        |
+| `inputNetName`       | `string`                 | Yes      |                                                                                                                                                        |
+| `outputNetName`      | `string`                 | Yes      |                                                                                                                                                        |
+| `components`         | `object[]`               | Yes      |                                                                                                                                                        |
+| `verifyRail`         | `object (optional)`      | No       |                                                                                                                                                        |
+| `confirmWrite`       | `boolean (optional)`     | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`      | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`     | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -8109,6 +8578,8 @@ Returns a JSON object matching the schema:
   rollback_notes: string[];
   error: string (optional);
   verification: object (optional);
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
@@ -8122,15 +8593,17 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter         | Type                                                                                                                                                                | Required | Description |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ----------- |
-| `projectId`       | `string`                                                                                                                                                            | Yes      |             |
-| `mode`            | `'preview'` \| `'apply'`                                                                                                                                            | Yes      |             |
-| `devices`         | `object`                                                                                                                                                            | Yes      |             |
-| `anchor`          | `object (optional)`                                                                                                                                                 | No       |             |
-| `preferredRegion` | `'upper-left'` \| `'upper-center'` \| `'upper-right'` \| `'center-left'` \| `'center'` \| `'center-right'` \| `'lower-left'` \| `'lower-center'` \| `'lower-right'` | Yes      |             |
-| `margin`          | `number (optional)`                                                                                                                                                 | No       |             |
-| `confirmWrite`    | `boolean (optional)`                                                                                                                                                | No       |             |
+| Parameter            | Type                                                                                                                                                                | Required | Description                                                                                                                                            |
+| -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `projectId`          | `string`                                                                                                                                                            | Yes      |                                                                                                                                                        |
+| `mode`               | `'preview'` \| `'apply'`                                                                                                                                            | Yes      |                                                                                                                                                        |
+| `devices`            | `object`                                                                                                                                                            | Yes      |                                                                                                                                                        |
+| `anchor`             | `object (optional)`                                                                                                                                                 | No       |                                                                                                                                                        |
+| `preferredRegion`    | `'upper-left'` \| `'upper-center'` \| `'upper-right'` \| `'center-left'` \| `'center'` \| `'center-right'` \| `'lower-left'` \| `'lower-center'` \| `'lower-right'` | Yes      |                                                                                                                                                        |
+| `margin`             | `number (optional)`                                                                                                                                                 | No       |                                                                                                                                                        |
+| `confirmWrite`       | `boolean (optional)`                                                                                                                                                | No       |                                                                                                                                                        |
+| `targetDocumentUuid` | `string (optional)`                                                                                                                                                 | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated. |
+| `restoreFocus`       | `boolean (optional)`                                                                                                                                                | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                             |
 
 ### Output Format
 
@@ -8154,6 +8627,8 @@ Returns a JSON object matching the schema:
   error: string (optional);
   safe_region: object;
   scaffold: object;
+  targetDocument: object (optional);
+  documentSwitch: object (optional);
 }
 ```
 
