@@ -428,7 +428,9 @@ describe('PCB layer tools (stream F)', () => {
       expect(String((out.errors as string[])[0])).toMatch(/time/i);
       expect(pcb.writes()).toEqual([]);
       const methods = pcb.calls.map((c) => (c.params?.path as string | undefined) ?? c.method);
-      const afterTimeout = methods.slice(methods.indexOf('PCB_PrimitiveFill.getAllPrimitiveId') + 1);
+      const afterTimeout = methods.slice(
+        methods.indexOf('PCB_PrimitiveFill.getAllPrimitiveId') + 1,
+      );
       expect(afterTimeout).toEqual([]);
       expect(pcb.layers.some((l) => l.id === 71)).toBe(true);
     });
