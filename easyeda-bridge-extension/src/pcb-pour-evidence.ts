@@ -59,19 +59,29 @@ function optionalString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value : undefined;
 }
 
+const MALFORMED = Symbol('malformed');
+
+/** Owning Pour id: undefined/null only for plane copper; any other non-id is malformed. */
+function ownerId(value: unknown): string | undefined | typeof MALFORMED {
+  if (value === undefined || value === null) return undefined;
+  return optionalString(value) ?? MALFORMED;
+}
+
 /** Snapshot one Poured primitive, or undefined when it cannot be read. */
 export function pouredRecord(item: unknown, readState: StateReader): PouredRecord | undefined {
   try {
     const pouredId = optionalString(readState(item, 'PrimitiveId'));
     const layer = readState(item, 'Layer');
     const fills = readState(item, 'PourFills');
-    if (!pouredId || typeof layer !== 'number' || !Array.isArray(fills)) return undefined;
+    const pourId = ownerId(readState(item, 'PourPrimitiveId'));
+    if (!pouredId || !Number.isInteger(layer) || !Array.isArray(fills)) return undefined;
+    if (pourId === MALFORMED) return undefined;
     const entries = fills.map(fillEntry);
     if (entries.some((entry) => entry === undefined)) return undefined;
     return {
       pouredId,
-      pourId: optionalString(readState(item, 'PourPrimitiveId')),
-      layer,
+      pourId,
+      layer: layer as number,
       // Only filled entries are copper; fill:false geometry stays in the signature.
       fillCount: entries.filter((entry) => entry?.[2] === true).length,
       signature: JSON.stringify([fills.length, entries]),
@@ -81,8 +91,18 @@ export function pouredRecord(item: unknown, readState: StateReader): PouredRecor
   }
 }
 
+/** Every record read and every Poured id unique: anything else is no inventory at all. */
+function completeRecords(
+  records: ReadonlyArray<PouredRecord | undefined>,
+): PouredRecord[] | undefined {
+  if (records.some((record) => record === undefined)) return undefined;
+  const complete = records as PouredRecord[];
+  const ids = new Set(complete.map((record) => record.pouredId));
+  return ids.size === complete.length ? complete : undefined;
+}
+
 /** Snapshot every Poured primitive; undefined (never empty) when the inventory is unreadable,
- * TIMED_OUT when the native read timed out. */
+ * incomplete or has duplicate ids, TIMED_OUT when the native read timed out. */
 export async function readPouredRecords(
   pouredClass: unknown,
   readState: StateReader,
@@ -92,10 +112,7 @@ export async function readPouredRecords(
   try {
     const items: unknown = await (getAll as () => Promise<unknown>).call(pouredClass);
     if (!Array.isArray(items)) return undefined;
-    const records = items.map((item) => pouredRecord(item, readState));
-    return records.every((record) => record !== undefined)
-      ? (records as PouredRecord[])
-      : undefined;
+    return completeRecords(items.map((item) => pouredRecord(item, readState)));
   } catch (error) {
     return isNativeTimeout(error) ? TIMED_OUT : undefined;
   }
@@ -150,32 +167,63 @@ export function attributeFill(records: readonly PouredRecord[], pourId: string):
 
 /**
  * rebuildCopperRegions / rebuildCopperRegionsByLayer return value grouped by owning Pour id
- * (getState_PourPrimitiveId). undefined when it is not an array or any record is unreadable:
- * an unreadable return is never evidence that a pour was rebuilt.
+ * (getState_PourPrimitiveId). undefined when it is not an array, any record is unreadable or
+ * a Poured id repeats: an unreadable return is never evidence that a pour was rebuilt.
  */
 export function returnedPouredByPour(
   returned: unknown,
   readState: StateReader,
 ): Map<string, PouredRecord[]> | undefined {
   if (!Array.isArray(returned)) return undefined;
-  const records = returned.map((item) => pouredRecord(item, readState));
-  if (records.some((record) => record === undefined)) return undefined;
+  const records = completeRecords(returned.map((item) => pouredRecord(item, readState)));
+  if (!records) return undefined;
   const grouped = new Map<string, PouredRecord[]>();
-  for (const record of records as PouredRecord[]) {
+  for (const record of records) {
     if (record.pourId === undefined) continue;
     grouped.set(record.pourId, [...(grouped.get(record.pourId) ?? []), record]);
   }
   return grouped;
 }
 
-/** The pour's returned Poured records are all attributed to it in the post-state read. */
-export function returnedMatchesPostState(
-  returned: readonly PouredRecord[] | undefined,
-  post: PourAttribution,
-): boolean {
+/**
+ * How a pour's returned Poured records compare with the readable pre/post inventories:
+ * - matched: every returned record is filled copper owned by the pour and reads back with the
+ *   same id, owner, layer, fill count and geometry signature; the post-state holds no other
+ *   copper for the pour; and at least one record is not identical old (pre-state) copper.
+ * - missing: nothing returned for the pour. unfilled: a returned record has no fill === true
+ *   entry. post-state-mismatch: the returned and post-state copper differ.
+ *   unchanged-copper: every returned record is identical to pre-state copper, so the return
+ *   is indistinguishable from stale objects and proves no rebuild.
+ */
+export type ReturnedFillGrade =
+  'matched' | 'missing' | 'unfilled' | 'post-state-mismatch' | 'unchanged-copper';
+
+function sameRecord(a: PouredRecord, b: PouredRecord): boolean {
   return (
-    returned !== undefined &&
-    returned.length > 0 &&
-    returned.every((record) => post.pouredIds.includes(record.pouredId))
+    a.pouredId === b.pouredId &&
+    a.pourId === b.pourId &&
+    a.layer === b.layer &&
+    a.fillCount === b.fillCount &&
+    a.signature === b.signature
   );
+}
+
+export function gradeReturnedFill(
+  pourId: string,
+  returned: readonly PouredRecord[] | undefined,
+  post: readonly PouredRecord[],
+  pre: readonly PouredRecord[],
+): ReturnedFillGrade {
+  if (!returned || returned.length === 0) return 'missing';
+  if (returned.some((record) => record.pourId !== pourId || record.fillCount === 0)) {
+    return 'unfilled';
+  }
+  // Ids are unique in both lists, so equal length plus a match for each is set equality.
+  const owned = post.filter((record) => record.pourId === pourId);
+  const exact =
+    owned.length === returned.length &&
+    returned.every((record) => owned.some((item) => sameRecord(record, item)));
+  if (!exact) return 'post-state-mismatch';
+  const stale = returned.every((record) => pre.some((item) => sameRecord(record, item)));
+  return stale ? 'unchanged-copper' : 'matched';
 }

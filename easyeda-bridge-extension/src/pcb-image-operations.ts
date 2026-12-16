@@ -219,7 +219,8 @@ export function createPcbImageOperations(
         t.invert,
       );
     } catch (error) {
-      throw fail('IMAGE_TRACE_FAILED', `Image trace failed: ${message(error)}`);
+      const data = isNativeTimeout(error) ? { timedOut: true } : undefined;
+      throw fail('IMAGE_TRACE_FAILED', `Image trace failed: ${message(error)}`, data);
     }
     if (polygon === undefined || polygon === null) {
       throw fail('IMAGE_TRACE_FAILED', 'convertImageToComplexPolygon returned no polygon.');
@@ -227,13 +228,15 @@ export function createPcbImageOperations(
     return polygon;
   }
 
-  /** Image ids; undefined when unreadable, TIMED_OUT when the read timed out. */
+  /** Image ids; undefined when unreadable, blank or repeated (an incomplete inventory),
+   * TIMED_OUT when the read timed out. */
   async function readIds(image: unknown): Promise<IdRead> {
     try {
       const ids = await invoke(image, 'getAllPrimitiveId');
-      return Array.isArray(ids) && ids.every((id) => typeof id === 'string')
-        ? new Set(ids as string[])
-        : undefined;
+      if (!Array.isArray(ids)) return undefined;
+      const valid = ids.every((id) => typeof id === 'string' && id.trim() !== '');
+      const set = new Set(ids as string[]);
+      return valid && set.size === ids.length ? set : undefined;
     } catch (error) {
       return isNativeTimeout(error) ? TIMED_OUT : undefined;
     }
@@ -367,6 +370,11 @@ export function createPcbImageOperations(
       errors.push('Image.get returned nothing for the new image.');
       return undefined;
     }
+    const readId = readState(image, 'PrimitiveId');
+    if (readId !== id) {
+      errors.push(`Image.get(${id}) returned primitive ${JSON.stringify(readId ?? null)}.`);
+      return undefined;
+    }
     const state = readBackState(image);
     const ok =
       state.layer === request.layer && near(state.x, request.x) && near(state.y, request.y);
@@ -470,7 +478,10 @@ export function createPcbImageOperations(
     await requireFocus(guard);
     const baseline = await readIds(runtime.image);
     const before = baseline === TIMED_OUT ? undefined : baseline;
-    if (!before) throw fail('INVENTORY_UNREADABLE', 'Image ids unreadable; nothing written.');
+    if (!before) {
+      const data = baseline === TIMED_OUT ? { timedOut: true } : undefined;
+      throw fail('INVENTORY_UNREADABLE', 'Image ids unreadable; nothing written.', data);
+    }
     await requireFocus(guard);
     const run: ImageRun = { runtime, request, before, guard, errors: [], timeouts: [] };
     const created = await createImage(run, polygon);
