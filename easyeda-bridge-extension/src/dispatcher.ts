@@ -46,6 +46,7 @@ import { createPcbImageOperations } from './pcb-image-operations.js';
 import { createPcbPourOperations } from './pcb-pour-operations.js';
 import { createCopperWriteLatch } from './copper-write-latch.js';
 import { createStagedFileStore } from './staged-file-store.js';
+import { createSchematicCbbOperations } from './schematic-cbb-operations.js';
 import { createSysCompareOperations } from './sys-compare-operations.js';
 import { createSysFileOperations } from './sys-file-operations.js';
 import {
@@ -2255,6 +2256,13 @@ export function createDispatcher(toolkit: DispatcherToolkit): Dispatcher {
       readFirstPath,
       createBridgeError: newBridgeError,
       isRecord,
+    }),
+    schematicCbbOperations: createSchematicCbbOperations({
+      callFirst,
+      createBridgeError: newBridgeError,
+      isRecord,
+      assertTarget: (method, params) =>
+        assertExpectedDocument(method, params, readFirstPath, newBridgeError),
     }),
   });
   textAlignModeCache.clear();
