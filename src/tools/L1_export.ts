@@ -1,4 +1,3 @@
-import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
@@ -15,7 +14,7 @@ import {
   type DesignFileKind,
   validateDesignFile,
 } from './design-file-validation.js';
-import { isCanonicalBase64 } from './bridge-file-transfer.js';
+import { isCanonicalBase64, isFileRefusal, writeArtifactFile } from './bridge-file-transfer.js';
 
 interface BinaryBridgeResult {
   base64?: string;
@@ -35,6 +34,8 @@ interface WriteExportResult {
   ok: boolean;
   filePath?: string;
   byteLength?: number;
+  /** SHA-256 of the bytes written (never re-read from the path). */
+  sha256?: string;
   error?: string;
 }
 
@@ -139,6 +140,13 @@ function unsupportedPdfOption(scope: string, orientation: string | undefined): s
  * method that returns plain structured data instead of a file) may return
  * non-binary JSON instead — that is written as formatted JSON so the tool's
  * `exported`/`file_path` contract stays meaningful either way.
+ *
+ * Delivery goes through the shared hardened `writeArtifactFile` (realpath-confined
+ * directories, O_CREAT|O_EXCL|O_NOFOLLOW, descriptor identity check): a junction or link
+ * below ARTIFACT_DIR cannot redirect the write, and an existing file is never overwritten.
+ * A caller-chosen `requestedPath` (relative paths resolve against ARTIFACT_DIR) that already
+ * exists is refused with FILE_EXISTS; a default name gets a `-<n>` suffix instead, matching
+ * `deliverFile`.
  */
 function writeExportPayload(
   ctx: ToolContext,
@@ -172,19 +180,24 @@ function writeExportPayload(
     buffer = Buffer.from(JSON.stringify(data, null, 2), 'utf-8');
   }
 
-  const artifactDir = path.resolve(ctx.config.artifactDir);
-  const target = requestedPath ? path.resolve(requestedPath) : path.resolve(artifactDir, fileName);
-  const relative = path.relative(artifactDir, target);
-  if (relative.startsWith('..') || path.isAbsolute(relative)) {
-    return { ok: false, error: 'File path must be inside the artifact directory.' };
+  const written = writeArtifactFile(ctx, requestedPath || fileName, buffer, {
+    uniqueName: !requestedPath,
+  });
+  if (isFileRefusal(written)) {
+    // Hosted Cloud never had a way to hand a server-side ARTIFACT_DIR file to the client (no
+    // resource or download route), so a hosted file export is refused rather than stranded.
+    const hint =
+      written.code === 'HOSTED_FILE_UNSUPPORTED'
+        ? ' The client could not retrieve a file written on the hosted server; run this export from a local MCP server.'
+        : '';
+    return { ok: false, error: `${written.code}: ${written.message}${hint}` };
   }
-
-  const parentDir = path.dirname(target);
-  if (!fs.existsSync(parentDir)) {
-    fs.mkdirSync(parentDir, { recursive: true });
-  }
-  fs.writeFileSync(target, buffer);
-  return { ok: true, filePath: target, byteLength: buffer.byteLength };
+  return {
+    ok: true,
+    filePath: written.filePath,
+    byteLength: buffer.byteLength,
+    sha256: createHash('sha256').update(buffer).digest('hex'),
+  };
 }
 
 type DesignFileDelivery = 'file' | 'inline';
@@ -1168,9 +1181,7 @@ function registerExportTools(
           file_type: fileType,
           file_path: written.filePath,
           byte_length: written.byteLength,
-          sha256: createHash('sha256')
-            .update(fs.readFileSync(written.filePath as string))
-            .digest('hex'),
+          sha256: written.sha256,
           exported: true,
         };
       } catch (err) {

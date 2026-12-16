@@ -62,6 +62,8 @@ EASYEDA_CDP_ALLOW_WRITES=true
 
 Use this only with a disposable EasyEDA project. The MCP tool must still pass its normal confirmation and authorization checks.
 
+The same gate covers native `api.call`. With `EASYEDA_CDP_ALLOW_WRITES` unset, `api.call` runs only reviewed read-only method shapes: a method named exactly `get` or `getAll`, or one starting with `get`, `is` or `list` followed by an upper-case letter or digit, such as `PCB_PrimitiveLine.getAll` or `DMT_SelectControl.getCurrentDocumentInfo`. The `get*OrderUrl` methods of `PCB_ManufactureData` and `SCH_ManufactureData` are excluded because they silently confirm an order. Every other path, for example `PCB_PrimitiveLine.delete`, `PCB_Document.save` or `PCB_Document.beginCommandGroup`, is refused before anything is evaluated in the renderer. The refusal carries code `BRIDGE_REQUEST_INVALID` (`data.reason: CDP_WRITES_DISABLED`), so write tools report it as `not_attempted`. Mapped write methods use the same refusal code.
+
 Unmapped methods that look mutating are blocked by a separate, stronger gate:
 
 ```bash

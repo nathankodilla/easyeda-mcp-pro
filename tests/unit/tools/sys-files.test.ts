@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { registerSysFileTools } from '../../../src/tools/L1_sys_files.js';
 import {
   ToolRegistry,
@@ -191,6 +192,61 @@ describe('easyeda_project_import', () => {
     const out = await run(NAME, { filePath: 'large.zip', mode: 'apply', confirmWrite: true });
     expect(out).toMatchObject({ writeOutcome: 'not_attempted', errorCode: 'STAGING_FAILED' });
     expect(call.mock.calls.every(([m]) => m === 'sys.stageFile')).toBe(true);
+  });
+
+  it('refuses library overwrite options before any bridge call (codex-r3 #8)', async () => {
+    const { run, registry, call } = setup();
+    const input = {
+      filePath: 'board.zip',
+      librariesImport: { ownerTeamUuid: 'T', updateExistingLibrariesWithTheSameName: true },
+      mode: 'apply',
+      confirmWrite: true,
+    };
+    const parsed = registry.get(NAME)!.inputSchema.safeParse(input);
+    expect(parsed.success).toBe(false);
+    expect(JSON.stringify(parsed.error?.issues)).toContain('easyeda_library_import');
+    await expect(run(NAME, input)).rejects.toThrow(/easyeda_library_import/);
+    expect(call).not.toHaveBeenCalled();
+    expect(
+      registry.get(NAME)!.inputSchema.safeParse({
+        ...input,
+        librariesImport: { ownerTeamUuid: 'T', updateExistingLibrariesWithTheSameName: false },
+      }).success,
+    ).toBe(true);
+  });
+
+  it('documents that library extraction needs only project scope (per-tool scopes)', () => {
+    const { registry } = setup();
+    const tool = registry.get(NAME)!;
+    expect(getRequiredToolScopes(tool)).toEqual(['project:write']);
+    expect(tool.description).toMatch(/extracted library items need only project scope/);
+    expect(JSON.stringify(z.toJSONSchema(tool.inputSchema, { io: 'input' }))).toMatch(
+      /Known gap: tool scopes are checked per tool/,
+    );
+  });
+
+  it.each([
+    ['librariesImport', { librariesImport: { ownerTeamUuid: 'T' } }],
+    ['ExtractLibraries', { props: { importOption: 'ExtractLibraries' } }],
+    [
+      'ImportDocumentExtractLibraries',
+      { props: { importOption: 'ImportDocumentExtractLibraries' } },
+    ],
+  ])('never reports %s library extraction as verified (codex-r3 #8)', async (_label, extra) => {
+    const call = vi.fn(async () => ({ project: { uuid: 'P9' }, readBack: { uuid: 'P9' } }));
+    const { run } = setup(call);
+    const out = await run(NAME, {
+      filePath: 'board.zip',
+      ...extra,
+      mode: 'apply',
+      confirmWrite: true,
+    });
+    expect(out).toMatchObject({
+      writeOutcome: 'applied',
+      verified: false,
+      project: { uuid: 'P9' },
+    });
+    expect(out.warnings.join(' ')).toMatch(/extracted library items are not read back/);
   });
 
   it('rejects files outside ARTIFACT_DIR and offline local-path targets', async () => {

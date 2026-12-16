@@ -313,6 +313,11 @@ const PROJECT_FILE_TYPES = [
 
 const ALTIUM_TYPES: readonly string[] = ['Altium Designer', 'Protel'];
 
+const LIBRARY_OVERWRITE_REFUSAL =
+  'easyeda_project_import cannot overwrite existing libraries ' +
+  '(updateExistingLibrariesWithTheSameName must be false or omitted). Use ' +
+  'easyeda_library_import to overwrite same-name library items.';
+
 const projectImportInput = z
   .object({
     ...fileSourceShape,
@@ -356,10 +361,24 @@ const projectImportInput = z
         symbolClassification: z.array(z.string().max(128)).max(8).optional(),
         footprintClassification: z.array(z.string().max(128)).max(8).optional(),
         createDeviceForSingleSymbol: z.boolean().optional(),
-        updateExistingLibrariesWithTheSameName: z.boolean().optional(),
+        // codex-r3 #8: overwriting same-name team libraries is a library mutation this
+        // project-scoped, non-destructive tool is not authorized for; only false is accepted.
+        updateExistingLibrariesWithTheSameName: z
+          .literal(false, { error: LIBRARY_OVERWRITE_REFUSAL })
+          .optional()
+          .describe(
+            'Only false is accepted. To overwrite same-name library items, import the ' +
+              'library with easyeda_library_import (library scope, destructive).',
+          ),
       })
       .strict()
-      .optional(),
+      .optional()
+      .describe(
+        'Library extraction settings; extracted library items are not read back or verified. ' +
+          'Known gap: tool scopes are checked per tool, not per call, so extracting new items ' +
+          'into a team library needs only project write scope. Prefer easyeda_library_import ' +
+          '(library scope) for .elibz/.elibz2, Altium or T/DISA library files.',
+      ),
     ...applyModeShape,
   })
   .refine(validSource, sourceRefinement);
@@ -398,15 +417,59 @@ function nativeSaveTo(saveTo: ProjectImportInput['saveTo']): Record<string, unkn
   };
 }
 
+const EXTRACTING_OPTIONS: readonly string[] = [
+  'ExtractLibraries',
+  'ImportDocumentExtractLibraries',
+];
+
+/**
+ * True when the import may also write library items (codex-r3 #8). The project read-back does
+ * not cover them, so such an import is never reported as verified.
+ */
+function requestsLibraryExtraction(input: ProjectImportInput): boolean {
+  return (
+    input.librariesImport !== undefined ||
+    EXTRACTING_OPTIONS.includes(input.props?.importOption ?? '')
+  );
+}
+
 function projectWarnings(input: ProjectImportInput): string[] {
+  const warnings: string[] = [];
   const altiumOnly = input.props?.viaSolderMaskExpansion ?? input.props?.boardOutlineSource;
-  if (altiumOnly === undefined || ALTIUM_TYPES.includes(input.fileType ?? '')) return [];
-  return ['viaSolderMaskExpansion/boardOutlineSource only apply to Altium Designer or Protel.'];
+  if (altiumOnly !== undefined && !ALTIUM_TYPES.includes(input.fileType ?? '')) {
+    warnings.push(
+      'viaSolderMaskExpansion/boardOutlineSource only apply to Altium Designer or Protel.',
+    );
+  }
+  if (requestsLibraryExtraction(input)) {
+    warnings.push(
+      'Library extraction was requested; extracted library items are not read back, so only ' +
+        'the imported project was confirmed and the import is not reported as verified.',
+    );
+  }
+  return warnings;
 }
 
 const PROJECT_HINT =
   'Run easyeda_project_list and look for the imported project before any retry. ' +
   'No automatic retry was made.';
+
+/** The returned project was read back and is the requested target. */
+function projectConfirmed(
+  input: ProjectImportInput,
+  project: ReturnType<typeof briefProject.safeParse>,
+  rawReadBack: unknown,
+): boolean {
+  const readBack = briefProject.safeParse(rawReadBack);
+  const expected =
+    input.saveTo?.kind === 'existing_project' ? input.saveTo.projectUuid : project.data?.uuid;
+  return (
+    project.success &&
+    readBack.success &&
+    readBack.data.uuid === project.data.uuid &&
+    project.data.uuid === expected
+  );
+}
 
 function projectReply(input: ProjectImportInput, prepared: Prepared, raw: unknown) {
   const reply = (raw ?? {}) as { project?: unknown; readBack?: unknown };
@@ -429,21 +492,15 @@ function projectReply(input: ProjectImportInput, prepared: Prepared, raw: unknow
     });
   }
   const project = briefProject.safeParse(reply.project);
-  const readBack = briefProject.safeParse(reply.readBack);
-  const expected =
-    input.saveTo?.kind === 'existing_project' ? input.saveTo.projectUuid : project.data?.uuid;
-  const confirmed =
-    project.success &&
-    readBack.success &&
-    readBack.data.uuid === project.data.uuid &&
-    project.data.uuid === expected;
+  const confirmed = projectConfirmed(input, project, reply.readBack);
   return {
     ...envelope('apply', prepared.source, {
       ...base,
       success: confirmed,
       status: confirmed ? 'applied' : 'unverified',
       writeOutcome: confirmed ? 'applied' : 'unknown',
-      verified: confirmed,
+      // Verification covers only what was read back: the project, never extracted libraries.
+      verified: confirmed && !requestsLibraryExtraction(input),
       ...(confirmed
         ? {}
         : {
@@ -1011,9 +1068,10 @@ const TOOLS: ToolDefinition[] = [
     name: 'easyeda_project_import',
     title: 'Import a project file into EasyEDA',
     description:
-      'Preview or import a project file (EasyEDA, Altium, KiCad, EAGLE, OrCAD, PADS and more) from ' +
+      'Preview or import a project file (EasyEDA, Altium, KiCad, EAGLE, PADS, ...) from ' +
       'ARTIFACT_DIR or base64 into a new or existing project. Apply needs confirmWrite, reads the ' +
-      'project back and never retries; a timeout is an unknown outcome.',
+      'project back, never retries; a timeout is unknown. Never overwrites libraries. Gap: ' +
+      'extracted library items need only project scope, unverified.',
     profile: 'full',
     evidence: ['pro-api-types', 'inferred'],
     risk: 'high',
