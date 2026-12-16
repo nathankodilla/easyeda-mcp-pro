@@ -40,6 +40,7 @@ import { registerPcbPourTools } from './L1_pcb_pour.js';
 import { registerSysFileTools } from './L1_sys_files.js';
 import { registerPcbEditTools } from './L1_pcb_edit.js';
 import { registerPcbCommandGroupTools } from './L1_pcb_command_group.js';
+import { registerPcbPanelizeTools } from './L1_pcb_panelize.js';
 import { registerEditorViewTools } from './L1_editor_view.js';
 import { registerDrcDetailsTools } from './L1_drc_details.js';
 import { registerPcbRulesEditTools } from './L1_pcb_rules_edit.js';
@@ -88,6 +89,7 @@ export function registerBuiltinTools(registry: ToolRegistry, config: EnvConfig):
   registerSysFileTools(registry, config);
   registerPcbEditTools(registry, config);
   registerPcbCommandGroupTools(registry, config);
+  registerPcbPanelizeTools(registry, config);
   registerEditorViewTools(registry, config);
   registerDrcDetailsTools(registry, config);
   registerPcbRulesEditTools(registry, config);

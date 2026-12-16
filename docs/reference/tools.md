@@ -113,6 +113,7 @@ These tools are profile-gated. Set the `TOOL_PROFILE` environment variable to en
 | `easyeda_pcb_manage_pad_pair_group`                | `full`         | `medium` | Preview or apply create, delete, rename, add_pairs or remove_pairs on a PCB pad-pair group. Apply needs confirmWrite and compares the group list afterwards; without a native getter the result stays unverified.                                                                                                            |
 | `easyeda_pcb_modify_component`                     | `full`         | `medium` | Preview or apply a PCB component transform for top/bottom side, native X/Y coordinates in mils, and rotation in degrees. Apply requires confirmation, captures a transaction snapshot, verifies fresh native read-back, and restores on mismatch. EasyEDA Pro has no independent component mirror field.                     |
 | `easyeda_pcb_modify_primitive`                     | `full`         | `medium` | Preview or modify typed properties of one PCB line, arc, via, string, region, pour, fill, dimension, pad, polyline or component (pro-api-types@0.4.33). Apply needs confirmWrite, runs in a command group, compares read-back and rolls back a mismatch.                                                                     |
+| `easyeda_pcb_panelize`                             | `full`         | `medium` | Preview or apply PCB panelization through an alpha native API: create a rows by columns panel with V-cut or stamp-hole joins, rails, tooling holes and fiducials, or modify a panel. Lengths in mil. Apply needs confirmWrite. onlyOutline false copies the board contents.                                                  |
 | `easyeda_pcb_place_batch`                          | `full`         | `high`   | Compact placement results for up to 64 existing PCB components. Each apply executes the existing transactional component transform and checks native read-back. Stops at the first failure; previous successful placements are NOT rolled back as a group. Use smaller batches as needed.                                    |
 | `easyeda_pcb_place_component`                      | `full`         | `high`   | Preview or place a library device or footprint on the active PCB (native mil, beta create API). Apply needs confirmWrite, lists parts before and after, and succeeds only for one new part at the requested x, y and layer. Create has hung on earlier runtimes: a timeout gets one read-back and an honest outcome.         |
 | `easyeda_pcb_place_component_group`                | `full`         | `high`   | Create a high-level, constraint-checked placement plan for a group of components and optionally apply it after explicit confirmation.                                                                                                                                                                                        |
@@ -4432,6 +4433,61 @@ Returns a JSON object matching the schema:
 
 - `plan`: Native write calls this request maps to.
 - `targetPcbUuid`: Pinned PCB document every native call targeted.
+
+---
+
+## `easyeda_pcb_panelize`
+
+**Profile:** `full` | **Risk Level:** `medium`
+
+> Preview or apply PCB panelization through an alpha native API: create a rows by columns panel with V-cut or stamp-hole joins, rails, tooling holes and fiducials, or modify a panel. Lengths in mil. Apply needs confirmWrite. onlyOutline false copies the board contents.
+
+### Input Parameters
+
+| Parameter                   | Type                     | Required | Description                                                                                 |
+| --------------------------- | ------------------------ | -------- | ------------------------------------------------------------------------------------------- |
+| `mode`                      | `'preview'` \| `'apply'` | Yes      | preview reads state and validates only; apply writes and needs confirmWrite=true.           |
+| `action`                    | `'create'` \| `'modify'` | Yes      | create builds a new panel; modify changes an existing panel render primitive.               |
+| `renderPrimitiveId`         | `string (optional)`      | No       | modify only: the renderPrimitiveId a create returned.                                       |
+| `params`                    | `object`                 | Yes      | IPCB_PanelizeParam fields; omitted ones keep the native default (create) or value (modify). |
+| `confirmWrite`              | `'true' (optional)`      | No       | Must be the literal boolean true to allow mode=apply.                                       |
+| `expectedPcbUuid`           | `string (optional)`      | No       | Expected focused PCB document UUID; reject a different focused PCB before a write.          |
+| `expectedSchematicPageUuid` | `string (optional)`      | No       | Expected focused schematic page UUID; reject a different focused page before a write.       |
+
+### Output Format
+
+Returns a JSON object matching the schema:
+
+```ts
+{
+  mode: 'preview' | 'apply';
+  writeOutcome: 'not_attempted' | 'applied' | 'not_applied' | 'unknown';
+  verified: boolean;
+  readBack: any (optional);
+  rollback: 'not_needed' | 'compensated' | 'partial' | 'failed' (optional);
+  evidence: object;
+  errors: string[];
+  action: 'create' | 'modify';
+  plan: object[];
+  targetPcbUuid: string (optional);
+  params: Record<string, any>;
+  renderPrimitiveId: string (optional);
+  primitiveIds: string[] (optional);
+  primitiveIdCount: number (optional);
+  ownership: object (optional);
+  presence: object (optional);
+  comparison: object[] (optional);
+  compensation: object (optional);
+  commandGroup: object (optional);
+  warnings: string[];
+  targetDocument: object (optional);
+}
+```
+
+**Output field semantics:**
+
+- `params`: Normalized native params (mil).
+- `primitiveIds`: Returned generated ids (first 500).
 
 ---
 
