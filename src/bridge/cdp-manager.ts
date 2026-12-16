@@ -12,7 +12,9 @@ import {
   assertCdpApiPathSupported,
   cdpBinaryResultBudget,
   cdpRequestInvalid,
+  cdpWritesDisabled,
   clampCdpApiResultDepth,
+  isCdpReadOnlyApiPath,
 } from './cdp-api-contract.js';
 import {
   BRIDGE_CONTRACT_VERSION,
@@ -475,7 +477,9 @@ export class CdpBridgeManager extends EventEmitter {
     }
 
     if (method === 'api.call') {
+      // Validate (pure, nothing sent), then the write gate, then the one evaluation.
       const expression = this.apiCallExpression(params);
+      this.requireApiCallAllowed(params);
       return unwrapCdpSheetResult(await this.evaluateObject(expression, timeoutMs));
     }
 
@@ -1030,11 +1034,19 @@ export class CdpBridgeManager extends EventEmitter {
   }
 
   private requireMappedWriteAllowed(method: string): void {
-    if (process.env.EASYEDA_CDP_ALLOW_WRITES !== 'true') {
-      throw new Error(
-        `CDP mapped write method "${method}" requires EASYEDA_CDP_ALLOW_WRITES=true. Use only on a disposable EasyEDA test project.`,
-      );
-    }
+    if (process.env.EASYEDA_CDP_ALLOW_WRITES !== 'true') throw cdpWritesDisabled(method);
+  }
+
+  /**
+   * api.call write gate (codex-r3 #2): any path that is not a reviewed read-only method shape
+   * (isCdpReadOnlyApiPath) needs EASYEDA_CDP_ALLOW_WRITES=true, checked before anything is
+   * evaluated. Runs after apiCallExpression has validated the path and arguments.
+   */
+  private requireApiCallAllowed(params: unknown): void {
+    const record = cdpParamsRecord(params);
+    const target = record.path ?? record.method ?? record.name;
+    if (typeof target !== 'string' || !target || isCdpReadOnlyApiPath(target)) return;
+    this.requireMappedWriteAllowed(`api.call ${target}`);
   }
 
   private searchDeviceExpression(params: unknown): string {

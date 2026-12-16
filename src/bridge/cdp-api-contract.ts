@@ -22,6 +22,44 @@ export function cdpRequestInvalid(message: string): Error {
 }
 
 /**
+ * Method names reviewed as read-only for the CDP `api.call` write gate (codex-r3 #2).
+ *
+ * `api.call` reaches every DMT_/SCH_/PCB_/LIB_ `Class.method`, so it is gated like the mapped
+ * CDP writes: only these reviewed read shapes run while EASYEDA_CDP_ALLOW_WRITES is unset, and
+ * every other path (create/modify/delete/save/import/begin..., or anything unrecognized) must
+ * pass the mapped-write gate before Runtime.evaluate. Accepted method names: exactly
+ * `get` / `getAll`, or a `get` / `is` / `list` prefix followed by an upper-case letter or digit
+ * (getAllPrimitiveId, getCurrentDocumentInfo, get3DFile, isLibNotReadyError, ...).
+ *
+ * Reviewed exceptions in pro-api-types-0.4.33.d.ts: `PCB_ManufactureData` /
+ * `SCH_ManufactureData` `get*OrderUrl` silently auto-confirm an order and generate order data
+ * before returning the order page URL, so they stay behind the write gate.
+ */
+const CDP_READ_ONLY_METHOD_RE = /^(?:get|getAll|(?:get|is|list)[A-Z0-9]\w*)$/;
+const CDP_READ_LIKE_WRITE_METHOD_RE = /OrderUrl$/;
+
+/** True for an api.call `Class.method` path whose method is a reviewed read-only shape. */
+export function isCdpReadOnlyApiPath(path: string): boolean {
+  const parts = path.split('.');
+  const method = parts.length === 2 ? parts[1] : undefined;
+  if (!method) return false;
+  return CDP_READ_ONLY_METHOD_RE.test(method) && !CDP_READ_LIKE_WRITE_METHOD_RE.test(method);
+}
+
+/**
+ * Pre-send refusal for a CDP write while EASYEDA_CDP_ALLOW_WRITES is not `true`. The code is
+ * BRIDGE_REQUEST_INVALID (a recognized not-sent code), so callers classify it as not attempted.
+ */
+export function cdpWritesDisabled(method: string): Error {
+  return Object.assign(
+    new Error(
+      `CDP mapped write method "${method}" requires EASYEDA_CDP_ALLOW_WRITES=true. Use only on a disposable EasyEDA test project.`,
+    ),
+    { code: 'BRIDGE_REQUEST_INVALID', data: { reason: 'CDP_WRITES_DISABLED' } },
+  );
+}
+
+/**
  * Native schematic text deletion stays disabled, as in the extension's apiCall
  * (system-api-operations.ts): neither API is enabled until a disposable-project cold-reopen
  * test proves persistence. Same case-insensitive exact match and code; refused before

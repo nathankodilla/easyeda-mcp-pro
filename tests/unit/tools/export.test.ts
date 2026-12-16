@@ -50,6 +50,15 @@ function zipWithEntries(names: string[]): Buffer {
   return Buffer.concat([...locals, directory, eocd]);
 }
 
+/** Remove a junction/symlink itself, never the directory it points at. */
+function removeLink(link: string): void {
+  try {
+    fs.unlinkSync(link);
+  } catch {
+    fs.rmSync(link, { force: true });
+  }
+}
+
 describe('Export Tools', () => {
   let registry: ToolRegistry;
   let context: ToolContext;
@@ -397,6 +406,51 @@ describe('Export Tools', () => {
 
     expect(result?.exported).toBe(false);
     expect(result?.not_available).toBe(true);
+  });
+
+  it('legacy exports never write through a junction and never overwrite an explicit path', async (testCtx) => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'export-legacy-outside-'));
+    try {
+      fs.writeFileSync(path.join(outside, 'board.zip'), 'outside');
+      try {
+        fs.symlinkSync(outside, path.join(tmpArtifactDir, 'out'), 'junction');
+      } catch {
+        testCtx.skip();
+      }
+      bridgeCall.mockResolvedValue({ base64: Buffer.from('gerber bytes').toString('base64') });
+      const gerbers = registry.get('easyeda_export_gerbers')!;
+
+      const redirected = await gerbers.handler(context, {
+        projectId: 'proj-123',
+        filePath: path.join(tmpArtifactDir, 'out', 'board.zip'),
+      });
+      expect(redirected).toMatchObject({ exported: false, not_available: true });
+      expect(fs.readFileSync(path.join(outside, 'board.zip'), 'utf8')).toBe('outside');
+
+      const existing = path.join(tmpArtifactDir, 'existing.zip');
+      fs.writeFileSync(existing, 'previous');
+      const overwrite = await gerbers.handler(context, {
+        projectId: 'proj-123',
+        filePath: existing,
+      });
+      expect(overwrite).toMatchObject({ exported: false, not_available: true });
+      expect(overwrite?.error).toMatch(/FILE_EXISTS/);
+      expect(fs.readFileSync(existing, 'utf8')).toBe('previous');
+    } finally {
+      removeLink(path.join(tmpArtifactDir, 'out'));
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('legacy exports number a repeated default name instead of overwriting', async () => {
+    bridgeCall.mockResolvedValue({ base64: Buffer.from('gerber bytes').toString('base64') });
+    const gerbers = registry.get('easyeda_export_gerbers')!;
+
+    const first = await gerbers.handler(context, { projectId: 'proj-123' });
+    const second = await gerbers.handler(context, { projectId: 'proj-123' });
+
+    expect(first?.artifact_path).toBe(path.join(tmpArtifactDir, 'proj-123-gerbers.zip'));
+    expect(second?.artifact_path).toBe(path.join(tmpArtifactDir, 'proj-123-gerbers-1.zip'));
   });
 
   it('enforces containment against ARTIFACT_DIR derived from DATA_DIR', async () => {
@@ -846,7 +900,58 @@ describe('Export Tools', () => {
       });
 
       expect(result).toMatchObject({ exported: false, not_available: true });
-      expect(result?.error).toMatch(/inside the artifact directory/);
+      expect(result?.error).toMatch(/PATH_NOT_ALLOWED/);
+    });
+
+    it('never writes through a junction below ARTIFACT_DIR that leaves it', async (testCtx) => {
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'export-outside-'));
+      try {
+        fs.writeFileSync(path.join(outside, 'result.svg'), 'outside');
+        try {
+          fs.symlinkSync(outside, path.join(tmpArtifactDir, 'out'), 'junction');
+        } catch {
+          testCtx.skip();
+        }
+        bridgeCall.mockResolvedValue({ base64: b64(ipcText) });
+
+        const result = await run({
+          projectId: 'proj-123',
+          kind: 'ipc_d356',
+          filePath: path.join(tmpArtifactDir, 'out', 'result.svg'),
+        });
+
+        expect(result).toMatchObject({ exported: false, not_available: true });
+        expect(result?.error).toMatch(/PATH_NOT_ALLOWED/);
+        expect(fs.readFileSync(path.join(outside, 'result.svg'), 'utf8')).toBe('outside');
+        expect(fs.readdirSync(outside)).toEqual(['result.svg']);
+      } finally {
+        removeLink(path.join(tmpArtifactDir, 'out'));
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    it('refuses to overwrite an existing explicit destination (FILE_EXISTS)', async () => {
+      const explicitPath = path.join(tmpArtifactDir, 'keep.ipc');
+      fs.writeFileSync(explicitPath, 'previous');
+      bridgeCall.mockResolvedValue({ base64: b64(ipcText) });
+
+      const result = await run({ projectId: 'proj-123', kind: 'ipc_d356', filePath: explicitPath });
+
+      expect(result).toMatchObject({ exported: false, not_available: true });
+      expect(result?.error).toMatch(/FILE_EXISTS/);
+      expect(fs.readFileSync(explicitPath, 'utf8')).toBe('previous');
+    });
+
+    it('numbers a repeated default-named export instead of overwriting it', async () => {
+      bridgeCall.mockResolvedValue({ base64: b64(ipcText) });
+
+      const first = await run({ projectId: 'proj-123', kind: 'ipc_d356' });
+      fs.writeFileSync(first!.file_path!, 'first export kept');
+      const second = await run({ projectId: 'proj-123', kind: 'ipc_d356' });
+
+      expect(second?.exported).toBe(true);
+      expect(second?.file_path).toBe(path.join(tmpArtifactDir, 'proj-123-ipc_d356-1.ipc'));
+      expect(fs.readFileSync(first!.file_path!, 'utf8')).toBe('first export kept');
     });
 
     it('returns validated bytes inline without touching the artifact directory', async () => {

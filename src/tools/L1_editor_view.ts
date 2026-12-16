@@ -90,6 +90,11 @@ interface LocalOp<S> {
   preflight?: (before: S) => string[];
   /** Read-back mismatches (empty = verified). Absent = the write cannot be verified. */
   check?: (after: S) => string[];
+  /**
+   * When the check passes but the read-back cannot attribute the change to the request,
+   * the reason it stays unverified (acknowledged, applied, verified:false).
+   */
+  unverifiable?: (after: S) => string | undefined;
   summarize: (state: S) => unknown;
   /** Unchanged state after an unverified write proves the write did not apply. */
   comparable: boolean;
@@ -232,8 +237,11 @@ function acknowledgedOutcome<S>(
     };
   }
   const mismatches = op.check(after.state);
-  if (mismatches.length === 0)
-    return { ...base, writeOutcome: 'applied', verified: true, errors: [], warnings: [] };
+  if (mismatches.length === 0) {
+    const reason = op.unverifiable?.(after.state);
+    const warnings = reason ? [`UNVERIFIED: ${reason}`] : [];
+    return { ...base, writeOutcome: 'applied', verified: !reason, errors: [], warnings };
+  }
   const writeOutcome: WriteOutcome = unchanged(op, before, after) ? 'not_applied' : 'unknown';
   return {
     ...base,
@@ -544,8 +552,10 @@ function clearOp(pinned: PinnedTargetDocument): LocalOp<string[]> {
   };
 }
 
-/** Cross-probe has no id-level contract: with select=true a changed, non-empty selection
- * confirms it; highlight-only cannot be read back. Omitted lists are sent as []. */
+/** Cross-probe has no id-level contract: the requested components/pins/nets are not resolved
+ * to primitive ids, so a changed selection cannot be attributed to them (codex-r3 #18). With
+ * select=true an unchanged or empty selection is a mismatch, and a changed one is acknowledged
+ * but unverified; highlight-only cannot be read back. Omitted lists are sent as []. */
 function crossProbeOp(input: SelectInput, pinned: PinnedTargetDocument): LocalOp<string[]> {
   const control = SELECT_CONTROL[domainOf(pinned)];
   let before: string[] | undefined;
@@ -569,6 +579,9 @@ function crossProbeOp(input: SelectInput, pinned: PinnedTargetDocument): LocalOp
             after.length > 0 && !deepEqualJson(sortedUnique(after), before)
               ? []
               : ['the selection did not change to a non-empty set.'],
+          unverifiable: () =>
+            'the selection changed, but the requested components/pins/nets were not resolved ' +
+            'to primitive ids, so the new selection is not attributed to them.',
         }
       : {}),
     summarize: sortedUnique,
@@ -778,7 +791,11 @@ export function layerPreflight(
   ];
 }
 
-/** Read-back for layer_visibility: targets must show/hide, others flip when exclusive. */
+/**
+ * Read-back for layer_visibility: every requested layer must appear in the post-read with the
+ * requested status (a requested layer that is missing, malformed or unused afterwards is a
+ * mismatch, codex-r3 #18); other used layers flip when exclusive.
+ */
 export function checkLayerVisibility(
   after: readonly LayerItem[],
   targets: readonly number[] | undefined,
@@ -789,12 +806,20 @@ export function checkLayerVisibility(
   const targetSet = new Set(targets ?? used.map((l) => l.id));
   const want = visible ? LAYER_STATUS.show : LAYER_STATUS.hidden;
   const other = visible ? LAYER_STATUS.hidden : LAYER_STATUS.show;
-  const wrong = used.filter((l) =>
-    targetSet.has(l.id) ? l.layerStatus !== want : exclusive && l.layerStatus !== other,
-  );
-  return wrong.length === 0
-    ? []
-    : [`layer status differs for layer(s) ${wrong.map((l) => l.id).join(', ')}.`];
+  const status = new Map(after.map((l) => [l.id, l.layerStatus]));
+  const missing = [...targetSet].filter((id) => !status.has(id));
+  const wrong = [
+    ...[...targetSet].filter((id) => status.has(id) && status.get(id) !== want),
+    ...used
+      .filter((l) => exclusive && !targetSet.has(l.id) && l.layerStatus !== other)
+      .map((l) => l.id),
+  ];
+  return [
+    ...(missing.length > 0
+      ? [`requested layer(s) ${missing.join(', ')} missing from the read-back.`]
+      : []),
+    ...(wrong.length > 0 ? [`layer status differs for layer(s) ${wrong.join(', ')}.`] : []),
+  ];
 }
 
 function layerSummary(layers: readonly LayerItem[]) {

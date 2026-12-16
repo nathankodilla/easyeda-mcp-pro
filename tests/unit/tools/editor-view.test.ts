@@ -297,10 +297,27 @@ describe('editor selection and view tools', () => {
     it('cross-probes on the schematic with empty lists for omitted arguments', async () => {
       editor.focused = { documentType: 1, uuid: PAGE, tabId: 'tab-sch' };
       const out = await run('easyeda_select', { action: 'cross_probe', nets: ['GND'] });
-      expect(out).toMatchObject({ writeOutcome: 'applied', verified: true, domain: 'schematic' });
+      // The changed selection is not attributed to GND (no id-level contract): acknowledged only.
+      expect(out).toMatchObject({ writeOutcome: 'applied', verified: false, domain: 'schematic' });
+      expect((out.warnings as string[])[0]).toMatch(/^UNVERIFIED: the selection changed/);
       const call = editor.calls.find((c) => c.path === 'SCH_SelectControl.doCrossProbeSelect');
       expect(call?.args).toEqual([[], [], ['GND'], true, true]);
       expect(call?.guard).toEqual({ expectedSchematicPageUuid: PAGE });
+    });
+
+    it('never verifies an unrelated selection change as the cross-probe target (codex-r3 #18)', async () => {
+      // p2/p3 have nothing to do with U1, yet the old check accepted any changed selection.
+      const out = await run('easyeda_select', { action: 'cross_probe', components: ['U1'] });
+      expect(out).toMatchObject({ writeOutcome: 'applied', verified: false });
+      expect(out.errors).toEqual([]);
+      expect((out.warnings as string[])[0]).toMatch(/not resolved to primitive ids/);
+    });
+
+    it('reports an unchanged cross-probe selection as a read-back mismatch', async () => {
+      editor.selected.PCB = ['p2', 'p3'];
+      const out = await run('easyeda_select', { action: 'cross_probe', components: ['U1'] });
+      expect(out).toMatchObject({ writeOutcome: 'not_applied', verified: false });
+      expect(String((out.errors as string[])[0])).toMatch(/^READ_BACK_MISMATCH/);
     });
 
     it('cannot verify highlight-only cross-probe', async () => {
@@ -356,6 +373,25 @@ describe('editor selection and view tools', () => {
       const call = editor.calls.find((c) => c.path === 'PCB_Layer.setLayerVisible');
       expect(call?.args).toEqual([[1], true]);
       expect(call?.guard).toEqual({ expectedPcbUuid: PCB });
+    });
+
+    it('does not verify when a requested layer disappears from the read-back (codex-r3 #18)', async () => {
+      const realBridge = editor.bridge.bind(editor);
+      editor.bridge = (method: string, params: Json) => {
+        const out = realBridge(method, params);
+        // The post-read no longer lists layer 2 (missing, discarded as malformed, or gone).
+        if (params.path === 'PCB_Layer.setLayerInvisible') {
+          editor.layers = editor.layers.filter((l) => l.id !== 2);
+        }
+        return out;
+      };
+      const out = await run('easyeda_pcb_view', {
+        action: 'layer_visibility',
+        layers: [1, 2],
+        visible: false,
+      });
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect((out.errors as string[]).join(' ')).toMatch(/requested layer\(s\) 2 missing/);
     });
 
     it('refuses unused layers and validates action fields', async () => {
@@ -492,6 +528,16 @@ describe('editor selection and view tools', () => {
       expect(checkLayerVisibility(layers, [1], true, false)).toEqual([]);
       expect(checkLayerVisibility(layers, [1], true, true)).toEqual([]);
       expect(checkLayerVisibility(layers, undefined, true, false)).toHaveLength(1);
+      // codex-r3 #18: every requested layer must be present with the requested status.
+      expect(checkLayerVisibility(layers, [1, 2], true, false)).toEqual([
+        'layer status differs for layer(s) 2.',
+      ]);
+      expect(checkLayerVisibility([{ id: 1, layerStatus: 1 }], [1, 2], true, false)).toEqual([
+        'requested layer(s) 2 missing from the read-back.',
+      ]);
+      expect(checkLayerVisibility(layers, [1, 15], true, false)).toEqual([
+        'layer status differs for layer(s) 15.',
+      ]);
     });
 
     it('cameraMismatches tolerates small float error only', () => {

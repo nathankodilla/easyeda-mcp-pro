@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket, WebSocketServer } from 'ws';
 import { CdpBridgeManager } from '../../../src/bridge/cdp-manager.js';
 import { EnvSchema } from '../../../src/config/env.js';
+import { isBridgeNotSent, writeOutcomeForError } from '../../../src/tools/native-call.js';
 
 interface CdpRequest {
   id: number;
@@ -591,5 +592,103 @@ describe('CdpBridgeManager transport lifecycle', () => {
     );
 
     expect(harness.requests).toHaveLength(requestCount);
+  });
+});
+
+describe('CdpBridgeManager api.call write gate (codex-r3 #2)', () => {
+  const evaluations = (harness: Harness) =>
+    harness.requests.filter((request) => request.method === 'Runtime.evaluate');
+
+  it.each([
+    'PCB_PrimitiveLine.delete',
+    'pcb_PrimitiveLine.create',
+    'PCB_Document.save',
+    'PCB_Document.beginCommandGroup',
+    'PCB_ManufactureData.getPcbOrderUrl',
+    'SCH_ManufactureData.getComponentsOrderUrl',
+    'PCB_PrimitiveLine.getter',
+    'PCB_PrimitiveLine.island',
+  ])('refuses %s before Runtime.evaluate with writes disabled by default', async (path) => {
+    const harness = await createHarness();
+    activeHarnesses.add(harness);
+    const manager = await connectedManager(harness);
+    const before = evaluations(harness).length;
+
+    const err = await manager
+      .call('api.call', { path, args: ['line-1'] })
+      .catch((error: unknown) => error);
+
+    expect(err).toMatchObject({ code: 'BRIDGE_REQUEST_INVALID' });
+    expect((err as Error).message).toMatch(/requires EASYEDA_CDP_ALLOW_WRITES=true/);
+    expect(isBridgeNotSent(err)).toBe(true);
+    expect(writeOutcomeForError(err)).toBe('not_attempted');
+    expect(evaluations(harness)).toHaveLength(before);
+  });
+
+  it('also gates the legacy method/name fields', async () => {
+    const harness = await createHarness();
+    activeHarnesses.add(harness);
+    const manager = await connectedManager(harness);
+    const before = evaluations(harness).length;
+
+    for (const params of [{ method: 'PCB_PrimitiveLine.delete' }, { name: 'PCB_Pour.create' }]) {
+      await expect(manager.call('api.call', params)).rejects.toMatchObject({
+        code: 'BRIDGE_REQUEST_INVALID',
+      });
+    }
+    expect(evaluations(harness)).toHaveLength(before);
+  });
+
+  it.each([
+    'PCB_PrimitiveLine.getAll',
+    'PCB_PrimitiveLine.get',
+    'PCB_PrimitivePad.getAllPrimitiveId',
+    'dmt_SelectControl.getCurrentDocumentInfo',
+    'PCB_ManufactureData.get3DFile',
+    'LIB_LibrariesList.isLibNotReadyError',
+  ])('evaluates the reviewed read-only path %s with writes disabled', async (path) => {
+    const harness = await createHarness({
+      evaluateValue: (expression) =>
+        expression.includes('const roots = []')
+          ? { path, resolvedPath: path, result: [] }
+          : undefined,
+    });
+    activeHarnesses.add(harness);
+    const manager = await connectedManager(harness);
+    const before = evaluations(harness).length;
+
+    await expect(manager.call('api.call', { path, args: [] })).resolves.toMatchObject({ path });
+    expect(evaluations(harness)).toHaveLength(before + 1);
+  });
+
+  it('evaluates a write path only with EASYEDA_CDP_ALLOW_WRITES=true', async () => {
+    process.env.EASYEDA_CDP_ALLOW_WRITES = 'true';
+    const path = 'PCB_PrimitiveLine.delete';
+    const harness = await createHarness({
+      evaluateValue: (expression) =>
+        expression.includes('const roots = []')
+          ? { path, resolvedPath: path, result: true }
+          : undefined,
+    });
+    activeHarnesses.add(harness);
+    const manager = await connectedManager(harness);
+    const before = evaluations(harness).length;
+
+    await expect(manager.call('api.call', { path, args: [['line-1']] })).resolves.toMatchObject({
+      result: true,
+    });
+    expect(evaluations(harness)).toHaveLength(before + 1);
+  });
+
+  it('gives mapped writes the same recognized pre-send refusal code', async () => {
+    const harness = await createHarness();
+    activeHarnesses.add(harness);
+    const manager = await connectedManager(harness);
+
+    const err = await manager
+      .call('schematic.addWire', { points: [0, 0, 10, 0] })
+      .catch((error: unknown) => error);
+    expect(err).toMatchObject({ code: 'BRIDGE_REQUEST_INVALID' });
+    expect(isBridgeNotSent(err)).toBe(true);
   });
 });
