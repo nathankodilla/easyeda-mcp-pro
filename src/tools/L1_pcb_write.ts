@@ -13,7 +13,18 @@ import {
   type PcbComponentTransformState,
 } from '../pcb-layout/index.js';
 import { getGlobalTransactionManager, type TransactionManager } from '../transactions/manager.js';
-import { callNative, isBridgeTimeout, nativeState, writeOutcomeSchema } from './native-call.js';
+import {
+  callNative,
+  isBridgeTimeout,
+  nativeState,
+  writeOutcomeForError,
+  writeOutcomeSchema,
+} from './native-call.js';
+import {
+  UNGROUPED_DANGLING_HINT,
+  DANGLING_GROUP_HINT,
+  type PcbWriterAdmission,
+} from './pcb-command-group.js';
 import {
   pinTargetDocument,
   withPinnedTarget,
@@ -33,6 +44,7 @@ import {
   type ZoneLiveReadiness,
 } from './pcb-zone-preview.js';
 import {
+  admitPcbWrite,
   currentPcbProjectId,
   handlePcbPlaceComponent,
   pcbPlaceComponentInputSchema,
@@ -192,26 +204,45 @@ function failedRebuildCopper(
   };
 }
 
-/** Legacy per-instance path: bridge pcb.rebuildCopper (net/layer/pourIds filters). */
+function danglingHint(admission: PcbWriterAdmission): string {
+  const hint = admission.mechanism === 'none' ? UNGROUPED_DANGLING_HINT : DANGLING_GROUP_HINT;
+  return `COMMAND_GROUP_DANGLING: ${hint}`;
+}
+
+/** The bridge rebuild threw after it may have reached EasyEDA: the outcome is unknown. */
+function failedInstanceRebuild(error: unknown, admission: PcbWriterAdmission) {
+  const message = error instanceof Error ? error.message : String(error);
+  if (writeOutcomeForError(error) !== 'unknown') return failedRebuildCopper(message);
+  // Settled before the reservation is released: no begin can absorb a late rebuild.
+  const marked = admission.settleAmbiguous(`legacy copper rebuild failed: ${message}`);
+  const text = isBridgeTimeout(error)
+    ? `${message}. PCB copper rebuilds are not transaction-covered; the write outcome is unknown. Inspect the active PCB before retrying.`
+    : `${message}. The write outcome is unknown; inspect the active PCB before retrying.`;
+  return failedRebuildCopper(marked ? `${text} ${danglingHint(admission)}` : text);
+}
+
+/**
+ * Legacy per-instance path: bridge pcb.rebuildCopper (net/layer/pourIds filters), also the
+ * auto fallback. It runs under the shared PCB writer admission, taken right before the
+ * dispatch and held until any ambiguous outcome is settled.
+ */
 async function rebuildCopperByInstance(
   ctx: ToolContext,
   input: PcbRebuildCopperInput,
   pinned: PinnedTargetDocument,
 ): Promise<PcbRebuildCopperOutput> {
   const { confirmWrite: _confirmWrite, strategy: _strategy, ...bridgeParams } = input;
+  const admission = admitPcbWrite(pinned.uuid);
+  if ('refusal' in admission) return failedRebuildCopper(admission.refusal);
   try {
     return await ctx.bridge.call<Record<string, unknown>, PcbRebuildCopperOutput>(
       'pcb.rebuildCopper',
       withPinnedTarget(bridgeParams, pinned),
     );
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const timedOut = /timed?\s*out|timeout/i.test(message);
-    return failedRebuildCopper(
-      timedOut
-        ? `${message}. PCB copper rebuilds are not transaction-covered; the write outcome is unknown. Inspect the active PCB before retrying.`
-        : message,
-    );
+    return failedInstanceRebuild(error, admission);
+  } finally {
+    admission.release();
   }
 }
 
@@ -1747,10 +1778,74 @@ async function handlePcbDeletePrimitives(ctx: ToolContext, params: unknown) {
   }
 }
 
+/**
+ * Older PCB write tools that take the shared writer admission when the PCB is named by
+ * expectedPcbUuid (the registry then guards every call to that PCB). Without it these
+ * single-call writes have no pinned PCB to admit against and run unadmitted.
+ * easyeda_pcb_place_component and easyeda_pcb_rebuild_copper admit on their own pin.
+ */
+const LEGACY_ADMITTED_WRITES = new Set([
+  'easyeda_pcb_place_component_group',
+  'easyeda_pcb_route_path_plan',
+  'easyeda_pcb_add_region',
+  'easyeda_pcb_add_track',
+  'easyeda_pcb_add_via',
+  'easyeda_pcb_add_text',
+  'easyeda_pcb_add_silkscreen_line',
+  'easyeda_pcb_delete_component',
+  'easyeda_pcb_place_batch',
+  'easyeda_pcb_modify_component',
+]);
+
+function legacyAdmissionUuid(params: unknown): string | undefined {
+  if (!isPlainRecord(params) || params.mode === 'preview') return undefined;
+  const uuid = params.expectedPcbUuid;
+  return typeof uuid === 'string' && uuid.trim() !== '' ? uuid : undefined;
+}
+
+function legacyOutcomeUnknown(out: unknown): boolean {
+  return isPlainRecord(out) && (out.writeOutcome === 'unknown' || out.write_outcome === 'unknown');
+}
+
+type LegacyHandler = ToolDefinition['handler'];
+
+/**
+ * Admission is refused (a thrown CODE-prefixed error, nothing sent) on a dangling, internal, closing
+ * or in-flight group. An unknown verdict or a timeout is settled (dangling marker / joined
+ * group generation) before the reservation is released.
+ */
+function admittedLegacyHandler(handler: LegacyHandler): LegacyHandler {
+  return async (ctx, params) => {
+    const pcbUuid = legacyAdmissionUuid(params);
+    if (pcbUuid === undefined) return handler(ctx, params);
+    const admission = admitPcbWrite(pcbUuid);
+    if ('refusal' in admission) throw new Error(`${admission.refusal} No write attempted.`);
+    try {
+      const out: unknown = await handler(ctx, params);
+      if (legacyOutcomeUnknown(out)) admission.settleAmbiguous('legacy PCB write outcome unknown');
+      return out;
+    } catch (err) {
+      if (isBridgeTimeout(err))
+        admission.settleAmbiguous(`PCB write timed out: ${errorMessage(err)}`);
+      throw err;
+    } finally {
+      admission.release();
+    }
+  };
+}
+
 function registerPcbWriteTools(
-  registry: { register: (def: ToolDefinition) => void },
+  target: { register: (def: ToolDefinition) => void },
   _config: EnvConfig,
 ) {
+  const registry = {
+    register: (def: ToolDefinition) =>
+      target.register(
+        LEGACY_ADMITTED_WRITES.has(def.name)
+          ? { ...def, handler: admittedLegacyHandler(def.handler) }
+          : def,
+      ),
+  };
   registry.register({
     name: 'easyeda_pcb_place_component_group',
     title: 'Plan or apply grouped PCB component placement',

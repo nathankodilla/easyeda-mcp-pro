@@ -21,6 +21,13 @@ import {
 } from './native-call.js';
 import { writeModeSchema } from './transaction.js';
 import {
+  DANGLING_GROUP_HINT,
+  UNGROUPED_DANGLING_HINT,
+  admitPcbWriter,
+  isPcbCommandGroupError,
+  type PcbWriterAdmission,
+} from './pcb-command-group.js';
+import {
   pinTargetDocument,
   pinnedNativeOptions,
   withPinnedTarget,
@@ -170,13 +177,16 @@ interface NativeCreateSpec {
   args: unknown[];
   expected: Record<string, ExpectedValue>;
   guard: NativeCallOptions;
+  /** The pinned PCB the writer admission is taken on (set once pinned). */
+  pcbUuid: string;
 }
 
 function valueMatches(expected: ExpectedValue, actual: unknown): boolean {
   if (typeof expected === 'number') {
     return typeof actual === 'number' && Math.abs(actual - expected) <= MIL_TOLERANCE;
   }
-  if (typeof expected === 'string') return (actual ?? '') === expected;
+  // A null (undefined getter) or missing value is unobservable, never equal to ''.
+  if (typeof expected === 'string') return typeof actual === 'string' && actual === expected;
   return (
     Array.isArray(actual) &&
     actual.length === expected.length &&
@@ -200,7 +210,7 @@ function pickState(state: Record<string, unknown>, keys: readonly string[]) {
   return Object.fromEntries(['PrimitiveId', ...keys].map((key) => [key, state[key] ?? null]));
 }
 
-function planFor(spec: NativeCreateSpec): NativePlan {
+function planFor(spec: Pick<NativeCreateSpec, 'className' | 'args'>): NativePlan {
   return { path: `${spec.className}.create`, args: trimTrailingUndefined(spec.args) };
 }
 
@@ -346,6 +356,46 @@ async function verifyCreated(
   });
 }
 
+// ── Shared PCB writer admission ────────────────────────────────────────────
+
+/**
+ * Shared writer admission (pcb-command-group.ts) for a PCB write that opens no group:
+ * synchronous, immediately before the native dispatch. Returns the refusal text when a
+ * dangling, internal, closing or in-flight group holds the PCB (nothing was sent).
+ */
+export function admitPcbWrite(pcbUuid: string): PcbWriterAdmission | { refusal: string } {
+  try {
+    return admitPcbWriter(pcbUuid);
+  } catch (err) {
+    if (!isPcbCommandGroupError(err)) throw err;
+    return { refusal: `${err.code}: ${err.message}` };
+  }
+}
+
+/**
+ * Run the admitted write through its verification, settle an ambiguous verdict (unknown
+ * outcome, or a thrown error after admission) BEFORE the reservation is released, and
+ * append the dangling hint when a marker was recorded.
+ */
+export async function runAdmittedPcbWrite<T extends { errors: string[] }>(
+  admission: PcbWriterAdmission,
+  what: string,
+  ambiguous: (out: T) => boolean,
+  write: () => Promise<T>,
+): Promise<T> {
+  try {
+    const out = await write();
+    if (!ambiguous(out) || !admission.settleAmbiguous(`${what} outcome unknown`)) return out;
+    const hint = admission.mechanism === 'none' ? UNGROUPED_DANGLING_HINT : DANGLING_GROUP_HINT;
+    return { ...out, errors: [...out.errors, `COMMAND_GROUP_DANGLING: ${hint}`] };
+  } catch (err) {
+    admission.settleAmbiguous(`${what} failed: ${errorText(err)}`);
+    throw err;
+  } finally {
+    admission.release();
+  }
+}
+
 async function runNativeCreate(ctx: ToolContext, spec: NativeCreateSpec): Promise<CreateOutput> {
   let before: Set<string>;
   try {
@@ -353,6 +403,26 @@ async function runNativeCreate(ctx: ToolContext, spec: NativeCreateSpec): Promis
   } catch (err) {
     return notAttempted('apply', err, planFor(spec));
   }
+  const admission = admitPcbWrite(spec.pcbUuid);
+  if ('refusal' in admission) {
+    return createResult('apply', 'not_attempted', {
+      errors: [admission.refusal],
+      plan: planFor(spec),
+    });
+  }
+  return runAdmittedPcbWrite(
+    admission,
+    `${spec.className}.create`,
+    (result) => result.writeOutcome === 'unknown',
+    () => createAndVerify(ctx, spec, before),
+  );
+}
+
+async function createAndVerify(
+  ctx: ToolContext,
+  spec: NativeCreateSpec,
+  before: Set<string>,
+): Promise<CreateOutput> {
   let created: unknown;
   try {
     created = await callNative(ctx, `${spec.className}.create`, spec.args, spec.guard);
@@ -381,7 +451,7 @@ async function dispatchCreate(
   ctx: ToolContext,
   mode: NativeWriteMode,
   confirmWrite: true | undefined,
-  spec: NativeCreateSpec,
+  spec: Omit<NativeCreateSpec, 'pcbUuid'>,
 ): Promise<CreateOutput> {
   if (mode === 'preview') {
     return { ...createResult('preview', 'not_attempted', { plan: planFor(spec) }), success: true };
@@ -396,7 +466,11 @@ async function dispatchCreate(
   } catch (err) {
     return notAttempted('apply', err, planFor(spec));
   }
-  return runNativeCreate(ctx, { ...spec, guard: pinnedNativeOptions(pinned, spec.guard) });
+  return runNativeCreate(ctx, {
+    ...spec,
+    guard: pinnedNativeOptions(pinned, spec.guard),
+    pcbUuid: pinned.uuid,
+  });
 }
 
 // ── easyeda_pcb_add_arc ────────────────────────────────────────────────────
@@ -704,10 +778,17 @@ async function preflightLibraryItem(
       `LIBRARY_ITEM_NOT_FOUND: ${path} returned no ${component.kind} ${component.uuid} in library ${component.libraryUuid}.`,
     );
   }
+  // The owner must be the requested library too: a matching item uuid from another library
+  // is a different item, and the result never copies the requested owner over the reply.
+  if (found.libraryUuid !== component.libraryUuid) {
+    throw new Error(
+      `LIBRARY_ITEM_MISMATCH: ${path} returned ${component.kind} ${component.uuid} owned by library ${JSON.stringify(found.libraryUuid ?? null)}, not the requested ${component.libraryUuid}. No write attempted.`,
+    );
+  }
   return {
     kind: component.kind,
-    uuid: component.uuid,
-    libraryUuid: component.libraryUuid,
+    uuid: found.uuid,
+    libraryUuid: found.libraryUuid,
     ...(typeof found.name === 'string' ? { name: found.name } : {}),
   };
 }
@@ -893,25 +974,42 @@ function createErrorStatus(err: unknown): { status: CreateStatus; message: strin
   return { status: 'threw', message: errorText(err) };
 }
 
-async function applyPlacement(
+/** What the apply path holds before the create: the pin, the item and the baseline. */
+interface PlacementScope {
+  pinned: PinnedTargetDocument;
+  projectId: string;
+  libraryItem: LibraryItem;
+  before: Set<string>;
+}
+
+/**
+ * Pin the PCB FIRST and keep that pin: the library resolution, the project read, the
+ * baseline, the create and the read-back all run against the PCB focused at invocation (or
+ * expectedPcbUuid), so a focus change during the asynchronous library lookup is refused by
+ * the extension guard instead of retargeting the placement.
+ */
+async function preparePlacement(
+  ctx: ToolContext,
+  component: PlaceComponentRef,
+  guard: NativeCallOptions,
+): Promise<PlacementScope> {
+  const pinned = await pinTargetDocument(ctx, guard, 'pcb');
+  // Library reads never carry the pinned PCB uuid; the next pinned read re-checks focus.
+  const libraryItem = await preflightLibraryItem(ctx, component, guard);
+  const projectId = await currentPcbProjectId(ctx, pinnedNativeOptions(pinned, guard));
+  const listed = await listPlacedComponents(ctx, projectId, pinned);
+  const before = new Set(listed.map((placed) => placed.primitiveId));
+  return { pinned, projectId, libraryItem, before };
+}
+
+async function createAndReadBack(
   ctx: ToolContext,
   input: PlaceInput,
   plan: NativePlan,
-  libraryItem: LibraryItem,
+  scope: PlacementScope,
   guard: NativeCallOptions,
 ): Promise<PlaceOutput> {
-  let before: Set<string>;
-  let projectId: string;
-  let pinned: PinnedTargetDocument;
-  try {
-    // Pinned once; the pre-read, the create and the read-back all carry the same PCB UUID.
-    pinned = await pinTargetDocument(ctx, guard, 'pcb');
-    projectId = await currentPcbProjectId(ctx, pinnedNativeOptions(pinned, guard));
-    const listed = await listPlacedComponents(ctx, projectId, pinned);
-    before = new Set(listed.map((component) => component.primitiveId));
-  } catch (err) {
-    return placeNotAttempted('apply', err, plan);
-  }
+  const { pinned, libraryItem, before } = scope;
   const pc: PlacementContext = { input, plan, libraryItem, status: 'acknowledged', errors: [] };
   try {
     const created = await callNative(
@@ -933,7 +1031,39 @@ async function applyPlacement(
     pc.status = failure.status;
     pc.errors.push(failure.message);
   }
-  return readBackPlacement(pc, ctx, { projectId, pinned }, before);
+  return readBackPlacement(pc, ctx, { projectId: scope.projectId, pinned }, before);
+}
+
+/** Unknown, or a matching part that appeared without an acknowledged create. */
+function placementAmbiguous(out: PlaceOutput): boolean {
+  return out.writeOutcome === 'unknown' || out.writeOutcome === 'applied_unacknowledged';
+}
+
+async function applyPlacement(
+  ctx: ToolContext,
+  input: PlaceInput,
+  plan: NativePlan,
+  component: PlaceComponentRef,
+  guard: NativeCallOptions,
+): Promise<PlaceOutput> {
+  let scope: PlacementScope;
+  try {
+    scope = await preparePlacement(ctx, component, guard);
+  } catch (err) {
+    return placeNotAttempted('apply', err, plan);
+  }
+  const admission = admitPcbWrite(scope.pinned.uuid);
+  if ('refusal' in admission) {
+    return placeResult('apply', 'not_attempted', {
+      errors: [admission.refusal],
+      plan,
+      libraryItem: scope.libraryItem,
+    });
+  }
+  const out = await runAdmittedPcbWrite(admission, plan.path, placementAmbiguous, () =>
+    createAndReadBack(ctx, input, plan, scope, guard),
+  );
+  return { ...out, ...(out.errors.length > 0 ? { error: out.errors.join(' ') } : {}) };
 }
 
 function placementPrecheck(
@@ -970,16 +1100,14 @@ export async function handlePcbPlaceComponent(
   if ('writeOutcome' in checked) return checked;
   const { input, component } = checked;
   const plan = placementPlan(input, component);
+  if (input.mode === 'apply') return applyPlacement(ctx, input, plan, component, guard);
   let libraryItem: LibraryItem;
   try {
     libraryItem = await preflightLibraryItem(ctx, component, guard);
   } catch (err) {
     return placeNotAttempted(input.mode, err, plan);
   }
-  if (input.mode === 'preview') {
-    return placeResult('preview', 'not_attempted', { plan, libraryItem, success: true });
-  }
-  return applyPlacement(ctx, input, plan, libraryItem, guard);
+  return placeResult('preview', 'not_attempted', { plan, libraryItem, success: true });
 }
 
 // ── Registration ───────────────────────────────────────────────────────────

@@ -3,7 +3,11 @@ import { ToolRegistry, handleRegisteredToolCall } from '../../../src/tools/regis
 import { type ToolContext } from '../../../src/tools/types.js';
 import { registerPcbWriteTools } from '../../../src/tools/L1_pcb_write.js';
 import { EnvSchema } from '../../../src/config/env.js';
-import { resetPcbCommandGroupsForTests } from '../../../src/tools/pcb-command-group.js';
+import {
+  getOpenGroup,
+  recordBegin,
+  resetPcbCommandGroupsForTests,
+} from '../../../src/tools/pcb-command-group.js';
 
 const mmToPcbMil = (millimetres: number): number => millimetres / 0.0254;
 import {
@@ -3323,5 +3327,135 @@ describe('PCB Write Tools', () => {
       restored: { side: 'top', layer: 1, xMil: 10, yMil: 20, rotationDeg: 0, locked: false },
     });
     expect(result?.error).toContain('read-back');
+  });
+  describe('codex-r6 #1: legacy PCB writes take the shared writer admission', () => {
+    const focusedPcb = { result: { documentType: 3, uuid: 'pcb-1' } };
+    const instanceReply = {
+      success: true,
+      matchedCount: 1,
+      attemptedCount: 1,
+      rebuiltCount: 1,
+      noCopperCount: 0,
+      transactionCovered: false,
+      planeZonesSupported: false,
+      results: [{ pourId: 'pour-1', pouredId: 'poured-1', status: 'rebuilt', verified: true }],
+    };
+    const methods = () => bridgeCall.mock.calls.map(([method]: [string]) => method);
+
+    function routeBridge(handlers: Record<string, () => unknown>) {
+      bridgeCall.mockImplementation(async (method: string, params: { path?: string }) => {
+        if (method === 'api.call' && params?.path === 'DMT_SelectControl.getCurrentDocumentInfo')
+          return focusedPcb;
+        if (method === 'system.getStatus') return { documentTargetGuard: true };
+        const handler = handlers[method];
+        if (!handler) throw new Error(`unexpected ${method}`);
+        return handler();
+      });
+    }
+
+    it('refuses the instance rebuild while another writer owns an internal group', async () => {
+      recordBegin('pcb-1', 'g-internal', 'other writer', 'internal');
+      routeBridge({ 'pcb.rebuildCopper': () => instanceReply });
+      const result = await registry
+        .get('easyeda_pcb_rebuild_copper')
+        ?.handler(context, { net: 'GND', confirmWrite: true });
+      expect(methods()).toEqual(['api.call']);
+      expect(result).toMatchObject({ success: false, attemptedCount: 0 });
+      expect((result as { error?: string }).error).toContain('COMMAND_GROUP_BUSY');
+    });
+
+    it('admits the auto fallback separately: refused once an internal group appeared', async () => {
+      routeBridge({
+        'pcb.rebuildPours': () => {
+          // Another writer opens its internal group while the class attempt is in flight.
+          recordBegin('pcb-1', 'g-internal', 'other writer', 'internal');
+          throw Object.assign(new Error('Missing native API: pour.rebuildCopperRegions.'), {
+            code: 'NATIVE_API_UNAVAILABLE',
+          });
+        },
+        'pcb.rebuildCopper': () => instanceReply,
+      });
+      const result = await registry
+        .get('easyeda_pcb_rebuild_copper')
+        ?.handler(context, { pourIds: ['pour-1'], confirmWrite: true });
+      expect(methods()).toEqual(['api.call', 'pcb.rebuildPours']);
+      expect(result).toMatchObject({ success: false, strategy: 'instance' });
+      expect((result as { error?: string }).error).toContain('COMMAND_GROUP_BUSY');
+    });
+
+    it('settles a timed-out instance rebuild with an ungrouped-write marker', async () => {
+      routeBridge({
+        'pcb.rebuildCopper': () => {
+          throw Object.assign(new Error('Bridge request timed out'), { code: 'BRIDGE_TIMEOUT' });
+        },
+      });
+      const result = await registry
+        .get('easyeda_pcb_rebuild_copper')
+        ?.handler(context, { net: 'GND', confirmWrite: true });
+      expect((result as { error?: string }).error).toContain('write outcome is unknown');
+      expect((result as { error?: string }).error).toContain('COMMAND_GROUP_DANGLING');
+      expect(getOpenGroup('pcb-1')).toMatchObject({ owner: 'ungrouped-write' });
+    });
+
+    it('leaves no marker when the instance rebuild was refused before sending', async () => {
+      routeBridge({
+        'pcb.rebuildCopper': () => {
+          throw Object.assign(new Error('Refusing: focused document changed'), {
+            code: 'TARGET_DOCUMENT_MISMATCH',
+          });
+        },
+      });
+      await registry
+        .get('easyeda_pcb_rebuild_copper')
+        ?.handler(context, { net: 'GND', confirmWrite: true });
+      expect(getOpenGroup('pcb-1')).toBeUndefined();
+    });
+
+    it('refuses a legacy track write on a named PCB held by an internal group', async () => {
+      recordBegin('pcb-7', 'g-internal', 'other writer', 'internal');
+      routeBridge({ 'pcb.addTrack': () => ({ primitiveIds: ['t-1'] }) });
+      const response = await handleRegisteredToolCall(
+        registry.get('easyeda_pcb_add_track')!,
+        context,
+        {
+          points: [
+            { x: 0, y: 0 },
+            { x: 10, y: 0 },
+          ],
+          layer: 1,
+          width: 10,
+          confirmWrite: true,
+          expectedPcbUuid: 'pcb-7',
+        },
+        undefined,
+      );
+      expect(response.isError).toBe(true);
+      expect(JSON.stringify(response.content)).toContain('COMMAND_GROUP_BUSY');
+      expect(methods()).not.toContain('pcb.addTrack');
+    });
+
+    it('marks a timed-out legacy write on a named PCB dangling before release', async () => {
+      routeBridge({
+        'pcb.addTrack': () => {
+          throw Object.assign(new Error('Bridge request timed out'), { code: 'BRIDGE_TIMEOUT' });
+        },
+      });
+      await handleRegisteredToolCall(
+        registry.get('easyeda_pcb_add_track')!,
+        context,
+        {
+          points: [
+            { x: 0, y: 0 },
+            { x: 10, y: 0 },
+          ],
+          layer: 1,
+          width: 10,
+          confirmWrite: true,
+          expectedPcbUuid: 'pcb-7',
+        },
+        undefined,
+      );
+      expect(getOpenGroup('pcb-7')).toMatchObject({ owner: 'ungrouped-write' });
+    });
   });
 });

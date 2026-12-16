@@ -7,6 +7,11 @@ import {
 } from '../../../src/tools/L1_pcb_primitives.js';
 import { registerPcbWriteTools } from '../../../src/tools/L1_pcb_write.js';
 import { EnvSchema } from '../../../src/config/env.js';
+import {
+  getOpenGroup,
+  recordBegin,
+  resetPcbCommandGroupsForTests,
+} from '../../../src/tools/pcb-command-group.js';
 
 type Call = { method: string; params: Record<string, unknown>; opts?: { timeoutMs?: number } };
 
@@ -21,6 +26,8 @@ describe('PCB primitive tools', () => {
   let respond: (call: Call) => unknown;
 
   beforeEach(() => {
+    // An unknown verdict leaves a session-scoped ungrouped-write dangling marker.
+    resetPcbCommandGroupsForTests();
     registry = new ToolRegistry();
     registerPcbPrimitiveTools(registry);
     registerPcbWriteTools(registry, EnvSchema.parse({ NODE_ENV: 'test' }));
@@ -628,6 +635,8 @@ describe('PCB primitive tools', () => {
         mode: 'apply',
         confirmWrite: true,
       });
+      // The unknown verdict left an ungrouped-write marker; clear it as `forget` would.
+      resetPcbCommandGroupsForTests();
       const ambiguous = await tool?.handler(context, {
         ...placeInput,
         mode: 'apply',
@@ -717,6 +726,7 @@ describe('PCB primitive tools', () => {
       const apply = { ...placeInput, mode: 'apply', confirmWrite: true };
 
       const wrongAngle = await tool?.handler(context, apply);
+      resetPcbCommandGroupsForTests();
       const missingAngle = await tool?.handler(context, apply);
 
       expect(wrongAngle).toMatchObject({
@@ -866,7 +876,7 @@ describe('PCB primitive tools', () => {
       for (const call of pinnedCalls) expect(call.params.expectedPcbUuid).toBe('pcb-focused');
     });
 
-    it('refuses place_component in a symbol editor before any PCB read', async () => {
+    it('refuses place_component in a symbol editor before any library or PCB read', async () => {
       focused = { uuid: 'sym-1', documentType: 2, parentProjectUuid: 'project-1' };
       native({ 'LIB_Device.get': () => ({ uuid: 'dev-1', libraryUuid: 'lib-1' }) });
 
@@ -878,7 +888,8 @@ describe('PCB primitive tools', () => {
         confirmWrite: true,
       });
 
-      expect(nativePaths()).toEqual(['LIB_Device.get']);
+      // The PCB is pinned before the library is resolved (codex-r6 #3).
+      expect(nativePaths()).toEqual([]);
       expect(result).toMatchObject({ writeOutcome: 'not_attempted' });
     });
   });
@@ -1156,6 +1167,163 @@ describe('PCB primitive tools', () => {
         .get('easyeda_pcb_place_component')
         ?.handler(context, placeInput);
       expect(result).toMatchObject({ writeOutcome: 'unknown', readBack: { readable: false } });
+    });
+  });
+  describe('codex-r6 #1: arc, dimension and placement take the shared writer admission', () => {
+    const apply = { mode: 'apply', confirmWrite: true };
+
+    it('refuses an arc (nothing created) while another writer owns an internal group', async () => {
+      recordBegin('pcb-focused', 'g-internal', 'other writer', 'internal');
+      native({ 'PCB_PrimitiveArc.getAllPrimitiveId': () => [] });
+      const result = await registry
+        .get('easyeda_pcb_add_arc')
+        ?.handler(context, { ...arcInput, ...apply });
+      expect(result).toMatchObject({ writeOutcome: 'not_attempted', verified: false });
+      expect(result?.errors[0]).toContain('COMMAND_GROUP_BUSY');
+      expect(nativePaths()).not.toContain('PCB_PrimitiveArc.create');
+    });
+
+    it('refuses a dimension while a dangling group holds the PCB', async () => {
+      recordBegin('pcb-focused', 'g-old', 'user batch', 'external');
+      const { markDangling } = await import('../../../src/tools/pcb-command-group.js');
+      markDangling('pcb-focused', 'timed out');
+      native({ 'PCB_PrimitiveDimension.getAllPrimitiveId': () => [] });
+      const result = await registry.get('easyeda_pcb_add_dimension')?.handler(context, {
+        type: 'radius',
+        coordinates: [0, 0, 10, 10, 20, 20],
+        ...apply,
+      });
+      expect(result).toMatchObject({ writeOutcome: 'not_attempted' });
+      expect(result?.errors[0]).toContain('COMMAND_GROUP_DANGLING');
+      expect(nativePaths()).not.toContain('PCB_PrimitiveDimension.create');
+    });
+
+    it('settles a timed-out arc create with an ungrouped-write marker before release', async () => {
+      native({
+        'PCB_PrimitiveArc.getAllPrimitiveId': () => [],
+        'PCB_PrimitiveArc.create': () => {
+          throw Object.assign(new Error('Bridge request timed out'), { code: 'BRIDGE_TIMEOUT' });
+        },
+      });
+      const result = await registry
+        .get('easyeda_pcb_add_arc')
+        ?.handler(context, { ...arcInput, ...apply });
+      expect(result).toMatchObject({ writeOutcome: 'unknown' });
+      expect(result?.errors.join(' ')).toContain('COMMAND_GROUP_DANGLING');
+      expect(getOpenGroup('pcb-focused')).toMatchObject({ owner: 'ungrouped-write' });
+    });
+
+    it('joins an open user group for a verified arc and leaves it open', async () => {
+      recordBegin('pcb-focused', 'g-user', 'user batch', 'external');
+      native({
+        'PCB_PrimitiveArc.getAllPrimitiveId': () => [],
+        'PCB_PrimitiveArc.create': () => ({ state: { PrimitiveId: 'arc-1' } }),
+        'PCB_PrimitiveArc.get': () => ({ state: arcState }),
+      });
+      const result = await registry
+        .get('easyeda_pcb_add_arc')
+        ?.handler(context, { ...arcInput, ...apply });
+      expect(result).toMatchObject({ writeOutcome: 'applied', verified: true });
+      expect(getOpenGroup('pcb-focused')).toMatchObject({ groupId: 'g-user', state: 'open' });
+    });
+
+    it('does not verify an arc whose no-net read-back is unobservable (null)', async () => {
+      native({
+        'PCB_PrimitiveArc.getAllPrimitiveId': () => [],
+        'PCB_PrimitiveArc.create': () => ({ state: { PrimitiveId: 'arc-1' } }),
+        'PCB_PrimitiveArc.get': () => ({ state: { ...arcState, Net: null } }),
+      });
+      const result = await registry
+        .get('easyeda_pcb_add_arc')
+        ?.handler(context, { ...arcInput, ...apply });
+      expect(result).toMatchObject({ writeOutcome: 'applied', verified: false });
+    });
+
+    it('refuses a placement while an internal group holds the PCB', async () => {
+      recordBegin('pcb-focused', 'g-internal', 'other writer', 'internal');
+      native({ 'LIB_Device.get': () => ({ uuid: 'dev-1', libraryUuid: 'lib-1' }) }, () => ({
+        total: 0,
+        items: [],
+      }));
+      const result = await registry.get('easyeda_pcb_place_component')?.handler(context, {
+        component: { libraryUuid: 'lib-1', uuid: 'dev-1' },
+        x: 1000,
+        y: 2000,
+        ...apply,
+      });
+      expect(result).toMatchObject({ writeOutcome: 'not_attempted' });
+      expect(result?.error).toContain('COMMAND_GROUP_BUSY');
+      expect(nativePaths()).not.toContain('PCB_PrimitiveComponent.create');
+    });
+  });
+
+  describe('codex-r6 #3: placement pins the PCB before library resolution', () => {
+    const input = {
+      component: { libraryUuid: 'lib-1', uuid: 'dev-1' },
+      x: 1000,
+      y: 2000,
+      rotation: 90,
+      layer: 1,
+      mode: 'apply',
+      confirmWrite: true,
+    };
+
+    it('refuses when focus moves to another PCB during LIB_Device.get', async () => {
+      // The extension guard refuses any pinned call while another document is focused.
+      const guarded = (call: Call) => {
+        const pin = call.params.expectedPcbUuid;
+        if (pin !== undefined && pin !== focused.uuid) {
+          throw Object.assign(new Error('Refusing: focused document changed'), {
+            code: 'TARGET_DOCUMENT_MISMATCH',
+          });
+        }
+      };
+      native(
+        {
+          'LIB_Device.get': () => {
+            focused = { uuid: 'pcb-B', documentType: 3, parentProjectUuid: 'project-1' };
+            return { uuid: 'dev-1', libraryUuid: 'lib-1' };
+          },
+          'PCB_PrimitiveComponent.create': () => ({ state: { PrimitiveId: 'c-new' } }),
+        },
+        () => ({ total: 0, items: [] }),
+      );
+      const inner = respond;
+      respond = (call) => {
+        guarded(call);
+        return inner(call);
+      };
+      const result = await registry.get('easyeda_pcb_place_component')?.handler(context, input);
+      expect(result).toMatchObject({ writeOutcome: 'not_attempted', verified: false });
+      expect(nativePaths()).not.toContain('PCB_PrimitiveComponent.create');
+      const focusRead = calls.findIndex((c) => c.params.path === FOCUS_PATH);
+      const libRead = calls.findIndex((c) => c.params.path === 'LIB_Device.get');
+      expect(focusRead).toBeGreaterThanOrEqual(0);
+      expect(focusRead).toBeLessThan(libRead);
+    });
+
+    it('refuses a library item owned by another library than requested', async () => {
+      native(
+        {
+          'LIB_Device.get': () => ({ uuid: 'dev-1', libraryUuid: 'lib-other' }),
+          'PCB_PrimitiveComponent.create': () => ({ state: { PrimitiveId: 'c-new' } }),
+        },
+        () => ({ total: 0, items: [] }),
+      );
+      const result = await registry.get('easyeda_pcb_place_component')?.handler(context, input);
+      expect(result).toMatchObject({ writeOutcome: 'not_attempted', verified: false });
+      expect(result?.error).toContain('LIBRARY_ITEM_MISMATCH');
+      expect(result?.libraryItem).toBeUndefined();
+      expect(nativePaths()).toEqual(['LIB_Device.get']);
+    });
+
+    it('also refuses a contradictory library owner in preview', async () => {
+      native({ 'LIB_Device.get': () => ({ uuid: 'dev-1', libraryUuid: 'lib-other' }) });
+      const result = await registry
+        .get('easyeda_pcb_place_component')
+        ?.handler(context, { ...input, mode: 'preview', confirmWrite: undefined });
+      expect(result).toMatchObject({ writeOutcome: 'not_attempted', success: false });
+      expect(result?.error).toContain('LIBRARY_ITEM_MISMATCH');
     });
   });
 });

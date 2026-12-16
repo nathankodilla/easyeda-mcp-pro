@@ -93,6 +93,16 @@ function stringList(value: unknown): string[] | undefined {
   return value.every((item) => typeof item === 'string') ? (value as string[]) : undefined;
 }
 
+/**
+ * An inventory keyed by name is evidence only when every name is non-blank and unique: a
+ * repeated or blank name makes "find by name" ambiguous, so the list is unreadable.
+ */
+function uniqueNames<T extends { name: string }>(items: T[]): T[] | undefined {
+  const names = items.map((item) => item.name);
+  if (names.some((name) => name.trim() === '')) return undefined;
+  return new Set(names).size === names.length ? items : undefined;
+}
+
 /** Normalise `getAllNetClasses` / `getAllEqualLengthNetGroups` output; undefined if malformed. */
 export function normalizeNetGroups(raw: unknown): NetGroupItem[] | undefined {
   if (!Array.isArray(raw)) return undefined;
@@ -102,7 +112,7 @@ export function normalizeNetGroups(raw: unknown): NetGroupItem[] | undefined {
     if (!isRecord(entry) || typeof entry.name !== 'string' || nets === undefined) return undefined;
     items.push({ name: entry.name, nets });
   }
-  return items;
+  return uniqueNames(items);
 }
 
 function duplicates(values: readonly string[]): string[] {
@@ -365,7 +375,7 @@ export function normalizeDiffPairs(raw: unknown): DiffPairItem[] | undefined {
     }
     items.push({ name, positiveNet: entry.positiveNet, negativeNet: entry.negativeNet });
   }
-  return items;
+  return uniqueNames(items);
 }
 
 function pairNetProblems(
@@ -516,23 +526,34 @@ export interface LayerItem {
   layerStatus: number;
 }
 
-/** Normalise `getAllLayers` output; undefined if malformed. */
+function layerItem(entry: unknown): LayerItem | undefined {
+  if (
+    !isRecord(entry) ||
+    typeof entry.id !== 'number' ||
+    !Number.isInteger(entry.id) ||
+    typeof entry.name !== 'string' ||
+    typeof entry.type !== 'string' ||
+    typeof entry.layerStatus !== 'number'
+  ) {
+    return undefined;
+  }
+  return { id: entry.id, name: entry.name, type: entry.type, layerStatus: entry.layerStatus };
+}
+
+/**
+ * Normalise `getAllLayers` output; undefined if malformed. Every entry needs an integer id
+ * and a readable layerStatus (a missing status is never assumed enabled), and ids must be
+ * unique: a repeated id would be counted twice and could manufacture a layer count.
+ */
 export function normalizeLayers(raw: unknown): LayerItem[] | undefined {
   if (!Array.isArray(raw)) return undefined;
   const items: LayerItem[] = [];
   for (const entry of raw) {
-    if (
-      !isRecord(entry) ||
-      typeof entry.id !== 'number' ||
-      typeof entry.name !== 'string' ||
-      typeof entry.type !== 'string'
-    ) {
-      return undefined;
-    }
-    const status = typeof entry.layerStatus === 'number' ? entry.layerStatus : 1;
-    items.push({ id: entry.id, name: entry.name, type: entry.type, layerStatus: status });
+    const item = layerItem(entry);
+    if (!item) return undefined;
+    items.push(item);
   }
-  return items;
+  return new Set(items.map((l) => l.id)).size === items.length ? items : undefined;
 }
 
 /** Native copper layer ids: TOP (1), BOTTOM (2) and INNER_1..INNER_30 (15..44). */
@@ -625,23 +646,49 @@ export function preflightCustomLayer(
   return problems;
 }
 
+/** Native custom layer ids: CUSTOM_1 (71) .. CUSTOM_30 (100) (TPCB_LayersOfCustom). */
+export function isCustomLayerId(id: unknown): id is number {
+  return typeof id === 'number' && Number.isInteger(id) && id >= 71 && id <= 100;
+}
+
+/**
+ * Problems with the id `addCustomLayer` returned, judged against the pre-write baseline and
+ * (when given) a fresh layer read. Empty only when the id is a well-formed custom layer id,
+ * absent from the baseline and, in `current`, present as a CUSTOM layer. Used BEFORE any
+ * dependent mutation (rename): a stale or malformed id must never be modified.
+ */
+export function freshCustomLayerProblems(
+  before: readonly LayerItem[],
+  newId: unknown,
+  current?: readonly LayerItem[],
+): string[] {
+  if (!isCustomLayerId(newId)) {
+    return [
+      `addCustomLayer returned ${JSON.stringify(newId) ?? 'undefined'}, not a custom layer id (71-100).`,
+    ];
+  }
+  if (before.some((l) => l.id === newId)) return [`Layer ${newId} already existed.`];
+  if (current === undefined) return [];
+  const created = current.find((l) => l.id === newId);
+  if (!created) return [`Layer ${newId} is not present after creation.`];
+  return created.type === 'CUSTOM' ? [] : [`Layer ${newId} has type ${created.type}.`];
+}
+
 /** Read-back mismatches after addCustomLayer (+ optional rename). */
 export function checkCustomLayerReadBack(
   before: readonly LayerItem[],
   after: readonly LayerItem[],
-  newId: number,
+  newId: unknown,
   name: string | undefined,
 ): string[] {
-  const problems: string[] = [];
-  if (before.some((l) => l.id === newId)) problems.push(`Layer ${newId} already existed.`);
-  const created = after.find((l) => l.id === newId);
-  if (!created) return [...problems, `Layer ${newId} is not present after creation.`];
-  if (created.type !== 'CUSTOM') problems.push(`Layer ${newId} has type ${created.type}.`);
+  const problems = freshCustomLayerProblems(before, newId, after);
+  if (problems.length > 0) return problems;
+  const created = after.find((l) => l.id === newId) as LayerItem;
   if (customLayers(after).length !== customLayers(before).length + 1) {
     problems.push('Custom layer count did not grow by exactly one.');
   }
   if (name !== undefined && created.name !== name) {
-    problems.push(`Layer ${newId} is named "${created.name}", expected "${name}".`);
+    problems.push(`Layer ${String(newId)} is named "${created.name}", expected "${name}".`);
   }
   return problems;
 }
