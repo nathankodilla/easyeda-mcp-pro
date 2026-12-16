@@ -917,6 +917,20 @@ function outcomeForSingleMatch(
       errors,
     });
   }
+  if (pc.status === 'timeout') {
+    // A timed-out create may still complete later: the matching part is evidence, never
+    // proof that this call applied (or finished). The candidate stays in the read-back.
+    return placeResult('apply', 'unknown', {
+      plan: pc.plan,
+      libraryItem: pc.libraryItem,
+      readBack: { ...readBack, candidatePrimitiveId: added.primitiveId },
+      remediation: true,
+      errors: [
+        ...pc.errors,
+        `CANDIDATE_UNCONFIRMED: a matching component (${added.primitiveId}) appeared after the timed-out create; it is not attributed to this call.`,
+      ],
+    });
+  }
   return placeResult('apply', 'applied_unacknowledged', {
     ...extra,
     readBack,

@@ -589,6 +589,8 @@ export function writeRuleBackup(ctx: ToolContext, edit: EditContext): BackupInfo
 interface ReadBack {
   state?: unknown;
   error?: string;
+  /** The read timed out: typed, so an acknowledged write can never read as applied. */
+  timedOut?: boolean;
 }
 
 /** One read of the write location; truncated or (for a target) missing data is an error. */
@@ -603,7 +605,10 @@ async function readLocation(ctx: ToolContext, edit: EditContext): Promise<ReadBa
     }
     return { state };
   } catch (err) {
-    return { error: describeError(err, 'rules read-back') };
+    return {
+      error: describeError(err, 'rules read-back'),
+      ...(isBridgeTimeout(err) ? { timedOut: true } : {}),
+    };
   }
 }
 
@@ -833,11 +838,12 @@ async function onWriteAcknowledged(
 ): Promise<RulesEditOutput> {
   const after = await readLocation(ctx, edit);
   if (after.error !== undefined) {
+    // A timed-out verification read proves nothing: unknown, settled before release.
     return withEnvelope(
       edit,
       {
         mode: 'apply',
-        writeOutcome: 'applied',
+        writeOutcome: after.timedOut === true ? 'unknown' : 'applied',
         verified: false,
         readBack: readBackSummary(edit, after),
         errors: [after.error, `Native acknowledged the write. Backup at ${backupWhere(backup)}.`],

@@ -5,7 +5,10 @@ import {
   resetAutoJobBaselinesForTests,
 } from '../../../src/tools/L1_pcb_jobs.js';
 import type { ToolContext } from '../../../src/tools/types.js';
-import { getOpenGroup } from '../../../src/tools/pcb-command-group.js';
+import {
+  getOpenGroup,
+  resetPcbCommandGroupsForTests,
+} from '../../../src/tools/pcb-command-group.js';
 import { ADMISSION_BLOCKERS, pcbWritesIn } from './pcb-admission-blockers.js';
 
 type Json = Record<string, unknown>;
@@ -346,6 +349,17 @@ describe('PCB auto job and schematic auto-arrange tools (stream F)', () => {
       // Settled as a dangling marker before the admission was released.
       expect(getOpenGroup('pcb-1')).toMatchObject({ owner: 'ungrouped-write', state: 'dangling' });
       expect(eda.nativePaths().filter((p) => p === 'PCB_Document.startAutoRouting')).toHaveLength(
+        1,
+      );
+    });
+
+    it('keeps a started job unknown when its status read-back times out (R7 #18)', async () => {
+      resetPcbCommandGroupsForTests();
+      eda.faults.set('PCB_Document.getAutoJobStatus', 'timeout');
+      const out = await job({ action: 'start_route', ...apply });
+      expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+      expect(getOpenGroup('pcb-1')).toMatchObject({ owner: 'ungrouped-write', state: 'dangling' });
+      expect(eda.nativePaths().filter((p) => p === 'PCB_Document.getAutoJobStatus')).toHaveLength(
         1,
       );
     });

@@ -11,7 +11,10 @@ import {
 import { registerPcbRulesEditTools } from '../../../src/tools/L1_pcb_rules_edit.js';
 import { sha256Json } from '../../../src/pcb-layout/rule-patch.js';
 import type { ToolContext } from '../../../src/tools/types.js';
-import { getOpenGroup } from '../../../src/tools/pcb-command-group.js';
+import {
+  getOpenGroup,
+  resetPcbCommandGroupsForTests,
+} from '../../../src/tools/pcb-command-group.js';
 import { ADMISSION_BLOCKERS } from './pcb-admission-blockers.js';
 
 type Json = Record<string, unknown>;
@@ -37,6 +40,8 @@ class FakeRules {
   /** ok: list mirrors `named`; unreadable: list call returns null; hidden: list has extra names. */
   listMode: 'ok' | 'unreadable' = 'ok';
   hiddenNames: string[] = [];
+  /** Every getter after the first write times out (a timed-out verification read). */
+  readTimeoutAfterWrite = false;
   writes: Array<{ path: string; args: unknown[] }> = [];
   calls: Array<{ path: string; params: Json }> = [];
 
@@ -119,7 +124,12 @@ class FakeRules {
     if (params.expectedPcbUuid !== this.focused.uuid) {
       throw Object.assign(new Error('mismatch'), { code: 'TARGET_DOCUMENT_MISMATCH' });
     }
-    if (/\.get/.test(path)) return { result: this.read(path, args) ?? null };
+    if (/\.get/.test(path)) {
+      if (this.readTimeoutAfterWrite && this.writes.length > 0) {
+        throw Object.assign(new Error('Bridge request timed out'), { code: 'BRIDGE_TIMEOUT' });
+      }
+      return { result: this.read(path, args) ?? null };
+    }
     this.writes.push({ path, args });
     return { result: this.write(path, args) };
   }
@@ -413,6 +423,18 @@ describe('easyeda_pcb_edit_design_rules', () => {
     expect(fake.writes).toHaveLength(1);
     expect((out.errors as string[])[0]).toMatch(/^BRIDGE_TIMEOUT/);
     // The unknown overwrite is settled (dangling marker) before the admission is released.
+    expect((out.errors as string[]).join(' ')).toMatch(/COMMAND_GROUP_DANGLING/);
+    expect(getOpenGroup(PCB)).toMatchObject({ owner: 'ungrouped-write', state: 'dangling' });
+  });
+
+  it('keeps an acknowledged write unknown when its verification read times out (R7 #18)', async () => {
+    resetPcbCommandGroupsForTests();
+    fake.readTimeoutAfterWrite = true;
+    const out = await run({ ...apply, target: 'current', patch: trackPatch });
+    expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+    expect(out.rollback).toBeUndefined();
+    expect(fake.writes).toHaveLength(1);
+    expect((out.errors as string[]).join(' ')).toMatch(/BRIDGE_TIMEOUT/);
     expect((out.errors as string[]).join(' ')).toMatch(/COMMAND_GROUP_DANGLING/);
     expect(getOpenGroup(PCB)).toMatchObject({ owner: 'ungrouped-write', state: 'dangling' });
   });

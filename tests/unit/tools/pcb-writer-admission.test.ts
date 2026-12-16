@@ -25,6 +25,34 @@ const ONE_CALL_WRITES: Array<[string, Record<string, unknown>]> = [
 
 const viaInput = { x: 15, y: 15, outerDiameter: 24, holeSize: 12, confirmWrite: true };
 
+/**
+ * A verifiable read-back of the created via `via-<n>`: an unreadable read-back after a create
+ * is an unknown outcome (settled with a dangling marker), which these admission tests avoid.
+ */
+function viaReadBack(method: string, params: { path?: string; args?: unknown[] } | undefined) {
+  if (method === 'api.call' && params?.path === 'DMT_Project.getCurrentProjectInfo')
+    return { result: { uuid: 'project-1' } };
+  if (method === 'pcb.listVias') {
+    const ids = [1, 2].map((n) => `via-${n}`);
+    return {
+      total: ids.length,
+      items: ids.map((primitiveId) => ({
+        primitiveId,
+        net: '',
+        x: 15,
+        y: 15,
+        holeDiameter: 12,
+        diameter: 24,
+      })),
+    };
+  }
+  if (method === 'api.call' && params?.path === 'PCB_PrimitiveVia.get') {
+    const state = { PrimitiveId: params.args?.[0], ViaType: 0, DesignRuleBlindViaName: null };
+    return { result: { state } };
+  }
+  return undefined;
+}
+
 describe('shared PCB writer admission for one-call PCB writers', () => {
   let registry: ToolRegistry;
   let call: ReturnType<typeof vi.fn>;
@@ -35,10 +63,10 @@ describe('shared PCB writer admission for one-call PCB writers', () => {
     registry = new ToolRegistry();
     registerPcbWriteTools(registry, EnvSchema.parse({ NODE_ENV: 'test' }));
     focus = async () => ({ result: { uuid: FOCUSED, documentType: 3 } });
-    call = vi.fn(async (method: string, params?: { path?: string }) => {
+    call = vi.fn(async (method: string, params?: { path?: string; args?: unknown[] }) => {
       if (method === 'api.call' && params?.path === FOCUS_PATH) return focus();
       if (method === 'pcb.addVia') return { primitiveId: 'via-1' };
-      return {};
+      return viaReadBack(method, params) ?? {};
     });
     ctx = {
       profile: 'full',
@@ -135,11 +163,14 @@ describe('shared PCB writer admission for one-call PCB writers', () => {
     let releaseFirst!: () => void;
     const firstHeld = new Promise<void>((resolve) => (releaseFirst = resolve));
     let addVias = 0;
-    call.mockImplementation(async (method: string, params?: { path?: string }) => {
-      if (method === 'api.call' && params?.path === FOCUS_PATH) return focus();
-      if (method === 'pcb.addVia' && ++addVias === 1) await firstHeld;
-      return method === 'pcb.addVia' ? { primitiveId: `via-${addVias}` } : {};
-    });
+    call.mockImplementation(
+      async (method: string, params?: { path?: string; args?: unknown[] }) => {
+        if (method === 'api.call' && params?.path === FOCUS_PATH) return focus();
+        if (method === 'pcb.addVia' && ++addVias === 1) await firstHeld;
+        if (method === 'pcb.addVia') return { primitiveId: `via-${addVias}` };
+        return viaReadBack(method, params) ?? {};
+      },
+    );
     const tool = registry.get('easyeda_pcb_add_via')!;
     const first = handleRegisteredToolCall(tool, ctx, viaInput, undefined);
     const second = handleRegisteredToolCall(tool, ctx, viaInput, undefined);

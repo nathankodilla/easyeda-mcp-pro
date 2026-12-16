@@ -234,15 +234,18 @@ async function startedResult(
   rememberBaseline(jobId, baseline);
   let status: JobStatus | undefined;
   let readError: string | undefined;
+  let timedOut = false;
   try {
     status = await readStatus(ctx, pin, jobId);
   } catch (error) {
     readError = describeError(error, 'PCB_Document.getAutoJobStatus');
+    timedOut = isBridgeTimeout(error);
   }
   const verified = status?.jobId === jobId;
   return {
     ...buildOpOutput(frame, [], {
-      writeOutcome: 'applied',
+      // A timed-out status read proves nothing about the started job: unknown, settled.
+      writeOutcome: timedOut ? 'unknown' : 'applied',
       verified,
       readBack: { before: summarizeBaseline(baseline), status: status ?? null },
       errors: verified ? [] : [`READ_BACK_FAILED: ${readError ?? 'job status unavailable.'}`],

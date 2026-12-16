@@ -526,6 +526,9 @@ export interface LayerItem {
   layerStatus: number;
 }
 
+/** `EPCB_LayerStatus` (pro-api-types 0.4.33): NOT_USED = 0, SHOW = 1, HIDDEN = 2. */
+const LAYER_STATUSES: ReadonlySet<unknown> = new Set([0, 1, 2]);
+
 function layerItem(entry: unknown): LayerItem | undefined {
   if (
     !isRecord(entry) ||
@@ -533,17 +536,23 @@ function layerItem(entry: unknown): LayerItem | undefined {
     !Number.isInteger(entry.id) ||
     typeof entry.name !== 'string' ||
     typeof entry.type !== 'string' ||
-    typeof entry.layerStatus !== 'number'
+    !LAYER_STATUSES.has(entry.layerStatus)
   ) {
     return undefined;
   }
-  return { id: entry.id, name: entry.name, type: entry.type, layerStatus: entry.layerStatus };
+  return {
+    id: entry.id,
+    name: entry.name,
+    type: entry.type,
+    layerStatus: entry.layerStatus as number,
+  };
 }
 
 /**
  * Normalise `getAllLayers` output; undefined if malformed. Every entry needs an integer id
- * and a readable layerStatus (a missing status is never assumed enabled), and ids must be
- * unique: a repeated id would be counted twice and could manufacture a layer count.
+ * and a declared `EPCB_LayerStatus` (0, 1 or 2: a missing or out-of-enum status is never
+ * read as enabled), and ids must be unique: a repeated id would be counted twice and could
+ * manufacture a layer count.
  */
 export function normalizeLayers(raw: unknown): LayerItem[] | undefined {
   if (!Array.isArray(raw)) return undefined;
@@ -586,13 +595,38 @@ export interface CopperLayerState {
   source: 'getTheNumberOfCopperLayers' | 'getAllLayers';
 }
 
+function enabledCopper(layers: readonly LayerItem[], id: number): boolean {
+  return layers.some((l) => l.id === id && COPPER_LAYER_TYPES.has(l.type) && l.layerStatus !== 0);
+}
+
+/**
+ * A copper count derived from the layer list only when that list is plausible evidence of a
+ * whole stack-up: enabled TOP and BOTTOM copper and an even total within 2..32. An empty or
+ * partial list (no outer copper) or an odd count is unreadable, never a count.
+ */
+export function fallbackCopperLayerCount(layers: readonly LayerItem[]): number | undefined {
+  if (!enabledCopper(layers, 1) || !enabledCopper(layers, 2)) return undefined;
+  const count = countCopperLayers(layers);
+  return count >= 2 && count <= 32 && count % 2 === 0 ? count : undefined;
+}
+
 export function copperLayerState(
   layers: LayerItem[],
   nativeCount: number | undefined,
 ): CopperLayerState {
-  return nativeCount === undefined
-    ? { layers, copperLayerCount: countCopperLayers(layers), source: 'getAllLayers' }
-    : { layers, copperLayerCount: nativeCount, source: 'getTheNumberOfCopperLayers' };
+  if (nativeCount !== undefined) {
+    return { layers, copperLayerCount: nativeCount, source: 'getTheNumberOfCopperLayers' };
+  }
+  const count = fallbackCopperLayerCount(layers);
+  if (count === undefined) {
+    throw Object.assign(
+      new Error(
+        'PCB_Layer.getAllLayers is not a plausible, complete copper stack-up (enabled TOP/BOTTOM copper, even count 2..32); no copper layer count was derived.',
+      ),
+      { code: 'NATIVE_RESULT_INVALID' },
+    );
+  }
+  return { layers, copperLayerCount: count, source: 'getAllLayers' };
 }
 
 export const MAX_CUSTOM_LAYERS = 30;
