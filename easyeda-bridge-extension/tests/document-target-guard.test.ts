@@ -950,3 +950,130 @@ describe('document target verification edge cases', () => {
     });
   });
 });
+
+// R8 #1: a guard checked before an await must be rechecked right before the native call,
+// and returned target evidence must be read after the native call.
+describe('pinned native invocation after async gaps', () => {
+  function movableDispatcher(native: Record<string, unknown>) {
+    const focus = { uuid: 'board-a', project: 'project-1' };
+    const global: Record<string, unknown> = {
+      DMT_SelectControl: {
+        getCurrentDocumentInfo: async () => ({
+          uuid: focus.uuid,
+          documentType: 3,
+          parentProjectUuid: focus.project,
+        }),
+      },
+      DMT_Project: { getCurrentProjectInfo: async () => ({ uuid: focus.project }) },
+      DMT_Pcb: {
+        getCurrentPcbInfo: async () => ({
+          uuid: focus.uuid,
+          name: `PCB ${focus.uuid}`,
+          parentProjectUuid: focus.project,
+        }),
+      },
+      ...native,
+    };
+    const toolkit: DispatcherToolkit = {
+      getEda: () => global,
+      getEDA: () => undefined,
+      getApi: () => undefined,
+      getGlobal: () => global,
+      log: () => {},
+      showToast: () => {},
+      getBridgeMaxPayloadSize: () => 1_048_576,
+      getBridgeVersion: () => '1.0.0',
+    };
+    return { focus, global, dispatcher: createDispatcher(toolkit) };
+  }
+  const regionCall = {
+    path: 'PCB_PrimitiveRegion.create',
+    args: [1, { $polygon: ['R', 0, 0, 10, 10, 0, 0] }],
+    expectedPcbUuid: 'board-a',
+    expectedProjectUuid: 'project-1',
+  };
+
+  it('refuses the native call when focus moves during $polygon materialization', async () => {
+    const create = vi.fn(async () => ({ getState_PrimitiveId: () => 'region-1' }));
+    const { focus, global, dispatcher } = movableDispatcher({ PCB_PrimitiveRegion: { create } });
+    global.PCB_MathPolygon = {
+      createPolygon: vi.fn(async () => {
+        focus.uuid = 'board-b';
+        return { polygon: true };
+      }),
+    };
+    await expect(dispatcher.dispatch('api.call', regionCall)).rejects.toMatchObject({
+      code: 'TARGET_CONTEXT_CHANGED',
+      data: { nativeWriteDispatched: false },
+    });
+    expect(create).not.toHaveBeenCalled();
+  });
+
+  it('never returns pre-call evidence when focus moves during the native call', async () => {
+    const { focus, global, dispatcher } = movableDispatcher({
+      PCB_MathPolygon: { createPolygon: async () => ({ polygon: true }) },
+    });
+    const create = vi.fn(async () => {
+      focus.uuid = 'board-b';
+      return { primitiveId: 'region-1' };
+    });
+    global.PCB_PrimitiveRegion = { create };
+    await expect(dispatcher.dispatch('api.call', regionCall)).rejects.toMatchObject({
+      code: 'TARGET_CONTEXT_CHANGED',
+      data: { nativeCallDispatched: true },
+    });
+    expect(create).toHaveBeenCalledOnce();
+  });
+
+  it('returns target evidence read after the native call on success', async () => {
+    const create = vi.fn(async () => ({ primitiveId: 'region-1' }));
+    const { dispatcher } = movableDispatcher({
+      PCB_MathPolygon: { createPolygon: async () => ({ polygon: true }) },
+      PCB_PrimitiveRegion: { create },
+    });
+    await expect(dispatcher.dispatch('api.call', regionCall)).resolves.toMatchObject({
+      targetDocument: { uuid: 'board-a', name: 'PCB board-a', projectUuid: 'project-1' },
+    });
+    expect(create).toHaveBeenCalledWith(1, { polygon: true });
+  });
+
+  it('refuses a pinned net flag when focus moved after the dispatcher guard', async () => {
+    const createNetFlag = vi.fn(async () => ({ primitiveId: 'flag-1' }));
+    const focus = { uuid: 'page-a' };
+    let reads = 0;
+    const global = {
+      DMT_SelectControl: {
+        getCurrentDocumentInfo: async () => {
+          // The dispatcher guard reads focus once; the user switches page right after.
+          if (reads++ === 1) focus.uuid = 'page-b';
+          return { uuid: focus.uuid, documentType: 1, parentProjectUuid: 'project-1' };
+        },
+      },
+      DMT_Project: { getCurrentProjectInfo: async () => ({ uuid: 'project-1' }) },
+      DMT_Schematic: {
+        getCurrentSchematicPageInfo: async () => ({ uuid: focus.uuid, name: 'Page' }),
+      },
+      SCH_PrimitiveComponent: { createNetFlag },
+    };
+    const dispatcher = createDispatcher({
+      getEda: () => global,
+      getEDA: () => undefined,
+      getApi: () => undefined,
+      getGlobal: () => global,
+      log: () => {},
+      showToast: () => {},
+      getBridgeMaxPayloadSize: () => 1_048_576,
+      getBridgeVersion: () => '1.0.0',
+    });
+    await expect(
+      dispatcher.dispatch('schematic.createNetFlag', {
+        x: 0,
+        y: 0,
+        netName: 'GND',
+        identification: 'Ground',
+        expectedSchematicPageUuid: 'page-a',
+      }),
+    ).rejects.toMatchObject({ code: 'TARGET_CONTEXT_CHANGED' });
+    expect(createNetFlag).not.toHaveBeenCalled();
+  });
+});

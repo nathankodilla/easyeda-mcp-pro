@@ -265,6 +265,35 @@ describe('export operations', () => {
     expect(normalizeBinaryResult).toHaveBeenCalledWith('native-result', 'export.pdf');
   });
 
+  it('passes the documented Current Schematic Page selector for a page-scoped schematic PDF', async () => {
+    const { callFirst, operations } = makeOperations();
+    const payload = { value: 'native-result', fileName: 'export.pdf' };
+    await expect(
+      operations.exportPdf({ projectId: 'proj-123', what: 'schematic', pageScoped: true }),
+    ).resolves.toEqual({ ...payload, pageExclusive: true });
+    expect(callFirst).toHaveBeenLastCalledWith(
+      ['SCH_ManufactureData.getExportDocumentFile'],
+      undefined,
+      'PDF',
+      undefined,
+      'Current Schematic Page',
+    );
+    await expect(
+      operations.exportPdf({ projectId: 'proj-123', what: 'schematic' }),
+    ).resolves.toEqual({ ...payload, pageExclusive: false });
+  });
+
+  it.each([
+    { what: 'board', pageScoped: true },
+    { what: 'schematic', pageScoped: 'yes' },
+  ])('refuses an unusable pageScoped PDF request before the native call: %j', async (scope) => {
+    const { callFirst, operations } = makeOperations();
+    await expect(operations.exportPdf({ projectId: 'proj-123', ...scope })).rejects.toThrow(
+      /pageScoped/,
+    );
+    expect(callFirst).not.toHaveBeenCalled();
+  });
+
   it.each([
     [1, 'SCH_ManufactureData.getNetlistFile'],
     [3, 'PCB_ManufactureData.getNetlistFile'],
@@ -523,13 +552,26 @@ describe('design file export', () => {
         documentType,
         file,
       );
+      // Native schematic images cover every page of a multi-page schematic.
       await expect(operations.exportDesignFile({ projectId: 'p', kind })).resolves.toEqual({
         value: file,
         fileName: fallback,
+        ...(kind.startsWith('schematic_') ? { pageExclusive: false } : {}),
       });
       expect(callFirst).toHaveBeenLastCalledWith([method], ...args);
       expect(normalizeBinaryResult).toHaveBeenCalledWith(file, fallback);
       expect(readProjectScoped).toHaveBeenCalledWith('p', expect.any(Function), documentType);
+    },
+  );
+
+  it.each(['schematic_svg', 'schematic_png'])(
+    'refuses page-scoped %s, which cannot be restricted to one page',
+    async (kind) => {
+      const { callFirst, operations } = designOperations(1, file);
+      await expect(
+        operations.exportDesignFile({ projectId: 'p', kind, pageScoped: true }),
+      ).rejects.toThrow(/cannot be restricted to one schematic page/);
+      expect(callFirst).not.toHaveBeenCalled();
     },
   );
 

@@ -351,7 +351,8 @@ describe('PCB read operations', () => {
       items: [
         {
           primitiveId: '',
-          net: '',
+          // An unobservable Net getter is missing evidence, never the empty net.
+          netUnavailable: true,
           x: undefined,
           y: undefined,
           holeDiameter: undefined,
@@ -360,6 +361,30 @@ describe('PCB read operations', () => {
         },
       ],
     });
+  });
+
+  it.each([
+    ['a missing getter', {}],
+    ['a throwing getter serialized as ERROR:', { getState_Net: () => 'ERROR: getter threw' }],
+    ['a non-string net', { getState_Net: () => 7 }],
+  ])('reports a via net from %s as unavailable, not as the empty net', async (_label, via) => {
+    const { operations } = makeOperations({
+      pcb_PrimitiveVia: { getAll: async () => [{ getState_PrimitiveId: () => 'v1', ...via }] },
+    });
+    const result = (await operations.listVias()) as { items: Array<Record<string, unknown>> };
+    expect(result.items[0]).toMatchObject({ primitiveId: 'v1', netUnavailable: true });
+    expect(result.items[0]).not.toHaveProperty('net');
+  });
+
+  it('keeps an observed empty via net as an observed value', async () => {
+    const { operations } = makeOperations({
+      pcb_PrimitiveVia: {
+        getAll: async () => [{ getState_PrimitiveId: () => 'v1', getState_Net: () => '' }],
+      },
+    });
+    const result = (await operations.listVias()) as { items: Array<Record<string, unknown>> };
+    expect(result.items[0]).toMatchObject({ net: '' });
+    expect(result.items[0]).not.toHaveProperty('netUnavailable');
   });
 
   it('maps Fill native state and extracts the documented polygon source with pagination', async () => {
@@ -729,11 +754,53 @@ function nativeClass(ids: string[], deleteResult: unknown = true) {
   return { getAllPrimitiveId: vi.fn(async () => [...owned]), delete: remove };
 }
 
+const DELETABLE_CLASSES = [
+  'PCB_PrimitiveComponent',
+  'PCB_PrimitiveVia',
+  'PCB_PrimitiveLine',
+  'PCB_PrimitivePad',
+  'PCB_PrimitivePolyline',
+  'PCB_PrimitivePour',
+  'PCB_PrimitiveArc',
+  'PCB_PrimitiveAttribute',
+  'PCB_PrimitiveDimension',
+  'PCB_PrimitiveFill',
+  'PCB_PrimitiveImage',
+  'PCB_PrimitiveObject',
+  'PCB_PrimitivePoured',
+  'PCB_PrimitiveRegion',
+  'PCB_PrimitiveString',
+];
+
+/** Every deletable class (empty unless overridden) on a focused pcb-1 in project-1. `focus`
+ * is mutable so a test can move native focus mid-run. */
+function deletionRuntime(overrides: Record<string, unknown> = {}) {
+  const focus = { pcb: 'pcb-1', project: 'project-1', type: 3 };
+  const runtime: Record<string, unknown> = {
+    ...Object.fromEntries(DELETABLE_CLASSES.map((name) => [name, nativeClass([])])),
+    DMT_Project: { getCurrentProjectInfo: async () => ({ uuid: focus.project }) },
+    DMT_SelectControl: {
+      getCurrentDocumentInfo: async () => ({
+        uuid: focus.pcb,
+        documentType: focus.type,
+        parentProjectUuid: focus.project,
+      }),
+    },
+    ...overrides,
+  };
+  return { focus, runtime };
+}
+
+function deletionOperations(overrides: Record<string, unknown> = {}) {
+  const { focus, runtime } = deletionRuntime(overrides);
+  return { focus, ...makeOperations(runtime) };
+}
+
 describe('PCB primitive deletion routing', () => {
   it('routes each id only to the class that reports ownership and deduplicates input', async () => {
     const component = nativeClass(['component-1']);
     const via = nativeClass(['via-1']);
-    const { operations } = makeOperations({
+    const { operations } = deletionOperations({
       PCB_PrimitiveComponent: component,
       PCB_PrimitiveVia: via,
     });
@@ -751,7 +818,7 @@ describe('PCB primitive deletion routing', () => {
 
   it('reports an id absent from every readable inventory as not found', async () => {
     const viaDelete = vi.fn(async () => true);
-    const { operations } = makeOperations({
+    const { operations } = deletionOperations({
       PCB_PrimitiveVia: { getAllPrimitiveId: async () => ['other-via'], delete: viaDelete },
     });
 
@@ -766,7 +833,7 @@ describe('PCB primitive deletion routing', () => {
   it('never proves absence from a null ownership inventory', async () => {
     const componentDelete = vi.fn(async () => true);
     const viaDelete = vi.fn(async () => true);
-    const { operations } = makeOperations({
+    const { operations } = deletionOperations({
       PCB_PrimitiveComponent: {
         getAllPrimitiveId: async () => null,
         delete: componentDelete,
@@ -789,7 +856,7 @@ describe('PCB primitive deletion routing', () => {
   it('continues after ownership reads fail and reports the id as failed, not missing', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const deletePrimitive = vi.fn(async () => true);
-    const { operations } = makeOperations({
+    const { operations } = deletionOperations({
       PCB_PrimitiveComponent: {
         getAllPrimitiveId: async () => Promise.reject(new Error('membership failed')),
         delete: deletePrimitive,
@@ -811,7 +878,7 @@ describe('PCB primitive deletion routing', () => {
 
   it('keeps matched ids pending when the owning class delete call fails', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const { operations } = makeOperations({
+    const { operations } = deletionOperations({
       PCB_PrimitiveVia: {
         getAllPrimitiveId: async () => ['via-1'],
         delete: async () => Promise.reject(new Error('delete failed')),
@@ -833,7 +900,7 @@ describe('PCB primitive deletion routing', () => {
   it('does not report a delete when the native delete returns false', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const via = nativeClass(['via-1'], false);
-    const { operations } = makeOperations({ PCB_PrimitiveVia: via });
+    const { operations } = deletionOperations({ PCB_PrimitiveVia: via });
 
     await expect(operations.deletePrimitives(['via-1'])).resolves.toEqual({
       deleted: [],
@@ -844,7 +911,7 @@ describe('PCB primitive deletion routing', () => {
   });
 
   it('does not report a delete when the id still exists after native delete returns true', async () => {
-    const { operations } = makeOperations({
+    const { operations } = deletionOperations({
       PCB_PrimitiveLine: {
         getAllPrimitiveId: async () => ['line-1', 'line-2'],
         delete: async () => true,
@@ -862,7 +929,7 @@ describe('PCB primitive deletion routing', () => {
     for (const after of [undefined, null, 'not-a-list']) {
       let reads = 0;
       const remove = vi.fn(async () => true);
-      const { operations } = makeOperations({
+      const { operations } = deletionOperations({
         PCB_PrimitiveVia: {
           getAllPrimitiveId: async () => (reads++ === 0 ? ['via-1', 'via-2'] : after),
           delete: remove,
@@ -879,7 +946,7 @@ describe('PCB primitive deletion routing', () => {
   });
 
   it('keeps a proven delete and reports the unreadable remainder as failed', async () => {
-    const { operations } = makeOperations({
+    const { operations } = deletionOperations({
       PCB_PrimitiveComponent: nativeClass(['component-1']),
       PCB_PrimitiveVia: { getAllPrimitiveId: async () => undefined, delete: async () => true },
     });
@@ -893,7 +960,7 @@ describe('PCB primitive deletion routing', () => {
 
   it('skips incomplete classes and stops checking once every id is deleted', async () => {
     const laterMembership = vi.fn(async () => ['component-1']);
-    const { operations } = makeOperations({
+    const { operations } = deletionOperations({
       PCB_PrimitiveComponent: nativeClass(['component-1']),
       PCB_PrimitiveVia: { getAllPrimitiveId: async () => ['component-1'] },
       PCB_PrimitiveLine: {
@@ -908,6 +975,206 @@ describe('PCB primitive deletion routing', () => {
       failed: [],
     });
     expect(laterMembership).not.toHaveBeenCalled();
+  });
+
+  // R8 #11: an unavailable class or a malformed inventory never proves absence or deletion.
+  it('treats an unavailable deletable class as unresolved, never notFound', async () => {
+    const { operations } = deletionOperations({ PCB_PrimitiveRegion: undefined });
+    await expect(operations.deletePrimitives(['missing'])).resolves.toEqual({
+      deleted: [],
+      notFound: [],
+      failed: ['missing'],
+    });
+  });
+
+  it.each([
+    ['a null entry', [null]],
+    ['a malformed record', [{ id: 'via-1' }]],
+    ['a blank id', ['']],
+    ['a padded id', [' via-9']],
+    ['a duplicate id', ['via-9', 'via-9']],
+    ['a serialized getter error', ['ERROR: getter threw']],
+  ])('never proves deletion from a post-delete inventory with %s', async (_label, after) => {
+    let reads = 0;
+    const remove = vi.fn(async () => true);
+    const { operations } = deletionOperations({
+      PCB_PrimitiveVia: {
+        getAllPrimitiveId: async () => (reads++ === 0 ? ['via-1'] : after),
+        delete: remove,
+      },
+    });
+    await expect(operations.deletePrimitives(['via-1'])).resolves.toEqual({
+      deleted: [],
+      notFound: [],
+      failed: ['via-1'],
+    });
+    expect(remove).toHaveBeenCalledOnce();
+  });
+
+  it('never proves absence from a malformed ownership inventory', async () => {
+    const { operations } = deletionOperations({
+      PCB_PrimitiveLine: { getAllPrimitiveId: async () => [null], delete: vi.fn() },
+    });
+    await expect(operations.deletePrimitives(['missing'])).resolves.toEqual({
+      deleted: [],
+      notFound: [],
+      failed: ['missing'],
+    });
+  });
+
+  it('stops every further native call after an ownership inventory timeout', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const later = nativeClass(['line-1']);
+    const { operations } = deletionOperations({
+      PCB_PrimitiveVia: {
+        getAllPrimitiveId: async () =>
+          Promise.reject(Object.assign(new Error('late'), { code: 'TIMEOUT' })),
+        delete: vi.fn(),
+      },
+      PCB_PrimitiveLine: later,
+    });
+    await expect(operations.deletePrimitives(['line-1'])).resolves.toEqual({
+      deleted: [],
+      notFound: [],
+      failed: ['line-1'],
+      stopReason: 'timeout',
+    });
+    expect(later.getAllPrimitiveId).not.toHaveBeenCalled();
+    expect(later.delete).not.toHaveBeenCalled();
+  });
+
+  it('stops after a timed-out native delete with no read-back and no later class', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const inventory = vi.fn(async () => ['component-1']);
+    const later = nativeClass(['via-1']);
+    const { operations } = deletionOperations({
+      PCB_PrimitiveComponent: {
+        getAllPrimitiveId: inventory,
+        delete: async () => Promise.reject(new Error('native call timed out')),
+      },
+      PCB_PrimitiveVia: later,
+    });
+    await expect(operations.deletePrimitives(['component-1', 'via-1'])).resolves.toEqual({
+      deleted: [],
+      notFound: [],
+      failed: ['component-1', 'via-1'],
+      stopReason: 'timeout',
+    });
+    expect(inventory).toHaveBeenCalledOnce();
+    expect(later.getAllPrimitiveId).not.toHaveBeenCalled();
+  });
+
+  it('keeps a timed-out verification read unresolved and stops', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let reads = 0;
+    const later = nativeClass(['via-1']);
+    const { operations } = deletionOperations({
+      PCB_PrimitiveComponent: {
+        getAllPrimitiveId: async () =>
+          reads++ === 0
+            ? ['component-1']
+            : Promise.reject(Object.assign(new Error('slow'), { code: 'BRIDGE_TIMEOUT' })),
+        delete: async () => true,
+      },
+      PCB_PrimitiveVia: later,
+    });
+    await expect(operations.deletePrimitives(['component-1', 'via-1'])).resolves.toMatchObject({
+      deleted: [],
+      failed: ['component-1', 'via-1'],
+      stopReason: 'timeout',
+    });
+    expect(later.getAllPrimitiveId).not.toHaveBeenCalled();
+  });
+});
+
+// R8 #2: deletion holds the verified project+PCB through ownership discovery and verification.
+describe('PCB primitive deletion focus pin', () => {
+  it('refuses before any inventory read when the focused PCB is not the pin', async () => {
+    const component = nativeClass(['shared-id']);
+    const { operations } = deletionOperations({ PCB_PrimitiveComponent: component });
+    await expect(
+      operations.deletePrimitives(['shared-id'], { pcbUuid: 'pcb-2', projectUuid: 'project-1' }),
+    ).rejects.toMatchObject({ code: 'TARGET_CONTEXT_CHANGED' });
+    await expect(
+      operations.deletePrimitives(['shared-id'], { pcbUuid: 'pcb-1', projectUuid: 'project-2' }),
+    ).rejects.toMatchObject({ code: 'TARGET_CONTEXT_CHANGED' });
+    expect(component.getAllPrimitiveId).not.toHaveBeenCalled();
+    expect(component.delete).not.toHaveBeenCalled();
+  });
+
+  it('refuses when no PCB identity is focused', async () => {
+    const component = nativeClass(['shared-id']);
+    const { focus, operations } = deletionOperations({ PCB_PrimitiveComponent: component });
+    focus.type = 1;
+    await expect(operations.deletePrimitives(['shared-id'])).rejects.toMatchObject({
+      code: 'CONTEXT_UNAVAILABLE',
+    });
+    expect(component.delete).not.toHaveBeenCalled();
+  });
+
+  it('never deletes on another PCB when focus moves during ownership discovery', async () => {
+    const { focus, runtime } = deletionRuntime();
+    const onA = nativeClass(['shared-id']);
+    runtime.PCB_PrimitiveComponent = {
+      getAllPrimitiveId: vi.fn(async () => {
+        const ids = await onA.getAllPrimitiveId();
+        focus.pcb = 'pcb-2'; // the user switches to a copied board with the same id
+        return ids;
+      }),
+      delete: onA.delete,
+    };
+    const { operations } = makeOperations(runtime);
+    await expect(
+      operations.deletePrimitives(['shared-id'], { pcbUuid: 'pcb-1', projectUuid: 'project-1' }),
+    ).resolves.toEqual({
+      deleted: [],
+      notFound: [],
+      failed: ['shared-id'],
+      stopReason: 'focus_lost',
+    });
+    expect(onA.delete).not.toHaveBeenCalled();
+  });
+
+  it('holds the start project even when the pin names only the PCB', async () => {
+    const { focus, runtime } = deletionRuntime();
+    const onA = nativeClass(['shared-id']);
+    runtime.PCB_PrimitiveComponent = {
+      getAllPrimitiveId: vi.fn(async () => {
+        focus.project = 'project-2';
+        return onA.getAllPrimitiveId();
+      }),
+      delete: onA.delete,
+    };
+    const { operations } = makeOperations(runtime);
+    await expect(
+      operations.deletePrimitives(['shared-id'], { pcbUuid: 'pcb-1' }),
+    ).resolves.toMatchObject({ failed: ['shared-id'], stopReason: 'focus_lost' });
+    expect(onA.delete).not.toHaveBeenCalled();
+  });
+
+  it('does not prove deletion from a verification read taken after focus moved', async () => {
+    const { focus, runtime } = deletionRuntime();
+    const onA = nativeClass(['component-1']);
+    const later = nativeClass(['via-1']);
+    runtime.PCB_PrimitiveComponent = {
+      getAllPrimitiveId: onA.getAllPrimitiveId,
+      delete: vi.fn(async (ids: string[]) => {
+        const result = await onA.delete(ids);
+        focus.pcb = 'pcb-2';
+        return result;
+      }),
+    };
+    runtime.PCB_PrimitiveVia = later;
+    const { operations } = makeOperations(runtime);
+    await expect(
+      operations.deletePrimitives(['component-1', 'via-1'], { pcbUuid: 'pcb-1' }),
+    ).resolves.toEqual({
+      deleted: [],
+      notFound: [],
+      failed: ['component-1', 'via-1'],
+      stopReason: 'focus_lost',
+    });
+    expect(later.getAllPrimitiveId).not.toHaveBeenCalled();
   });
 });
 

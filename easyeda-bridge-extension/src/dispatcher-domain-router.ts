@@ -1,6 +1,7 @@
 import type { BoardInspectionOperations } from './board-inspection.js';
 import type { CanvasOperations } from './canvas-operations.js';
 import type { DesignRuleCheckOperations } from './design-rule-check-operations.js';
+import type { NativeWriteGate } from './document-target-guard.js';
 import type { ExportOperations } from './export-operations.js';
 import type { ExtensionRpcOperations } from './extension-rpc-operations.js';
 import type { LibraryEditorOperations } from './library-editor-operations.js';
@@ -41,6 +42,8 @@ export interface DispatcherDomainRouterDependencies {
   sysFileOperations: SysFileOperations;
   sysCompareOperations: SysCompareOperations;
   schematicCbbOperations: SchematicCbbOperations;
+  /** Per-request pinned-document recheck that schematic writes run right before each native call. */
+  writeGate?: (method: string, params: Record<string, unknown>) => NativeWriteGate;
 }
 
 export type DispatcherDomainRouteResult = { handled: false } | { handled: true; value: unknown };
@@ -72,9 +75,20 @@ function assertRouterSchematicScope(method: string, params: Record<string, unkno
   assertSchematicReadOperationScope(params, method);
 }
 
+function hasDocumentExpectation(params: Record<string, unknown>): boolean {
+  return params.expectedPcbUuid !== undefined || params.expectedSchematicPageUuid !== undefined;
+}
+
 export function createDispatcherDomainRouter(
   dependencies: DispatcherDomainRouterDependencies,
 ): DispatcherDomainRouter {
+  /** The trailing gate argument of a pinned request; none (no extra argument) otherwise. */
+  function gateArgument(method: string, params: Record<string, unknown>): [] | [NativeWriteGate] {
+    return dependencies.writeGate && hasDocumentExpectation(params)
+      ? [dependencies.writeGate(method, params)]
+      : [];
+  }
+
   const pcbListRoutes: DomainRoute[] = Object.entries({
     'pcb.listComponents': dependencies.pcbReadOperations.listComponents,
     'pcb.listFills': dependencies.pcbReadOperations.listFills,
@@ -180,9 +194,13 @@ export function createDispatcherDomainRouter(
       dependencies.readOnlyOperations.getDeviceSubParts(params),
     'schematic.deletePrimitive': async (params) => {
       const token = dependencies.schematicTransactionOperations.beginNativeWireMutation();
+      const gate = gateArgument('schematic.deletePrimitive', params);
       const result =
         params.expectedPrimitiveSnapshot === undefined
-          ? await dependencies.schematicTransactionOperations.deletePrimitives(params.primitiveIds)
+          ? await dependencies.schematicTransactionOperations.deletePrimitives(
+              params.primitiveIds,
+              ...(gate.length ? [undefined, undefined, ...gate] : []),
+            )
           : await dependencies.schematicTransactionOperations.deletePrimitives(
               params.primitiveIds,
               params.expectedPrimitiveSnapshot,
@@ -190,6 +208,7 @@ export function createDispatcherDomainRouter(
                 projectId: params.expectedProjectUuid as string,
                 documentId: params.expectedSchematicPageUuid as string,
               },
+              ...gate,
             );
       dependencies.schematicTransactionOperations.finishNativeWireMutation(
         token,
@@ -213,15 +232,22 @@ export function createDispatcherDomainRouter(
       dependencies.schematicTransactionOperations.modifyPrimitive(
         params.primitiveId as string,
         (params.property as Record<string, unknown>) || {},
+        ...gateArgument('schematic.modifyPrimitive', params),
       ),
     'schematic.placeCbbCircuit': (params) =>
       dependencies.schematicCbbOperations.placeCbbCircuit(params),
     'schematic.primitiveBounds': (params) =>
       dependencies.readOnlyOperations.primitiveBounds(params),
     'schematic.recreatePrimitiveSnapshot': (params) =>
-      dependencies.schematicTransactionOperations.recreatePrimitiveSnapshot(params.snapshot),
+      dependencies.schematicTransactionOperations.recreatePrimitiveSnapshot(
+        params.snapshot,
+        ...gateArgument('schematic.recreatePrimitiveSnapshot', params),
+      ),
     'schematic.restorePrimitiveSnapshot': (params) =>
-      dependencies.schematicTransactionOperations.restorePrimitiveSnapshot(params.snapshot),
+      dependencies.schematicTransactionOperations.restorePrimitiveSnapshot(
+        params.snapshot,
+        ...gateArgument('schematic.restorePrimitiveSnapshot', params),
+      ),
     'schematic.searchDevice': (params) => dependencies.readOnlyOperations.searchDevice(params),
     'schematic.validateNetlist': (params) =>
       dependencies.readOnlyOperations.validateNetlist(params),

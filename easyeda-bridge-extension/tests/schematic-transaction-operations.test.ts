@@ -3526,3 +3526,35 @@ describe('schematic transaction operations', () => {
     });
   });
 });
+
+// R8 sweep: a pinned modification rechecks its document after the async read, right before
+// the native write; a refused gate means no native write.
+describe('pinned schematic writes after async reads', () => {
+  it('runs the gate after the primitive read and before modify, refusing on a lost pin', async () => {
+    const order: string[] = [];
+    const modify = vi.fn(async () => {
+      order.push('modify');
+      return true;
+    });
+    const get = vi.fn(async () => {
+      order.push('get');
+      return { getState_PrimitiveId: () => 'circle-1', getState_Radius: () => 5 };
+    });
+    const { operations } = createSubject({ SCH_PrimitiveCircle: { get, modify } });
+    const refused = Object.assign(new Error('moved'), { code: 'TARGET_CONTEXT_CHANGED' });
+    const gate = vi.fn(async () => {
+      order.push('gate');
+      throw refused;
+    });
+    await expect(operations.modifyPrimitive('circle-1', { radius: 7 }, gate)).rejects.toBe(refused);
+    expect(modify).not.toHaveBeenCalled();
+    expect(order).toEqual(['get', 'gate']);
+
+    const open = vi.fn(async () => {
+      order.push('gate');
+    });
+    order.length = 0;
+    await operations.modifyPrimitive('circle-1', { radius: 7 }, open);
+    expect(order).toEqual(['get', 'gate', 'modify']);
+  });
+});

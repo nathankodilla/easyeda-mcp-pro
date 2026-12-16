@@ -1,5 +1,6 @@
 import { inspectNativeZoneSafety } from './zone-native-storage.js';
 import type { ApiRuntime } from './api-runtime.js';
+import type { NativeWriteGate } from './document-target-guard.js';
 import { normalizeValue } from './api-introspection.js';
 import type { DispatcherToolkit } from './toolkit.js';
 import { isRecord } from './utils.js';
@@ -15,6 +16,8 @@ export interface SystemApiOperationsDependencies {
   summarizeWirePrimitive: (wire: unknown) => unknown;
   createBridgeError: (code: string, message: string, suggestion: string, data?: unknown) => Error;
   logRecoverableError: (message: string, error: unknown) => void;
+  /** Per-request pinned-document recheck, run right before the native api.call method. */
+  writeGate?: (method: string, params: Record<string, unknown>) => NativeWriteGate;
 }
 
 export interface SystemApiOperations {
@@ -240,11 +243,17 @@ export function createSystemApiOperations(
           'Use EasyEDA GUI Delete and Ctrl+S, then close and reopen to verify. Keep native API deletion disabled until disposable-project persistence acceptance passes.',
         );
       }
+      // A pinned call rechecks its document after argument materialization, right before
+      // the native method runs.
+      const pinned =
+        params.expectedPcbUuid !== undefined || params.expectedSchematicPageUuid !== undefined;
+      const gate = pinned ? dependencies.writeGate?.('api.call', params) : undefined;
       return dependencies.callAllowedApi(
         path,
         Array.isArray(params.args) ? params.args : [],
         params.maxDepth as number | undefined,
         params.includeMethods === true,
+        ...(gate ? [gate] : []),
       );
     },
     apiRead(params) {

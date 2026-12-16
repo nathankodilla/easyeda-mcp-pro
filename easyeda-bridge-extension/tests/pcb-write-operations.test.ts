@@ -817,6 +817,18 @@ describe('PCB write operations', () => {
       expect(world.callFirst).toHaveBeenCalledTimes(1);
     });
 
+    it.each([
+      ['a repeated id', ['old', 'old']],
+      ['a blank id', [' ']],
+    ])('refuses a line baseline with %s before any create', async (_label, baseline) => {
+      const world = lineWorld(fresh);
+      world.callFirst.mockImplementationOnce(async () => baseline);
+      await expect(
+        world.operations.addTrack({ points: THREE, layer: 1, width: 10 }),
+      ).rejects.toMatchObject({ code: 'INVENTORY_UNREADABLE' });
+      expect(world.callFirst).toHaveBeenCalledTimes(1);
+    });
+
     it('never deletes a pre-existing line id returned by create', async () => {
       // Create #1 returns the existing line's id; the old code deleted 'old' after #2 threw.
       const world = lineWorld((n, lines) => {

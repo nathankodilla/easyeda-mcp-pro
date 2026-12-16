@@ -1466,7 +1466,40 @@ describe('createPcbMutationOperations', () => {
       notFound: ['missing'],
       failed: [],
     });
-    expect(deletePrimitives).toHaveBeenCalledWith(['component-1', 'missing']);
+    // No request pin: deletion holds the PCB focused at its start.
+    expect(deletePrimitives).toHaveBeenCalledWith(['component-1', 'missing'], undefined);
+  });
+
+  it('passes the verified project and PCB pin into deletion (R8 #2)', async () => {
+    const { deletePrimitives, operations } = createOperations();
+    await operations.deleteComponents({
+      primitiveIds: ['component-1'],
+      expectedPcbUuid: 'pcb-one',
+      expectedProjectUuid: 'project-1',
+    });
+    expect(deletePrimitives).toHaveBeenCalledWith(['component-1'], {
+      pcbUuid: 'pcb-one',
+      projectUuid: 'project-1',
+    });
+  });
+
+  it('carries a deletion stop reason and refuses malformed ids before any native call', async () => {
+    const { deletePrimitives, operations } = createOperations();
+    deletePrimitives.mockResolvedValueOnce({
+      deleted: [],
+      notFound: [],
+      failed: ['component-1'],
+      stopReason: 'timeout',
+    } as never);
+    await expect(
+      operations.deleteComponents({ primitiveIds: ['component-1'] }),
+    ).resolves.toMatchObject({ success: false, failed: ['component-1'], stopReason: 'timeout' });
+    for (const primitiveIds of [[null], [''], [' padded']]) {
+      await expect(operations.deleteComponents({ primitiveIds })).rejects.toMatchObject({
+        code: 'INVALID_PARAMS',
+      });
+    }
+    expect(deletePrimitives).toHaveBeenCalledOnce();
   });
 
   it('reports unproven deletions as failed and never as success', async () => {
@@ -1493,6 +1526,6 @@ describe('createPcbMutationOperations', () => {
       notFound: [],
       failed: [],
     });
-    expect(deletePrimitives).toHaveBeenCalledWith([]);
+    expect(deletePrimitives).toHaveBeenCalledWith([], undefined);
   });
 });

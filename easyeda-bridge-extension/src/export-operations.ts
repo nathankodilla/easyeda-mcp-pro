@@ -133,6 +133,24 @@ export const DESIGN_FILE_SPECS: Readonly<Record<string, DesignFileSpec>> = {
   autolayout_json: pcbFile('getAutoLayoutJsonFile', 'autolayout.json'),
 };
 
+/** Schematic image exports that the native API cannot restrict to one page: a multi-page
+ * schematic yields a ZIP of every page (d.ts SCH_ManufactureData.getPngFile/getSvgFile). */
+const PAGE_UNRESTRICTED_KINDS = new Set(['schematic_svg', 'schematic_png']);
+
+/** The documented getExportDocumentFile `object` selector for the focused page only. */
+const CURRENT_SCHEMATIC_PAGE = 'Current Schematic Page';
+
+/** Request flag `pageScoped`: absent or a boolean. */
+function pageScopedRequest(params: Record<string, unknown>): boolean | undefined {
+  const value = params.pageScoped;
+  return value === undefined || typeof value === 'boolean' ? value === true : undefined;
+}
+
+/** Marks a schematic payload with whether its contents are restricted to the focused page. */
+function withPageExclusivity(payload: unknown, pageExclusive: boolean): unknown {
+  return isRecord(payload) && !Array.isArray(payload) ? { ...payload, pageExclusive } : payload;
+}
+
 /** getIpc2581CFile documents a 2-byte empty file (no error) on failure; treat tiny files as failures. */
 const MIN_DESIGN_FILE_BYTES = 3;
 
@@ -270,27 +288,57 @@ export function createExportOperations({
     );
   }
 
-  // Each native PDF export covers only the focused schematic or PCB document.
-  async function exportPdf(params: Record<string, unknown>): Promise<unknown> {
-    const projectId = requireProjectId(params, 'PDF export');
+  function requirePdfTarget(params: Record<string, unknown>): {
+    schematic: boolean;
+    pageScoped: boolean;
+  } {
     const schematic = params.what === 'schematic';
-    if (!schematic && params.what !== 'board') {
+    const pageScoped = pageScopedRequest(params);
+    if ((!schematic && params.what !== 'board') || pageScoped === undefined) {
       throw createBridgeError(
         'INVALID_PARAMS',
-        'PDF export requires what=schematic or what=board.',
+        'PDF export requires what=schematic or what=board, and pageScoped must be a boolean.',
         'Export each document separately.',
       );
     }
+    if (pageScoped && !schematic) {
+      throw createBridgeError(
+        'INVALID_PARAMS',
+        'pageScoped applies only to schematic PDF export.',
+        'Omit pageScoped for a board PDF.',
+      );
+    }
+    return { schematic, pageScoped };
+  }
+
+  // Board PDF covers the focused PCB. A schematic PDF is restricted to the focused page only
+  // when pageScoped selects the documented 'Current Schematic Page' object (4th argument);
+  // every schematic PDF payload says so in `pageExclusive`.
+  async function exportPdf(params: Record<string, unknown>): Promise<unknown> {
+    const projectId = requireProjectId(params, 'PDF export');
+    const { schematic, pageScoped } = requirePdfTarget(params);
+    if (!schematic) {
+      return readProjectScoped(
+        projectId,
+        () => exportFile([p + 'getPdfFile'], 'export.pdf', params.fileName, undefined),
+        PCB_DOCUMENT,
+      );
+    }
+    const pageArgs = pageScoped ? [undefined, CURRENT_SCHEMATIC_PAGE] : [];
     return readProjectScoped(
       projectId,
-      () =>
-        exportFile(
-          [schematic ? 'SCH_ManufactureData.getExportDocumentFile' : p + 'getPdfFile'],
-          'export.pdf',
-          params.fileName,
-          schematic ? 'PDF' : undefined,
+      async () =>
+        withPageExclusivity(
+          await exportFile(
+            ['SCH_ManufactureData.getExportDocumentFile'],
+            'export.pdf',
+            params.fileName,
+            'PDF',
+            ...pageArgs,
+          ),
+          pageScoped,
         ),
-      schematic ? SCHEMATIC_DOCUMENT : PCB_DOCUMENT,
+      SCHEMATIC_DOCUMENT,
     );
   }
 
@@ -375,6 +423,14 @@ export function createExportOperations({
         `Choose one of: ${Object.keys(DESIGN_FILE_SPECS).join(', ')}.`,
       );
     }
+    if (params.pageScoped !== undefined && params.pageScoped !== false) {
+      throw createBridgeError(
+        'INVALID_PARAMS',
+        `${kind} export cannot be restricted to one schematic page.`,
+        'Use a page-scoped schematic PDF, or export the whole schematic without page targeting.',
+      );
+    }
+    const pageUnrestricted = PAGE_UNRESTRICTED_KINDS.has(kind);
     const info = (await callFirst(['DMT_SelectControl.getCurrentDocumentInfo'])) as
       { documentType?: number } | undefined;
     if (info?.documentType !== spec.documentType) {
@@ -402,7 +458,9 @@ export function createExportOperations({
             'Check the document content and EasyEDA version, then retry.',
           );
         }
-        return normalizeBinaryResult(result, spec.fallbackFileName);
+        const payload = await normalizeBinaryResult(result, spec.fallbackFileName);
+        // A multi-page schematic exports every page: never page-exclusive evidence.
+        return pageUnrestricted ? withPageExclusivity(payload, false) : payload;
       },
       spec.documentType,
     );

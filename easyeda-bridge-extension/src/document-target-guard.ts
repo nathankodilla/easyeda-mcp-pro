@@ -395,3 +395,71 @@ export async function withGuardedFocusInspection<T>(
   }
   return response;
 }
+
+/** Rechecks the request's pinned document immediately before one native write. The caller
+ * must invoke the native method in the same synchronous continuation, with no other await
+ * between this gate resolving and the call. A no-op for requests without an expectation. */
+export type NativeWriteGate = () => Promise<void>;
+
+export const OPEN_WRITE_GATE: NativeWriteGate = async () => {};
+
+/** One gate per request. Every failure is TARGET_CONTEXT_CHANGED; `nativeWriteDispatched`
+ * says whether an earlier gated write of this request already reached the native API. */
+export function createNativeWriteGate(
+  method: string,
+  params: Record<string, unknown>,
+  readFirstPath: ApiRuntime['readFirstPath'],
+  createBridgeError: BridgeErrorFactory,
+): NativeWriteGate {
+  let dispatched = false;
+  return async () => {
+    try {
+      await assertExpectedDocument(method, params, readFirstPath, createBridgeError);
+    } catch {
+      // Native focus failures may contain private document identifiers.
+      throw createBridgeError(
+        'TARGET_CONTEXT_CHANGED',
+        `Refusing ${method}: the pinned document/project is no longer verifiably focused.`,
+        dispatched
+          ? 'An earlier native write of this request already ran; read the document back before any retry.'
+          : 'No native write was sent for this step. Focus the intended document and retry.',
+        { nativeWriteDispatched: dispatched },
+      );
+    }
+    dispatched = true;
+  };
+}
+
+/** Target evidence captured after the native call returned: the same verified document,
+ * project and name as before, or TARGET_CONTEXT_CHANGED. Never returns pre-call evidence. */
+export async function targetEvidenceAfterNative(
+  method: string,
+  params: Record<string, unknown>,
+  target: TargetDocumentEvidence | undefined,
+  readFirstPath: ApiRuntime['readFirstPath'],
+  createBridgeError: BridgeErrorFactory,
+): Promise<TargetDocumentEvidence | undefined> {
+  // Focus-dependent reads were already re-verified after the call (withGuardedFocusInspection).
+  if (!target || focusRoute(method)) return target;
+  let after: TargetDocumentEvidence | undefined;
+  try {
+    after = await assertExpectedDocument(method, params, readFirstPath, createBridgeError);
+  } catch {
+    after = undefined;
+  }
+  if (
+    !after ||
+    after.uuid !== target.uuid ||
+    after.documentType !== target.documentType ||
+    after.projectUuid !== target.projectUuid ||
+    after.name !== target.name
+  ) {
+    throw createBridgeError(
+      'TARGET_CONTEXT_CHANGED',
+      `The focused document/project changed or could not be verified after ${method} ran.`,
+      'The native call may have run on another document. Read every candidate document back before any retry.',
+      { nativeCallDispatched: true },
+    );
+  }
+  return after;
+}
