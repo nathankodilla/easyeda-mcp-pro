@@ -1,6 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { EnvSchema } from '../../../src/config/env.js';
-import { resetGlobalTransactionManagerForTests } from '../../../src/transactions/index.js';
+import {
+  getGlobalTransactionManager,
+  resetGlobalTransactionManagerForTests,
+  rollbackEasyedaTransaction,
+} from '../../../src/transactions/index.js';
+import { withSchematicPageGuard } from '../../fixtures/schematic-page-guard.js';
 import { registerSchematicBatchTools } from '../../../src/tools/L1_schematic_batch.js';
 import { ToolRegistry } from '../../../src/tools/registry.js';
 import { type ToolContext } from '../../../src/tools/types.js';
@@ -55,7 +60,7 @@ describe('easyeda_schematic_batch_write', () => {
           const value = await bridgeCall(...args);
           const [method, params] = args;
           if (
-            method === 'schematic.getPrimitiveSnapshot' &&
+            ['schematic.getPrimitiveSnapshot', 'schematic.getPinNoConnect'].includes(method) &&
             params?.expectedProjectUuid === 'project-1' &&
             params.expectedSchematicPageUuid === 'page-1' &&
             value &&
@@ -199,6 +204,8 @@ describe('easyeda_schematic_batch_write', () => {
   it('sets native pin no-connect state in an internally managed transaction', async () => {
     let noConnected = false;
     bridgeCall.mockImplementation(async (method: string, params: any) => {
+      const focus = verifiedSchematicFocus(method, params);
+      if (focus) return focus;
       if (method === 'schematic.getPinNoConnect') {
         return {
           componentPrimitiveId: params.primitiveId,
@@ -240,6 +247,18 @@ describe('easyeda_schematic_batch_write', () => {
     });
 
     expect(noConnected).toBe(true);
+    // The pin operation (and so any rollback of it) is bound to the verified page.
+    const transactionId = (result as { transaction_id: string }).transaction_id;
+    expect(getGlobalTransactionManager().get(transactionId).operations[0]).toMatchObject({
+      nativeSchematicScope: { projectId: 'project-1', documentId: 'page-1' },
+    });
+    expect(bridgeCall).toHaveBeenCalledWith(
+      'schematic.setPinNoConnect',
+      expect.objectContaining({
+        expectedProjectUuid: 'project-1',
+        expectedSchematicPageUuid: 'page-1',
+      }),
+    );
     expect(result).toMatchObject({
       success: true,
       committed: true,
@@ -265,6 +284,8 @@ describe('easyeda_schematic_batch_write', () => {
       property: { x: 5, y: 5, content: 'before' },
     };
     bridgeCall.mockImplementation(async (method: string, params: any) => {
+      const focus = verifiedSchematicFocus(method, params);
+      if (focus) return focus;
       if (method === 'schematic.getPinNoConnect') {
         return {
           componentPrimitiveId: params.primitiveId,
@@ -1648,12 +1669,15 @@ describe('easyeda_schematic_batch_write', () => {
   );
 
   it('rejects unsupported component delete before issuing a write', async () => {
-    bridgeCall.mockResolvedValue({
-      schemaVersion: 'schematic-primitive-snapshot/v1',
-      primitiveId: 'u1',
-      primitiveKind: 'component',
-      property: { designator: 'U1' },
-    });
+    bridgeCall.mockImplementation(
+      async (method: string, params: any) =>
+        verifiedSchematicFocus(method, params) ?? {
+          schemaVersion: 'schematic-primitive-snapshot/v1',
+          primitiveId: 'u1',
+          primitiveKind: 'component',
+          property: { designator: 'U1' },
+        },
+    );
 
     const result = await registry.get('easyeda_schematic_batch_write')?.handler(context, {
       projectId: 'project-1',
@@ -1663,9 +1687,16 @@ describe('easyeda_schematic_batch_write', () => {
       confirmWrite: true,
     });
 
-    expect(bridgeCall).toHaveBeenCalledTimes(1);
+    // Only the page identity and the page-bound snapshot were read.
+    expect(bridgeCall.mock.calls.map(([method]) => method)).toEqual([
+      'api.read',
+      'api.read',
+      'schematic.getPrimitiveSnapshot',
+    ]);
     expect(bridgeCall).toHaveBeenCalledWith('schematic.getPrimitiveSnapshot', {
       primitiveId: 'u1',
+      expectedProjectUuid: 'project-1',
+      expectedSchematicPageUuid: 'page-1',
     });
     expect(result).toMatchObject({
       success: false,
@@ -1690,6 +1721,8 @@ describe('easyeda_schematic_batch_write', () => {
       ]),
     );
     bridgeCall.mockImplementation(async (method: string, params: any) => {
+      const focus = verifiedSchematicFocus(method, params);
+      if (focus) return focus;
       if (method === 'schematic.getPrimitiveSnapshot') {
         return structuredClone(current.get(params.primitiveId));
       }
@@ -1729,6 +1762,87 @@ describe('easyeda_schematic_batch_write', () => {
     expect(current.get('text-1')!.property.content).toBe('before');
   });
 
+  it('never rolls a batch modification back onto another page with the same primitive ID', async () => {
+    // Pages A and B both hold text t1 (X=90 on A, X=10 on B). The batch changes B to X=80
+    // in a caller-owned transaction, then focus moves to A before the rollback.
+    const manager = resetGlobalTransactionManagerForTests();
+    const transaction = manager.begin({ documentId: 'project-1' });
+    const text = (x: number) => ({
+      schemaVersion: 'schematic-primitive-snapshot/v1',
+      primitiveId: 't1',
+      primitiveKind: 'text',
+      property: { x },
+    });
+    const pages: Record<string, ReturnType<typeof text>> = { A: text(90), B: text(10) };
+    let focus = 'B';
+    const native = vi.fn(async (method: string, params: any) => {
+      if (method === 'api.read') {
+        return params.path === 'DMT_Project.getCurrentProjectInfo'
+          ? { result: { uuid: 'project-1' } }
+          : { result: { uuid: focus, parentProjectUuid: 'project-1', documentType: 1 } };
+      }
+      // Native snapshot/modify/restore act on whatever page is focused.
+      if (method === 'schematic.getPrimitiveSnapshot') return structuredClone(pages[focus]);
+      if (method === 'schematic.modifyPrimitive') {
+        pages[focus] = text(params.property.x);
+        return { result: true };
+      }
+      if (method === 'schematic.restorePrimitiveSnapshot') {
+        pages[focus] = structuredClone(params.snapshot);
+        return { restored: true };
+      }
+      throw new Error(`unexpected ${method}`);
+    });
+    const pageContext: ToolContext = {
+      ...context,
+      bridge: {
+        connected: true,
+        call: withSchematicPageGuard(native, () => ({
+          projectId: 'project-1',
+          pageId: focus,
+        })) as ToolContext['bridge']['call'],
+      },
+    };
+
+    const result = await registry.get('easyeda_schematic_batch_write')?.handler(pageContext, {
+      projectId: 'project-1',
+      transactionId: transaction.id,
+      operations: [
+        { operationId: 'move-t1', action: 'modify', primitiveId: 't1', property: { x: 80 } },
+      ],
+      atomic: true,
+      dryRun: false,
+      confirmWrite: true,
+    });
+    expect(result).toMatchObject({ success: true, transaction_state: 'active' });
+    expect(pages).toMatchObject({ A: { property: { x: 90 } }, B: { property: { x: 80 } } });
+
+    focus = 'A';
+    await expect(
+      rollbackEasyedaTransaction(manager, transaction.id, pageContext.bridge),
+    ).rejects.toMatchObject({ code: 'TRANSACTION_ROLLBACK_FAILED' });
+    // No write reached page A; B keeps its change until its own page is focused.
+    expect(pages).toMatchObject({ A: { property: { x: 90 } }, B: { property: { x: 80 } } });
+    expect(native).not.toHaveBeenCalledWith(
+      'schematic.restorePrimitiveSnapshot',
+      expect.objectContaining({ expectedSchematicPageUuid: 'A' }),
+    );
+
+    focus = 'B';
+    const rolledBack = await rollbackEasyedaTransaction(
+      manager,
+      transaction.id,
+      pageContext.bridge,
+    );
+    expect(rolledBack.transaction).toMatchObject({ state: 'rolled-back', rollbackComplete: true });
+    expect(pages).toMatchObject({ A: { property: { x: 90 } }, B: { property: { x: 10 } } });
+    expect(native).toHaveBeenCalledWith('schematic.restorePrimitiveSnapshot', {
+      snapshot: text(10),
+      expectedProjectUuid: 'project-1',
+      expectedSchematicPageUuid: 'B',
+    });
+  });
+
   it('leaves a caller-owned transaction active after a successful batch', async () => {
     const manager = resetGlobalTransactionManagerForTests();
     const transaction = manager.begin({ documentId: 'project-1' });
@@ -1740,6 +1854,8 @@ describe('easyeda_schematic_batch_write', () => {
     };
     const current = structuredClone(snapshot);
     bridgeCall.mockImplementation(async (method: string, params: any) => {
+      const focus = verifiedSchematicFocus(method, params);
+      if (focus) return focus;
       if (method === 'schematic.getPrimitiveSnapshot') return structuredClone(current);
       if (method === 'schematic.modifyPrimitive') {
         current.property.content = params.property.content;

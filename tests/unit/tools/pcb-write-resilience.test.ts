@@ -56,6 +56,40 @@ describe('PCB component transform resilience', () => {
     };
   });
 
+  it('binds the transform transaction and its restore to the admitted PCB', async () => {
+    const tool = registry.get('easyeda_pcb_modify_component');
+    let state = { ...initialComponentState };
+    let reads = 0;
+    bridgeCall.mockImplementation(async (method: string, params: any) => {
+      if (method === 'pcb.listComponents') {
+        reads += 1;
+        // The post-write read-back reports a different position: the write is restored.
+        return { total: 1, items: [reads === 3 ? { ...state, x: 99 } : { ...state }] };
+      }
+      if (method === 'pcb.modifyComponent') {
+        state = { ...state, ...(typeof params.property?.x === 'number' ? params.property : {}) };
+        return { ok: true };
+      }
+      throw new Error(`unexpected method ${method}`);
+    });
+
+    const result = await tool?.handler(context, {
+      primitiveId: 'comp-1',
+      mode: 'apply',
+      xMil: 15,
+      confirmWrite: true,
+    });
+
+    expect(result).toMatchObject({ success: false, applied: false });
+    const transactionId = (result as { transaction_id: string }).transaction_id;
+    expect(getGlobalTransactionManager().get(transactionId).operations[0]).toMatchObject({
+      nativePcbScope: { pcbId: 'pcb-1' },
+    });
+    const writes = bridgeCall.mock.calls.filter(([method]) => method === 'pcb.modifyComponent');
+    expect(writes.length).toBeGreaterThanOrEqual(2);
+    for (const [, params] of writes) expect(params).toMatchObject({ expectedPcbUuid: 'pcb-1' });
+  });
+
   it('fails closed when rollback reports an incomplete transaction state', async () => {
     const tool = registry.get('easyeda_pcb_modify_component');
     const manager = getGlobalTransactionManager();

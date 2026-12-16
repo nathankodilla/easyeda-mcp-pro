@@ -86,6 +86,8 @@ export const ToolResponseMessageSchema = BaseRelayMessageSchema.extend({
       code: z.string().min(1),
       message: z.string().min(1),
       suggestion: z.string().min(1).optional(),
+      /** Native write gate refusals (TARGET_CONTEXT_CHANGED): whether a native write ran. */
+      nativeWriteDispatched: z.boolean().optional(),
     })
     .optional(),
   durationMs: z.number().nonnegative(),

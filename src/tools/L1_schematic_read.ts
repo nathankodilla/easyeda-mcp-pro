@@ -227,13 +227,6 @@ function componentCountFromReadback(result: unknown): number | undefined {
   return undefined;
 }
 
-/** The invocation-wide refusal that follows a timeout (document targeting) is a timeout too. */
-function bridgeTimeoutLocked(err: unknown): boolean {
-  return (
-    !!err && typeof err === 'object' && (err as { code?: unknown }).code === 'BRIDGE_TIMEOUT_LOCKED'
-  );
-}
-
 function registerSchematicReadTools(
   registry: { register: (def: ToolDefinition) => void },
   _config: EnvConfig,
@@ -1150,7 +1143,7 @@ function registerSchematicReadTools(
         }
       } catch (err) {
         // A timed-out read stays typed: no further native call follows it.
-        if (isBridgeTimeout(err) || bridgeTimeoutLocked(err)) throw err;
+        if (isBridgeTimeout(err)) throw err;
         warnings.push(
           `Component read-back unavailable: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -1164,7 +1157,7 @@ function registerSchematicReadTools(
         });
         netlistAvailable = true;
       } catch (err) {
-        if (isBridgeTimeout(err) || bridgeTimeoutLocked(err)) throw err;
+        if (isBridgeTimeout(err)) throw err;
         warnings.push(
           `Netlist validation unavailable: ${err instanceof Error ? err.message : String(err)}`,
         );

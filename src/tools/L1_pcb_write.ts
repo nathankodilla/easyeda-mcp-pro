@@ -13,6 +13,7 @@ import {
   type PcbComponentTransformState,
 } from '../pcb-layout/index.js';
 import { getGlobalTransactionManager, type TransactionManager } from '../transactions/manager.js';
+import type { NativePcbScope } from '../transactions/model.js';
 import {
   callNative,
   isBridgeTimeout,
@@ -56,6 +57,7 @@ import {
 } from './L1_pcb_primitives.js';
 import {
   admittedPcbHandler,
+  admittedPcbUuid,
   appliesInApplyMode,
   appliesUnlessPreview,
   isPreDispatchRefusal,
@@ -1155,14 +1157,20 @@ type PcbComponentTransformBase = {
   changes: PcbComponentTransformPlan['changes'];
 };
 
+/** The bound PCB guard for a bridge request, when the call is bound to one. */
+function pcbScopeGuard(scope: NativePcbScope | undefined): { expectedPcbUuid?: string } {
+  return scope ? { expectedPcbUuid: scope.pcbId } : {};
+}
+
 async function readPcbComponentState(
   ctx: ToolContext,
   primitiveId: string,
+  scope?: NativePcbScope,
 ): Promise<PcbComponentTransformState> {
   const info = await ctx.bridge.call<
     { path: string; args: unknown[] },
     { result?: { uuid?: unknown } }
-  >('api.call', { path: 'DMT_Project.getCurrentProjectInfo', args: [] });
+  >('api.call', { path: 'DMT_Project.getCurrentProjectInfo', args: [], ...pcbScopeGuard(scope) });
   const projectId = info?.result?.uuid;
   if (typeof projectId !== 'string' || !projectId.trim()) {
     throw new Error('Focused PCB project UUID is unavailable; component read aborted');
@@ -1170,7 +1178,7 @@ async function readPcbComponentState(
   const listed = await ctx.bridge.call<
     { projectId: string },
     { items?: unknown[]; total?: number }
-  >('pcb.listComponents', { projectId });
+  >('pcb.listComponents', { projectId, ...pcbScopeGuard(scope) });
   const raw = Array.isArray(listed?.items)
     ? listed.items.find(
         (item) =>
@@ -1196,15 +1204,21 @@ interface TransformAttempt {
   timedOut: boolean;
 }
 
-/** pcb.modifyComponent, recording whether it may have reached EasyEDA (and timed out). */
+/** pcb.modifyComponent on the bound PCB, recording whether it may have reached EasyEDA (and
+ * timed out). The extension guard refuses it when another PCB is focused. */
 async function dispatchComponentTransform(
   ctx: ToolContext,
   primitiveId: string,
   property: unknown,
   attempt: TransformAttempt,
+  scope: NativePcbScope,
 ): Promise<void> {
   try {
-    await ctx.bridge.call('pcb.modifyComponent', { primitiveId, property });
+    await ctx.bridge.call('pcb.modifyComponent', {
+      primitiveId,
+      property,
+      ...pcbScopeGuard(scope),
+    });
   } catch (error) {
     if (!isPreDispatchRefusal(error)) attempt.dispatched = true;
     if (isBridgeTimeout(error)) attempt.timedOut = true;
@@ -1225,12 +1239,21 @@ function failedTransformOutcome(attempt: TransformAttempt, rolledBack: boolean):
   return rolledBack ? 'not_applied' : 'unknown';
 }
 
+/** A transform rollback only runs against the PCB its operation was bound to. */
+function boundPcbScope(scope: NativePcbScope | undefined): NativePcbScope {
+  if (!scope?.pcbId) {
+    throw new Error('PCB transform operation is not bound to a PCB; no restore was sent');
+  }
+  return scope;
+}
+
 async function rollbackPcbComponentTransform(
   manager: TransactionManager,
   transactionId: string,
   ctx: ToolContext,
   primitiveId: string,
   attempt: TransformAttempt,
+  scope: NativePcbScope,
 ): Promise<{
   rolledBack: boolean;
   transactionState: 'rolled-back' | 'failed';
@@ -1246,17 +1269,24 @@ async function rollbackPcbComponentTransform(
       restore: async (operation) => {
         const snapshot = operation.beforeSnapshot as PcbComponentTransformState;
         const property = nativePcbComponentRestoreProperty(snapshot);
-        await dispatchComponentTransform(ctx, primitiveId, property, attempt);
+        await dispatchComponentTransform(
+          ctx,
+          primitiveId,
+          property,
+          attempt,
+          boundPcbScope(operation.nativePcbScope),
+        );
       },
       verify: async (operation) => {
         const snapshot = operation.beforeSnapshot as PcbComponentTransformState;
-        const current = await readPcbComponentState(ctx, primitiveId);
+        const scope = boundPcbScope(operation.nativePcbScope);
+        const current = await readPcbComponentState(ctx, primitiveId, scope);
         return pcbComponentStateMatches(current, snapshot);
       },
     });
     rolledBack = rollback.transaction.rollbackComplete === true;
     transactionState = rollback.transaction.state === 'rolled-back' ? 'rolled-back' : 'failed';
-    if (rolledBack) restored = await readPcbComponentState(ctx, primitiveId);
+    if (rolledBack) restored = await readPcbComponentState(ctx, primitiveId, scope);
   } catch (error_) {
     rollbackError = error_ instanceof Error ? error_.message : String(error_);
   }
@@ -1273,6 +1303,7 @@ async function applyPcbComponentTransform(
   parsed: PcbComponentTransformToolRequest,
   plan: PcbComponentTransformPlan,
   base: PcbComponentTransformBase,
+  scope: NativePcbScope,
 ) {
   const manager = getGlobalTransactionManager();
   const transaction = manager.begin({
@@ -1286,10 +1317,18 @@ async function applyPcbComponentTransform(
       transaction.id,
       parsed.primitiveId,
       {
-        getSnapshot: () => readPcbComponentState(ctx, parsed.primitiveId),
+        // The operation (and any later rollback) is bound to the admitted PCB.
+        nativePcbScope: scope,
+        getSnapshot: () => readPcbComponentState(ctx, parsed.primitiveId, scope),
         apply: async () => {
-          await dispatchComponentTransform(ctx, parsed.primitiveId, plan.nativeProperty, attempt);
-          const readBack = await readPcbComponentState(ctx, parsed.primitiveId);
+          await dispatchComponentTransform(
+            ctx,
+            parsed.primitiveId,
+            plan.nativeProperty,
+            attempt,
+            scope,
+          );
+          const readBack = await readPcbComponentState(ctx, parsed.primitiveId, scope);
           if (!pcbComponentStateMatches(readBack, plan.planned)) {
             throw new Error(
               `PCB component read-back did not match the requested transform for ${parsed.primitiveId}`,
@@ -1301,7 +1340,7 @@ async function applyPcbComponentTransform(
           const previous = nativePcbComponentRestoreProperty(
             snapshot as PcbComponentTransformState,
           );
-          await dispatchComponentTransform(ctx, parsed.primitiveId, previous, attempt);
+          await dispatchComponentTransform(ctx, parsed.primitiveId, previous, attempt, scope);
         },
       },
       'pcb-primitive',
@@ -1341,6 +1380,7 @@ async function applyPcbComponentTransform(
       ctx,
       parsed.primitiveId,
       attempt,
+      scope,
     );
     const message = error instanceof Error ? error.message : String(error);
     return {
@@ -1391,7 +1431,11 @@ async function handlePcbComponentTransform(
     if (plan.changes.length === 0) {
       return { ...base, success: true, applied: false, no_op: true, after: before };
     }
-    return await applyPcbComponentTransform(ctx, parsed, plan, base);
+    // Every apply runs under the writer admission, whose PCB pin binds the transaction;
+    // without that pin nothing is sent.
+    const pcbUuid = admittedPcbUuid(ctx);
+    if (!pcbUuid) throw new Error('PCB transform apply has no pinned PCB; nothing was sent');
+    return await applyPcbComponentTransform(ctx, parsed, plan, base, { pcbId: pcbUuid });
   } catch (error) {
     // Only the reads and the plan precede the apply (which settles its own failures).
     return {

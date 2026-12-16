@@ -198,6 +198,66 @@ describe('error classifiers', () => {
     expect(isNativeUnavailable(relay({ code: 'REMOTE_EXTENSION_ERROR' }))).toBe(false);
   });
 
+  it('classifies BRIDGE_TIMEOUT_LOCKED by its code, whatever its message', () => {
+    const locked = coded('refused after an earlier failure', 'BRIDGE_TIMEOUT_LOCKED');
+    expect(isBridgeTimeout(locked)).toBe(true);
+    expect(writeOutcomeForError(locked)).toBe('unknown');
+  });
+
+  it('treats BRIDGE_FOLLOWER_UNCOORDINATED as not sent', () => {
+    const refused = coded('forwarded call refused', 'BRIDGE_FOLLOWER_UNCOORDINATED');
+    expect(isBridgeNotSent(refused)).toBe(true);
+    expect(writeOutcomeForError(refused)).toBe('not_attempted');
+  });
+
+  it('treats a write gate refusal as not sent only with nativeWriteDispatched: false', () => {
+    const gate = (data?: unknown) =>
+      Object.assign(new Error('focus moved'), { code: 'TARGET_CONTEXT_CHANGED', data });
+    expect(isBridgeNotSent(gate({ nativeWriteDispatched: false }))).toBe(true);
+    expect(writeOutcomeForError(gate({ nativeWriteDispatched: false }))).toBe('not_attempted');
+    for (const data of [
+      { nativeWriteDispatched: true },
+      { nativeCallDispatched: true },
+      { nativeWriteDispatched: 'false' },
+      {},
+      undefined,
+    ]) {
+      expect(isBridgeNotSent(gate(data))).toBe(false);
+      expect(writeOutcomeForError(gate(data))).toBe('unknown');
+    }
+    // The flag alone (another code) never proves a not-sent request.
+    const other = Object.assign(new Error('x'), {
+      code: 'NATIVE_ERROR',
+      data: { nativeWriteDispatched: false },
+    });
+    expect(writeOutcomeForError(other)).toBe('unknown');
+  });
+
+  it('classifies a write gate refusal carried over the Remote Relay', () => {
+    const relay = (failure: Record<string, unknown>) =>
+      new RemoteRelayRouteError({
+        ok: false,
+        status: 502,
+        code: 'REMOTE_EXTENSION_ERROR',
+        message: 'focus moved',
+        ...failure,
+      } as never);
+    const refused = relay({
+      extensionErrorCode: 'TARGET_CONTEXT_CHANGED',
+      nativeWriteDispatched: false,
+    });
+    expect(isBridgeNotSent(refused)).toBe(true);
+    expect(writeOutcomeForError(refused)).toBe('not_attempted');
+    expect(writeOutcomeForError(relay({ extensionErrorCode: 'TARGET_CONTEXT_CHANGED' }))).toBe(
+      'unknown',
+    );
+    // A relay failure cannot borrow a local error's data field.
+    const borrowed = Object.assign(relay({ extensionErrorCode: 'TARGET_CONTEXT_CHANGED' }), {
+      data: { nativeWriteDispatched: false },
+    });
+    expect(writeOutcomeForError(borrowed)).toBe('unknown');
+  });
+
   it('extracts only well-formed codes', () => {
     expect(bridgeErrorCode(coded('x', 'METHOD_NOT_FOUND'))).toBe('METHOD_NOT_FOUND');
     expect(bridgeErrorCode(coded('x', 'bad code'))).toBeUndefined();

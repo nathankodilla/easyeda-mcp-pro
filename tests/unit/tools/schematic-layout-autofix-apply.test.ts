@@ -4,6 +4,7 @@ import { EnvSchema } from '../../../src/config/env.js';
 import { registerSchematicLayoutTools } from '../../../src/tools/L2_schematic_layout.js';
 import { ToolRegistry } from '../../../src/tools/registry.js';
 import { type ToolContext } from '../../../src/tools/types.js';
+import { withSchematicPageGuard } from '../../fixtures/schematic-page-guard.js';
 
 // A single component ('component-u1' / ref 'U1') placed inside the title
 // block of the verified standard native A4 frame, so this component
@@ -47,8 +48,17 @@ function buildBridgeMock(options: BridgeFixtureOptions = {}) {
   let restoreHappened = false;
   let boundsReads = 0;
   let position = { x: COMPONENT_ITEM.x, y: COMPONENT_ITEM.y };
+  // The focused native project is the one the tool reads; the focused page is page-1.
+  let focusedProject = 'project-1';
   return vi.fn(async (method: string, params: any) => {
+    if (typeof params?.projectId === 'string') focusedProject = params.projectId;
     switch (method) {
+      case 'api.read':
+        return params?.path === 'DMT_Project.getCurrentProjectInfo'
+          ? { result: { uuid: focusedProject } }
+          : {
+              result: { uuid: 'page-1', parentProjectUuid: focusedProject, documentType: 1 },
+            };
       case 'schematic.getSheetInfo':
         return NATIVE_A4;
       case 'schematic.listComponents':
@@ -169,9 +179,17 @@ describe('easyeda_schematic_layout_autofix_apply', () => {
   });
 
   function makeContext(bridgeCall: ReturnType<typeof buildBridgeMock>): ToolContext {
+    // Page-bound requests pass the extension guard only while page-1 of the read project is
+    // focused (the fixture reports both), and their replies carry target evidence.
+    let project = 'project-1';
+    const tracked = (method: string, params?: any, opts?: any) => {
+      if (typeof params?.projectId === 'string') project = params.projectId;
+      return opts === undefined ? bridgeCall(method, params) : bridgeCall(method, params, opts);
+    };
+    const call = withSchematicPageGuard(tracked, () => ({ projectId: project, pageId: 'page-1' }));
     return {
       profile: 'pro',
-      bridge: { connected: true, call: bridgeCall },
+      bridge: { connected: true, call: call as ToolContext['bridge']['call'] },
       config: { bridgeTimeoutMs: 1000, artifactDir: '.easyeda-mcp-pro/artifacts' },
       vendors: { lcsc: null, jlcpcb: null, mouser: null, digikey: null },
     };
@@ -302,9 +320,12 @@ describe('easyeda_schematic_layout_autofix_apply', () => {
     expect(result.report.remaining).toEqual([]);
     expect(result.transactionState).toBe('committed');
     expect(result.errorCode).toBeUndefined();
+    // The move is bound to the verified focused page of the project.
     expect(bridgeCall).toHaveBeenCalledWith('schematic.modifyPrimitive', {
       primitiveId: 'component-u1',
       property: result.moves[0].to,
+      expectedProjectUuid: 'project-apply-stable',
+      expectedSchematicPageUuid: 'page-1',
     });
     expect(bridgeCall).not.toHaveBeenCalledWith(
       'schematic.restorePrimitiveSnapshot',

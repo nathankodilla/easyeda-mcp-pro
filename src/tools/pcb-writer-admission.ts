@@ -89,7 +89,9 @@ const PRE_DISPATCH_CODES = new Set([
   'INVALID_PARAMS',
 ]);
 
-/** A failed request that provably never reached a native method. */
+/** A failed request that provably never reached a native method. writeOutcomeForError also
+ * covers the extension write gate's TARGET_CONTEXT_CHANGED, but only with an explicit
+ * `nativeWriteDispatched: false`; without it TARGET_CONTEXT_CHANGED stays dispatched. */
 export function isPreDispatchRefusal(err: unknown): boolean {
   if (writeOutcomeForError(err) === 'not_attempted') return true;
   const code = bridgeErrorCode(err);
@@ -154,7 +156,16 @@ function trackedContext(ctx: ToolContext, pcbUuid: string, tracker: RequestTrack
   const proxied = new Proxy(bridge, {
     get: (target, prop) => (prop === 'call' ? call : Reflect.get(target, prop, target)),
   });
+  admittedPins.set(proxied, pcbUuid);
   return { ...ctx, bridge: proxied };
+}
+
+/** The PCB each admitted bridge is pinned to (keyed by bridge: tools spread ctx freely). */
+const admittedPins = new WeakMap<object, string>();
+
+/** The PCB an admitted context's writes are pinned to, or undefined outside an admission. */
+export function admittedPcbUuid(ctx: ToolContext): string | undefined {
+  return admittedPins.get(ctx.bridge);
 }
 
 /** Pin the PCB and take the admission; throws PcbWriterRefusedError (nothing sent). */

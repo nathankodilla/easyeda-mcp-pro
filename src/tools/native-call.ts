@@ -117,11 +117,20 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+const TIMEOUT_CODES = new Set([
+  'BRIDGE_TIMEOUT',
+  'TIMEOUT',
+  // Invocation-wide refusal after an earlier timeout (document-targeting.ts): not sent, but the
+  // invocation's outcome stays unknown, so it is a timeout for every caller.
+  'BRIDGE_TIMEOUT_LOCKED',
+]);
+
 /** True when the bridge gave up waiting: the native outcome is unknown, never retry. Covers
- * the extension's typed timeout relayed by the gateway and the gateway's own deadline. */
+ * the extension's typed timeout relayed by the gateway, the gateway's own deadline and the
+ * BRIDGE_TIMEOUT_LOCKED refusal that follows a timeout in the same invocation. */
 export function isBridgeTimeout(err: unknown): boolean {
   const code = bridgeErrorCode(err);
-  if (code === 'BRIDGE_TIMEOUT' || code === 'TIMEOUT') return true;
+  if (code !== undefined && TIMEOUT_CODES.has(code)) return true;
   if (remoteRelayFailure(err)?.code === 'REMOTE_EXTENSION_TIMEOUT') return true;
   return /timed out/i.test(errorMessage(err));
 }
@@ -150,14 +159,33 @@ const NOT_SENT_CODES = new Set([
   'RPC_REQUEST_TOO_LARGE',
   // CDP backend: request validation failed before Runtime.evaluate was issued.
   'BRIDGE_REQUEST_INVALID',
+  // Follower process refused a request the bridge owner cannot coordinate (registry.ts).
+  'BRIDGE_FOLLOWER_UNCOORDINATED',
 ]);
 
-/** True when the server refused before the request reached the extension. Remote Relay
- * failures are deliberately not classified here: the gateway does not mark which of them
- * preceded dispatch, so they stay on the conservative (unknown) path. */
+/**
+ * The extension's native write gate (document-target-guard.ts createNativeWriteGate) refused
+ * because focus moved, and says no native write of this request was dispatched. Only an
+ * explicit `nativeWriteDispatched: false` counts: true, absent or malformed stays unknown.
+ * Locally the flag is on the error's `data`; over the Remote Relay the gateway carries it on
+ * the failure (gateway.ts relayExtensionFailure).
+ */
+function gateRefusedBeforeDispatch(err: unknown): boolean {
+  if (bridgeErrorCode(err) !== 'TARGET_CONTEXT_CHANGED') return false;
+  const relayed = remoteRelayFailure(err);
+  if (relayed) return relayed.nativeWriteDispatched === false;
+  const data = isRecord(err) ? err.data : undefined;
+  return isRecord(data) && data.nativeWriteDispatched === false;
+}
+
+/** True when nothing was sent to a native method: the server refused before the request
+ * reached the extension, or the extension's write gate refused before any native write
+ * (TARGET_CONTEXT_CHANGED with nativeWriteDispatched: false). Other Remote Relay failures are
+ * deliberately not classified here: the gateway does not mark which of them preceded
+ * dispatch, so they stay on the conservative (unknown) path. */
 export function isBridgeNotSent(err: unknown): boolean {
   const code = bridgeErrorCode(err);
-  return code !== undefined && NOT_SENT_CODES.has(code);
+  return (code !== undefined && NOT_SENT_CODES.has(code)) || gateRefusedBeforeDispatch(err);
 }
 
 const TARGET_GUARD_CODES = new Set(['TARGET_DOCUMENT_MISMATCH', 'TARGET_PROJECT_MISMATCH']);
@@ -216,8 +244,9 @@ export function nativeWriteEnvelope(input: NativeWriteEnvelopeInput): NativeWrit
   };
 }
 
-/** Outcome for a SINGLE native write call that threw: refused-before-send, refused by the
- * focused-document guard, or missing native means nothing ran; anything else (timeout,
+/** Outcome for a SINGLE native write call that threw: refused-before-send (including the
+ * extension write gate's TARGET_CONTEXT_CHANGED with nativeWriteDispatched: false), refused
+ * by the focused-document guard, or missing native means nothing ran; anything else (timeout,
  * native throw) is unknown until read back.
  * Multi-step operations must track their own partial progress instead of using this. */
 export function writeOutcomeForError(err: unknown): WriteOutcome {

@@ -1127,6 +1127,40 @@ describe('RemoteRelayClient approval session binding', () => {
     });
   });
 
+  it('relays the native write gate dispatch flag of a failed request', async () => {
+    let data: unknown = { nativeWriteDispatched: false };
+    const executeToolRequest = vi.fn(async () => {
+      throw Object.assign(new Error('focus moved'), { code: 'TARGET_CONTEXT_CHANGED', data });
+    });
+    const { client } = makeClient(undefined, executeToolRequest);
+    client.connect({ mode: 'hosted', relayUrl: 'wss://relay.example/session' });
+    const socket = FakeWebSocket.instances[0];
+    socket.open();
+    const send = async (messageId: string) => {
+      socket.receive(
+        relayMessage('tool_request', {
+          messageId,
+          toolName: 'schematic.modifyComponent',
+          activeProjectHint: { projectName: 'Fixture', documentType: 'schematic' },
+          input: {},
+        }),
+      );
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+      return socket.sent
+        .map((raw) => JSON.parse(raw) as Record<string, unknown>)
+        .find((message) => message.requestMessageId === messageId) as
+        { error?: Record<string, unknown> } | undefined;
+    };
+    expect((await send('gate-false'))?.error).toMatchObject({
+      code: 'TARGET_CONTEXT_CHANGED',
+      nativeWriteDispatched: false,
+    });
+    data = { nativeWriteDispatched: true };
+    expect((await send('gate-true'))?.error).toMatchObject({ nativeWriteDispatched: true });
+    data = undefined;
+    expect((await send('gate-none'))?.error).not.toHaveProperty('nativeWriteDispatched');
+  });
+
   it('does not deliver a pending tool response on a replacement socket', async () => {
     let resolveResult: ((result: { ok: true }) => void) | undefined;
     const executeToolRequest = vi.fn(

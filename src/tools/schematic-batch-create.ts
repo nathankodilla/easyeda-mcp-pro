@@ -227,7 +227,7 @@ export async function executeVerifiedBatchCreate(
     },
     exists: async (id) => {
       await assertScope(ctx, scope);
-      const exists = await primitiveExists(ctx.bridge, id, kind);
+      const exists = await primitiveExists(ctx.bridge, id, kind, scope);
       await assertScope(ctx, scope);
       return exists;
     },

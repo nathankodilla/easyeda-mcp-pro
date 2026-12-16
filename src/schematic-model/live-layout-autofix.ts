@@ -21,6 +21,7 @@ import {
 } from '../layout/autofix.js';
 import type { PlacementConstraintRegion } from '../layout/placement.js';
 import { getGlobalTransactionManager } from '../transactions/manager.js';
+import { assertFocusedSchematicScope } from '../transactions/schematic-scope.js';
 import { stableHash } from '../transactions/stable.js';
 
 export interface GatherLiveLayoutAutofixPreviewOptions {
@@ -231,11 +232,17 @@ export async function applyLiveLayoutAutofix(
       }
     };
     if (preview.moves.length > 0) await verifyOriginalGeometry();
+    // Bind every move (and any later rollback) to the verified focused page.
+    const nativeSchematicScope =
+      preview.moves.length > 0
+        ? await assertFocusedSchematicScope(ctx.bridge, projectId)
+        : undefined;
     const result = await applyLayoutAutofix(preview, {
       confirmWrite: true,
       documentId: projectId,
       transactionManager,
       bridge: ctx.bridge,
+      ...(nativeSchematicScope ? { nativeSchematicScope } : {}),
       readConnectivity: () => readLiveConnectivityFingerprint(ctx, projectId),
       verifyLayout: async () => {
         const read = await readStable(() =>
