@@ -28,7 +28,7 @@ import {
 import {
   DANGLING_GROUP_HINT,
   isPcbCommandGroupError,
-  markDangling,
+  markDanglingIfCurrent,
   runInPcbCommandGroup,
   type CommandGroupMechanism,
   type PcbCommandGroupHandle,
@@ -495,6 +495,7 @@ function modifyProbe(mc: ModifyContext): Probe {
 async function restoreSnapshot(
   mc: ModifyContext,
   mechanism: CommandGroupMechanism,
+  groupId: string | undefined,
 ): Promise<RestoreOutcome> {
   const { properties, missing } = restoreProperties(mc.keys, mc.before);
   const errors = missing.length
@@ -503,8 +504,9 @@ async function restoreSnapshot(
   try {
     await callNative(mc.ctx, `${mc.cls}.modify`, [mc.id, properties], mc.pin.opts);
   } catch (err) {
-    if (isBridgeTimeout(err) && mechanism === 'external-group') {
-      markDangling(mc.pin.pinned.uuid, `restore timed out: ${errorText(err)}`);
+    if (isBridgeTimeout(err) && mechanism === 'external-group' && groupId !== undefined) {
+      // Only the group this run joined: a stale timeout must never mark a later group.
+      markDanglingIfCurrent(mc.pin.pinned.uuid, groupId, `restore timed out: ${errorText(err)}`);
     }
     return { rollback: 'failed', errors: [...errors, describeEditError(err, 'restore modify')] };
   }
@@ -532,7 +534,7 @@ async function undoModify(
   comparison: EditComparison,
 ): Promise<ModifyResult> {
   if (handle.requestRollback(reason)) return { status: 'mismatch', reason, after, comparison };
-  const restore = await restoreSnapshot(mc, handle.mechanism);
+  const restore = await restoreSnapshot(mc, handle.mechanism, handle.groupId);
   return { status: 'mismatch', reason, after, comparison, restore };
 }
 

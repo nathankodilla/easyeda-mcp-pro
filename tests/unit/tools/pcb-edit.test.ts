@@ -13,6 +13,7 @@ import { registerPcbCommandGroupTools } from '../../../src/tools/L1_pcb_command_
 import {
   getOpenGroup,
   markDangling,
+  recordBegin,
   resetPcbCommandGroupsForTests,
   runInPcbCommandGroup,
 } from '../../../src/tools/pcb-command-group.js';
@@ -286,6 +287,29 @@ describe('PCB edit tools', () => {
         Designator: 'R7',
         X: 100,
       });
+    });
+
+    it('marks the joined group dangling when its restore times out', async () => {
+      await run('easyeda_pcb_command_group', { ...APPLY, action: 'begin', name: 'batch' });
+      pcb.faults.set('PCB_PrimitiveLine.modify', 'distort');
+      pcb.distort = (state) => {
+        state.LineWidth = 13;
+        pcb.faults.set('PCB_PrimitiveLine.modify', 'timeout');
+      };
+      await run(name, { ...APPLY, ...lineEdit({ lineWidth: 12 }) });
+      expect(getOpenGroup(PCB_UUID)).toMatchObject({ groupId: 'g1', state: 'dangling' });
+    });
+
+    it('never marks a later group dangling from a stale restore timeout', async () => {
+      await run('easyeda_pcb_command_group', { ...APPLY, action: 'begin', name: 'batch' });
+      pcb.faults.set('PCB_PrimitiveLine.modify', 'distort');
+      pcb.distort = (state) => {
+        state.LineWidth = 13;
+        pcb.faults.set('PCB_PrimitiveLine.modify', 'timeout');
+        recordBegin(PCB_UUID, 'g2', 'later');
+      };
+      await run(name, { ...APPLY, ...lineEdit({ lineWidth: 12 }) });
+      expect(getOpenGroup(PCB_UUID)).toMatchObject({ groupId: 'g2', state: 'open' });
     });
 
     it('joins a user-opened group without begin or commit', async () => {
