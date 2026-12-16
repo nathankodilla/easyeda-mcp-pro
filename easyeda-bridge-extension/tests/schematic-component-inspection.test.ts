@@ -364,11 +364,20 @@ describe('schematic component inspection operations', () => {
     expect(footprintGet).toHaveBeenCalledWith('fp', 'lib');
   });
 
-  it('normalizes a null native collection to an empty result', async () => {
-    const { operations } = makeOperations({
-      SCH_PrimitiveComponent: { getAll: async () => null },
-    });
+  it('keeps an unreadable native collection unreadable, never an empty result', async () => {
+    for (const reply of [null, undefined, { items: [] }, 'x']) {
+      const { operations } = makeOperations({
+        SCH_PrimitiveComponent: { getAll: async () => reply },
+      });
+      await expect(operations.listComponents()).rejects.toMatchObject({
+        code: 'INVENTORY_UNREADABLE',
+        data: { readable: false },
+      });
+    }
+  });
 
+  it('still reports a readable empty schematic as empty', async () => {
+    const { operations } = makeOperations({ SCH_PrimitiveComponent: { getAll: async () => [] } });
     await expect(operations.listComponents()).resolves.toEqual({ total: 0, items: [] });
   });
 });

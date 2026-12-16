@@ -2024,7 +2024,11 @@ describe('createDispatcher', () => {
       .fn()
       .mockResolvedValueOnce({ primitiveId: 'line1' })
       .mockResolvedValueOnce({ primitiveId: 'line2' });
-    const dispatcher = createDispatcher(makeToolkit({ PCB_PrimitiveLine: { create } }));
+    // Multi-segment tracks pin the focused PCB and read a line baseline before creating.
+    const getAllPrimitiveId = vi.fn(async () => []);
+    const dispatcher = createDispatcher(
+      makeVerifiedPcbToolkit({ PCB_PrimitiveLine: { create, getAllPrimitiveId } }),
+    );
     const result = (await dispatcher.dispatch('pcb.addTrack', {
       points: [
         { x: 150, y: 150 },

@@ -23,10 +23,12 @@ function focusReader(focus: { pcb: string; project?: string }) {
 }
 
 function makeOperations() {
-  const callFirst = vi.fn(async (...args: unknown[]) => ({
-    primitiveId: `id-${callFirst.mock.calls.length}`,
-    args,
-  }));
+  let creates = 0;
+  const callFirst = vi.fn(async (paths: readonly string[], ...args: unknown[]) => {
+    if (paths[0] === 'PCB_PrimitiveLine.getAllPrimitiveId') return [];
+    creates += 1;
+    return { primitiveId: `id-${creates}`, args };
+  });
   const extractPrimitiveId = vi.fn((value: unknown) =>
     String((value as { primitiveId?: unknown } | null)?.primitiveId ?? ''),
   );
@@ -35,7 +37,7 @@ function makeOperations() {
     extractPrimitiveId,
     operations: createPcbWriteOperations({
       callFirst,
-      readFirstPath: noFocus,
+      readFirstPath: focusReader({ pcb: 'A' }),
       extractPrimitiveId,
       createBridgeError: bridgeError,
     }),
@@ -76,8 +78,9 @@ describe('PCB write operations', () => {
       primitiveIds: ['id-1', 'id-2'],
     });
 
+    expect(callFirst).toHaveBeenNthCalledWith(1, ['PCB_PrimitiveLine.getAllPrimitiveId']);
     expect(callFirst).toHaveBeenNthCalledWith(
-      1,
+      2,
       ['PCB_PrimitiveLine.create'],
       'GND',
       1,
@@ -89,7 +92,7 @@ describe('PCB write operations', () => {
       false,
     );
     expect(callFirst).toHaveBeenNthCalledWith(
-      2,
+      3,
       ['PCB_PrimitiveLine.create'],
       'GND',
       1,
@@ -375,7 +378,7 @@ describe('PCB write operations', () => {
     });
     const operations = createPcbWriteOperations({
       callFirst,
-      readFirstPath: noFocus,
+      readFirstPath: focusReader({ pcb: 'A' }),
       extractPrimitiveId: (value) =>
         String((value as { primitiveId?: unknown })?.primitiveId ?? ''),
       createBridgeError: bridgeError,
@@ -404,20 +407,21 @@ describe('PCB write operations', () => {
       },
     });
     expect(deleteCalls).toEqual([[['seg-1', 'seg-2']]]);
-    expect(callFirst.mock.calls[0]?.[1]).toBe('');
+    expect(callFirst.mock.calls[1]?.[1]).toBe('');
   });
 
   it('reports an unverified rollback when deleting partial track segments fails', async () => {
     let creates = 0;
+    let reads = 0;
     const callFirst = vi.fn(async (paths: readonly string[]) => {
       if (paths[0] === 'PCB_PrimitiveLine.delete') throw new Error('delete failed');
-      if (paths[0] === 'PCB_PrimitiveLine.getAllPrimitiveId') return ['seg-1'];
+      if (paths[0] === 'PCB_PrimitiveLine.getAllPrimitiveId') return reads++ ? ['seg-1'] : [];
       creates += 1;
       return creates === 2 ? undefined : { primitiveId: `seg-${creates}` };
     });
     const operations = createPcbWriteOperations({
       callFirst,
-      readFirstPath: noFocus,
+      readFirstPath: focusReader({ pcb: 'A' }),
       extractPrimitiveId: (value) =>
         String((value as { primitiveId?: unknown })?.primitiveId ?? ''),
       createBridgeError: bridgeError,
@@ -436,21 +440,29 @@ describe('PCB write operations', () => {
       }),
     ).rejects.toMatchObject({
       code: 'TRACK_PARTIAL',
-      data: { createdIds: ['seg-1'], rolledBack: false, rollbackStatus: 'failed' },
+      data: {
+        createdIds: ['seg-1'],
+        rolledBack: false,
+        rollbackStatus: 'failed',
+        outcome: 'unknown',
+        unattributedCreate: { reason: 'no_primitive_id' },
+      },
     });
   });
 
+  /** The first getAllPrimitiveId is the (empty) baseline; later reads come from `list`. */
   function partialTrack(deleteResult: () => unknown, list: () => unknown) {
     let creates = 0;
+    let reads = 0;
     const callFirst = vi.fn(async (paths: readonly string[]) => {
       if (paths[0] === 'PCB_PrimitiveLine.delete') return deleteResult();
-      if (paths[0] === 'PCB_PrimitiveLine.getAllPrimitiveId') return list();
+      if (paths[0] === 'PCB_PrimitiveLine.getAllPrimitiveId') return reads++ ? list() : [];
       creates += 1;
       return creates === 3 ? undefined : { primitiveId: `seg-${creates}` };
     });
     const operations = createPcbWriteOperations({
       callFirst,
-      readFirstPath: noFocus,
+      readFirstPath: focusReader({ pcb: 'A' }),
       extractPrimitiveId: (value) =>
         String((value as { primitiveId?: unknown })?.primitiveId ?? ''),
       createBridgeError: bridgeError,
@@ -575,7 +587,9 @@ describe('PCB write operations', () => {
         createBridgeError: bridgeError,
       });
       const paths = () => callFirst.mock.calls.map(([p]) => (p as string[])[0]);
-      return { focus, boards, operations, paths };
+      const reads = () =>
+        paths().filter((path) => path === 'PCB_PrimitiveLine.getAllPrimitiveId').length;
+      return { focus, boards, operations, paths, reads };
     }
 
     it('stops before the next segment when the pinned PCB loses focus, deleting nothing', async () => {
@@ -604,7 +618,10 @@ describe('PCB write operations', () => {
           rollbackStatus: 'not_attempted',
         },
       });
-      expect(world.paths()).toEqual(['PCB_PrimitiveLine.create']);
+      expect(world.paths()).toEqual([
+        'PCB_PrimitiveLine.getAllPrimitiveId',
+        'PCB_PrimitiveLine.create',
+      ]);
       expect(world.boards.B).toEqual(new Set(['seg-1']));
       expect(world.boards.A).toEqual(new Set(['seg-1']));
     });
@@ -643,7 +660,8 @@ describe('PCB write operations', () => {
           deleteAck: true,
         },
       });
-      expect(world.paths()).not.toContain('PCB_PrimitiveLine.getAllPrimitiveId');
+      // Only the pre-write baseline read: no rollback read-back on the wrong PCB.
+      expect(world.reads()).toBe(1);
     });
 
     it('does not compensate after a later segment times out', async () => {
@@ -662,7 +680,11 @@ describe('PCB write operations', () => {
           rollbackStatus: 'not_attempted',
         },
       });
-      expect(world.paths()).toEqual(['PCB_PrimitiveLine.create', 'PCB_PrimitiveLine.create']);
+      expect(world.paths()).toEqual([
+        'PCB_PrimitiveLine.getAllPrimitiveId',
+        'PCB_PrimitiveLine.create',
+        'PCB_PrimitiveLine.create',
+      ]);
     });
 
     it('makes no read-back after a timed-out rollback delete', async () => {
@@ -682,7 +704,7 @@ describe('PCB write operations', () => {
           deleteAck: false,
         },
       });
-      expect(world.paths()).not.toContain('PCB_PrimitiveLine.getAllPrimitiveId');
+      expect(world.reads()).toBe(1);
     });
 
     it('pins the PCB focused at the start when the caller supplied no expected uuid', async () => {
@@ -696,7 +718,10 @@ describe('PCB write operations', () => {
       ).rejects.toMatchObject({
         data: { stopReason: 'focus_lost', rollbackStatus: 'not_attempted' },
       });
-      expect(world.paths()).toEqual(['PCB_PrimitiveLine.create']);
+      expect(world.paths()).toEqual([
+        'PCB_PrimitiveLine.getAllPrimitiveId',
+        'PCB_PrimitiveLine.create',
+      ]);
     });
 
     it('still rolls back and verifies on the pinned PCB after a definitive failure', async () => {
@@ -710,6 +735,191 @@ describe('PCB write operations', () => {
       });
       expect(world.boards.A).toEqual(new Set());
       expect(world.boards.B).toEqual(new Set(['seg-1']));
+    });
+  });
+
+  describe('implicit pin and compensation baseline (review r4 #3, #4)', () => {
+    const THREE = [
+      { x: 0, y: 0 },
+      { x: 1, y: 0 },
+      { x: 2, y: 0 },
+    ];
+
+    /** One PCB 'A' with a pre-existing line 'old'; `create(n)` decides each native create. */
+    function lineWorld(
+      create: (n: number, lines: Set<string>) => unknown,
+      onDelete: (ids: string[], lines: Set<string>) => void = (ids, lines) => {
+        for (const id of ids) lines.delete(id);
+      },
+    ) {
+      const lines = new Set(['old']);
+      let creates = 0;
+      const callFirst = vi.fn(async (paths: readonly string[], ...args: unknown[]) => {
+        const path = paths[0]!;
+        if (path === 'PCB_PrimitiveLine.delete') {
+          onDelete(args[0] as string[], lines);
+          return true;
+        }
+        if (path === 'PCB_PrimitiveLine.getAllPrimitiveId') return [...lines];
+        creates += 1;
+        return create(creates, lines);
+      });
+      const operations = createPcbWriteOperations({
+        callFirst,
+        readFirstPath: focusReader({ pcb: 'A' }),
+        extractPrimitiveId: (value) =>
+          String((value as { primitiveId?: unknown } | null)?.primitiveId ?? ''),
+        createBridgeError: bridgeError,
+      });
+      const deletes = () =>
+        callFirst.mock.calls
+          .filter(([p]) => (p as string[])[0] === 'PCB_PrimitiveLine.delete')
+          .map(([, ids]) => ids);
+      return { lines, callFirst, operations, deletes };
+    }
+
+    const fresh = (n: number, lines: Set<string>) => {
+      lines.add(`seg-${n}`);
+      return { primitiveId: `seg-${n}` };
+    };
+
+    it('refuses a multi-segment track before any create when the implicit pin is unreadable', async () => {
+      const callFirst = vi.fn(async () => ({ primitiveId: 'seg-1' }));
+      const throwingFocus = (<T>(paths: readonly string[]) =>
+        ({
+          DMT_Project: { getCurrentProjectInfo: async () => ({ uuid: 'P' }) },
+          DMT_SelectControl: {
+            getCurrentDocumentInfo: async () => {
+              throw new Error('identity unavailable');
+            },
+          },
+        })[paths[0] as 'DMT_Project'] as T) as never;
+      for (const readFirstPath of [noFocus, throwingFocus]) {
+        const operations = createPcbWriteOperations({
+          callFirst,
+          readFirstPath,
+          extractPrimitiveId: () => 'seg-1',
+          createBridgeError: bridgeError,
+        });
+        await expect(
+          operations.addTrack({ points: THREE, layer: 1, width: 10 }),
+        ).rejects.toMatchObject({ code: 'TARGET_CONTEXT_UNAVAILABLE' });
+      }
+      expect(callFirst).not.toHaveBeenCalled();
+    });
+
+    it('refuses before any create when the line baseline is unreadable', async () => {
+      const world = lineWorld(fresh);
+      world.callFirst.mockImplementationOnce(async () => null);
+      await expect(
+        world.operations.addTrack({ points: THREE, layer: 1, width: 10 }),
+      ).rejects.toMatchObject({ code: 'INVENTORY_UNREADABLE' });
+      expect(world.callFirst).toHaveBeenCalledTimes(1);
+    });
+
+    it('never deletes a pre-existing line id returned by create', async () => {
+      // Create #1 returns the existing line's id; the old code deleted 'old' after #2 threw.
+      const world = lineWorld((n, lines) => {
+        if (n === 1) return { primitiveId: 'old' };
+        if (n === 2) throw new Error('segment 2 rejected');
+        return fresh(n, lines);
+      });
+      await expect(
+        world.operations.addTrack({ points: THREE, layer: 1, width: 10 }),
+      ).rejects.toMatchObject({
+        code: 'TRACK_PARTIAL',
+        data: {
+          createdIds: [],
+          outcome: 'unknown',
+          rolledBack: false,
+          rollbackStatus: 'not_attempted',
+          unattributedCreate: { reason: 'stale_primitive_id', id: 'old' },
+        },
+      });
+      expect(world.deletes()).toEqual([]);
+      expect(world.lines).toEqual(new Set(['old']));
+    });
+
+    it('compensates only fresh ids when a later create returns a baseline id', async () => {
+      const world = lineWorld((n, lines) => (n === 2 ? { primitiveId: 'old' } : fresh(n, lines)));
+      await expect(
+        world.operations.addTrack({ points: THREE, layer: 1, width: 10 }),
+      ).rejects.toMatchObject({
+        data: {
+          createdIds: ['seg-1'],
+          outcome: 'unknown',
+          rolledBack: false,
+          rollbackStatus: 'unconfirmed',
+          remainingIds: [],
+          unattributedCreate: { reason: 'stale_primitive_id', id: 'old' },
+        },
+      });
+      expect(world.deletes()).toEqual([['seg-1']]);
+      expect(world.lines).toEqual(new Set(['old']));
+    });
+
+    it('leaves rollback unverified when a create added a line but returned no id', async () => {
+      const world = lineWorld((n, lines) => {
+        if (n === 2) {
+          lines.add('ghost');
+          return undefined;
+        }
+        return fresh(n, lines);
+      });
+      await expect(
+        world.operations.addTrack({ points: THREE, layer: 1, width: 10 }),
+      ).rejects.toMatchObject({
+        data: {
+          createdIds: ['seg-1'],
+          outcome: 'unknown',
+          rolledBack: false,
+          rollbackStatus: 'unconfirmed',
+          remainingIds: [],
+          untrackedIds: ['ghost'],
+          unattributedCreate: { reason: 'no_primitive_id' },
+        },
+      });
+    });
+
+    it('does not confirm a rollback that also removed a baseline line', async () => {
+      const world = lineWorld(
+        (n, lines) => {
+          if (n === 2) throw new Error('segment 2 rejected');
+          return fresh(n, lines);
+        },
+        (ids, lines) => {
+          for (const id of ids) lines.delete(id);
+          lines.delete('old');
+        },
+      );
+      await expect(
+        world.operations.addTrack({ points: THREE, layer: 1, width: 10 }),
+      ).rejects.toMatchObject({
+        data: {
+          outcome: 'unknown',
+          rolledBack: false,
+          rollbackStatus: 'unconfirmed',
+          missingBaselineIds: ['old'],
+        },
+      });
+    });
+
+    it('confirms a rollback only on full baseline equality', async () => {
+      const world = lineWorld((n, lines) => {
+        if (n === 2) throw new Error('segment 2 rejected');
+        return fresh(n, lines);
+      });
+      await expect(
+        world.operations.addTrack({ points: THREE, layer: 1, width: 10 }),
+      ).rejects.toMatchObject({
+        data: {
+          rolledBack: true,
+          rollbackStatus: 'confirmed',
+          missingBaselineIds: [],
+          untrackedIds: [],
+        },
+      });
+      expect(world.lines).toEqual(new Set(['old']));
     });
   });
 });

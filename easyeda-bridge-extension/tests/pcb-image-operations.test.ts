@@ -289,4 +289,46 @@ describe('pcb.addImage timed-out compensation and one-sided verdicts (review r3)
     const result = (await operations.addImage(PARAMS)) as Result;
     expect(result.outcome).toBe('not_created');
   });
+
+  describe('verification timeouts (review r4 #8, #11)', () => {
+    const timeout = () => Object.assign(new Error('native call timed out'), { code: 'TIMEOUT' });
+
+    it('a timed-out Image.get is unknown with no compensating delete', async () => {
+      const { operations, image, images } = make();
+      image.get.mockRejectedValueOnce(timeout());
+      const result = (await operations.addImage(PARAMS)) as Result;
+      expect(result).toMatchObject({
+        outcome: 'unknown',
+        candidateIds: ['img-new'],
+        timedOut: true,
+        nativeStatus: 'timeout',
+        timedOutStages: ['verify'],
+      });
+      expect(image.delete).not.toHaveBeenCalled();
+      expect(images.has('img-new')).toBe(true);
+    });
+
+    it('a timed-out post-create inventory read is a structured unknown, never absence', async () => {
+      const { operations, image } = make();
+      image.getAllPrimitiveId
+        .mockImplementationOnce(async () => ['img-old'])
+        .mockRejectedValueOnce(timeout());
+      const result = (await operations.addImage(PARAMS)) as Result;
+      expect(result).toMatchObject({ outcome: 'unknown', timedOutStages: ['inventory'] });
+      expect(image.get).not.toHaveBeenCalled();
+      expect(image.delete).not.toHaveBeenCalled();
+    });
+
+    it('a create timeout is reported as a structured timeout', async () => {
+      const { operations, image } = make();
+      image.create.mockRejectedValueOnce(timeout());
+      const result = (await operations.addImage(PARAMS)) as Result;
+      expect(result).toMatchObject({
+        outcome: 'unknown',
+        timedOut: true,
+        timedOutStages: ['create'],
+      });
+      expect(image.delete).not.toHaveBeenCalled();
+    });
+  });
 });
