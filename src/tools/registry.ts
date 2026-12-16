@@ -540,7 +540,10 @@ function remoteResultOrThrow<TResult>(
 ): TResult {
   if (!result.ok) {
     const error = new RemoteRelayRouteError(result);
-    if (TERMINAL_RELAY_CODES.has(result.code)) recordTerminalFailure(error);
+    // A relayed write-risk timeout leaves the outcome unknown: no further dispatch in this call.
+    if (TERMINAL_RELAY_CODES.has(result.code) || result.outcomeUnknown === true) {
+      recordTerminalFailure(error);
+    }
     throw error;
   }
   return result.result as TResult;
@@ -608,6 +611,7 @@ async function contextForRemoteRelay(
           params?: TParams,
           opts?: { timeoutMs?: number; traceparent?: string },
         ): Promise<TResult> => {
+          if (terminalRelayFailure) throw terminalRelayFailure;
           const result = await gateway.routeToolRequest({
             identity,
             sessionId,
