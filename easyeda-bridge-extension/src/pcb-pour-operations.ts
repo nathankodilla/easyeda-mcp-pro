@@ -248,7 +248,9 @@ function validPolygon(points: ReadonlyArray<[number, number]>): boolean {
   return nativeClosedPolyline(closedPolylineSource(points)) !== undefined;
 }
 
-type RebuildItemStatus = 'error' | 'rebuilt' | 'unverified';
+/** `unchanged`: native accepted the call and the returned copper equals both the post-state
+ * and the old copper. Not a verified rebuild, but complete evidence that nothing changed. */
+type RebuildItemStatus = 'error' | 'rebuilt' | 'unchanged' | 'unverified';
 type UnverifiedReason =
   | 'timeout'
   | 'unsupported-inner-layer'
@@ -288,9 +290,9 @@ function rebuildVerdict(
   if (!native.returned) return { status: 'unverified', reason: 'returned-unreadable' };
   const own = native.returned.get(pourId);
   const grade = gradeReturnedFill(pourId, own, states.after, states.before);
-  return grade === 'matched'
-    ? { status: 'rebuilt' }
-    : { status: 'unverified', reason: GRADE_REASON[grade] };
+  if (grade === 'matched') return { status: 'rebuilt' };
+  if (grade === 'unchanged-copper') return { status: 'unchanged', reason: 'unchanged-copper' };
+  return { status: 'unverified', reason: GRADE_REASON[grade] };
 }
 
 function targetLayer(pourId: string, ...snapshots: PouredRecord[][]): number | undefined {
@@ -1207,6 +1209,47 @@ export function createPcbPourOperations(
     return [...ids];
   }
 
+  /** Pour id → layer for the whole Pour inventory; undefined unless complete and unique. */
+  function pourLayers(all: unknown): Map<string, unknown> | undefined {
+    if (!Array.isArray(all)) return undefined;
+    const layers = new Map<string, unknown>();
+    for (const item of all) {
+      const id = readState(item, 'PrimitiveId');
+      if (typeof id !== 'string' || !id.trim() || layers.has(id)) return undefined;
+      layers.set(id, readState(item, 'Layer'));
+    }
+    return layers;
+  }
+
+  /**
+   * rebuildCopperRegions excludes inner-layer copper (d.ts 0.4.33), so an inner-layer target
+   * of strategy ids is refused before any write. An unreadable or timed-out layer read
+   * refuses too: the rebuild is never started on an unproven target layer.
+   */
+  async function refuseInnerLayerTargets(pour: unknown, targets: readonly string[]) {
+    let layers: Map<string, unknown> | undefined;
+    try {
+      layers = pourLayers(await invoke(pour, 'getAll'));
+    } catch (error) {
+      const text = `Pour layers unreadable: ${message(error)}; nothing rebuilt.`;
+      throw fail('PREFLIGHT_UNAVAILABLE', text, timeoutData(error));
+    }
+    const unread = targets.filter((id) => !isCopperLayer(layers?.get(id)));
+    if (!layers || unread.length > 0) {
+      throw fail('PREFLIGHT_UNAVAILABLE', 'Pour layers unreadable; nothing rebuilt.', {
+        unreadablePourIds: layers ? unread : [...targets],
+      });
+    }
+    const inner = targets.filter((id) => innerCopperLayer(layers.get(id) as number));
+    if (inner.length > 0) {
+      throw fail(
+        'POUR_LAYER_STRATEGY_REQUIRED',
+        `rebuildCopperRegions excludes inner-layer copper (${inner.join(', ')}); use strategy layer. Nothing rebuilt.`,
+        { innerPourIds: inner, requiredStrategy: 'layer' },
+      );
+    }
+  }
+
   async function rebuildTargets(
     pour: unknown,
     request: ReturnType<typeof parseRebuild>,
@@ -1231,8 +1274,10 @@ export function createPcbPourOperations(
       ['pour', 'getAllPrimitiveId'],
       ['poured', 'getAll'],
       ['pour', request.strategy === 'ids' ? 'rebuildCopperRegions' : 'rebuildCopperRegionsByLayer'],
+      ...(request.strategy === 'ids' ? [['pour', 'getAll'] as ['pour', string]] : []),
     ]);
     const targets = await rebuildTargets(classes.pour, request);
+    if (request.strategy === 'ids') await refuseInnerLayerTargets(classes.pour, targets);
     const before = await readPouredRecords(classes.poured, readState);
     if (!Array.isArray(before)) {
       throw inventoryUnreadable(
@@ -1266,10 +1311,11 @@ export function createPcbPourOperations(
     };
   }
 
-  /** Graded evidence, not acceptance alone: every target rebuilt and nothing timed out. */
+  /** Graded evidence, not acceptance alone: every target rebuilt, or proven unchanged (its
+   * returned copper equals a fully read post-state and the old copper), and no timeout. */
   function rebuildSettled(
     native: NativeRebuild,
-    result: { complete: boolean; allTargetsVerified: boolean },
+    result: { complete: boolean; allTargetsSettled: boolean },
     targets: readonly string[],
     timedOut: boolean,
   ): boolean {
@@ -1278,7 +1324,7 @@ export function createPcbPourOperations(
       !timedOut &&
       result.complete &&
       targets.length > 0 &&
-      result.allTargetsVerified
+      result.allTargetsSettled
     );
   }
 
@@ -1324,7 +1370,12 @@ export function createPcbPourOperations(
     const extra = native.error !== undefined ? { error: native.error } : {};
     if (!after) {
       const results = targets.map((pourId) => ({ pourId, status: 'unverified' as const }));
-      const unverified = { unverifiedPourIds: targets, allTargetsVerified: false };
+      const unverified = {
+        unverifiedPourIds: targets,
+        unchangedPourIds: [],
+        allTargetsVerified: false,
+        allTargetsSettled: false,
+      };
       return { ...base, ...extra, complete: false, results, collateralPourIds: [], ...unverified };
     }
     const changed = changedSources(before, after);
@@ -1335,8 +1386,13 @@ export function createPcbPourOperations(
       const verdict = rebuildVerdict(native, pourId, unsupported, { before, after });
       return { pourId, ...verdict, ...fill, changed: changed.includes(pourId) };
     });
+    // unchanged targets stay in unverifiedPourIds (not a verified rebuild) and are also
+    // listed in unchangedPourIds so the server can report applied with verified:false.
     const unverifiedPourIds = results
-      .filter((item) => item.status === 'unverified')
+      .filter((item) => item.status === 'unverified' || item.status === 'unchanged')
+      .map((item) => item.pourId);
+    const unchangedPourIds = results
+      .filter((item) => item.status === 'unchanged')
       .map((item) => item.pourId);
     return {
       ...base,
@@ -1346,7 +1402,11 @@ export function createPcbPourOperations(
       results,
       collateralPourIds: changed.filter((key) => !targets.includes(key)),
       unverifiedPourIds,
+      unchangedPourIds,
       allTargetsVerified: results.every((item) => item.status === 'rebuilt'),
+      allTargetsSettled: results.every(
+        (item) => item.status === 'rebuilt' || item.status === 'unchanged',
+      ),
     };
   }
 
