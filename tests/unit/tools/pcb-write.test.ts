@@ -1651,8 +1651,11 @@ describe('PCB Write Tools', () => {
       capabilities: { rebuildByIds: true, rebuildByLayer: true, commandGroup: true },
       results: [
         { pourId: 'pour-1', status: 'rebuilt', fillCount: 2, pouredIds: ['poured-9'] },
-        { pourId: 'pour-2', status: 'no-copper', fillCount: 0, pouredIds: [] },
+        { pourId: 'pour-2', status: 'rebuilt', fillCount: 1, pouredIds: ['poured-7'] },
       ],
+      returnedPourIds: ['pour-1', 'pour-2'],
+      unverifiedPourIds: [],
+      allTargetsVerified: true,
       collateralPourIds: [],
     };
 
@@ -1684,15 +1687,15 @@ describe('PCB Write Tools', () => {
       });
       expect(result).toMatchObject({
         strategy: 'ids',
-        success: false,
+        success: true,
         matchedCount: 2,
         attemptedCount: 2,
-        rebuiltCount: 1,
-        noCopperCount: 1,
+        rebuiltCount: 2,
+        noCopperCount: 0,
         transactionCovered: false,
         results: [
           { pourId: 'pour-1', pouredId: 'poured-9', status: 'rebuilt', verified: true },
-          { pourId: 'pour-2', pouredId: null, status: 'no-copper', verified: true },
+          { pourId: 'pour-2', pouredId: 'poured-7', status: 'rebuilt', verified: true },
         ],
         classRebuild: { writeOutcome: 'applied', complete: true },
       });
@@ -1873,7 +1876,7 @@ describe('PCB Write Tools', () => {
         .get('easyeda_pcb_rebuild_copper')
         ?.handler(context, { layer: 2, strategy: 'layer', confirmWrite: true });
       expect(bridgeCall.mock.calls[1][1]).toMatchObject({ strategy: 'layer', layer: 2 });
-      expect(result).toMatchObject({ strategy: 'layer', rebuiltCount: 1 });
+      expect(result).toMatchObject({ strategy: 'layer', rebuiltCount: 2 });
     });
 
     it('refuses ids/layer strategies combined with unsupported filters without bridge calls', async () => {

@@ -12,8 +12,11 @@ import {
   registerPcbPourTools,
 } from '../../../src/tools/L1_pcb_pour.js';
 import {
+  activeWriterCount,
   getOpenGroup,
+  markDangling,
   recordBegin,
+  recordClosed,
   reserveClose,
   reserveGroup,
   resetPcbCommandGroupsForTests,
@@ -231,7 +234,15 @@ describe('PCB pour and image tools', () => {
         persisted: false,
         capabilities: { rebuildByIds: true, rebuildByLayer: true, commandGroup: true },
         commandGroup: { mechanism: 'command-group', groupId: 'g1', state: 'committed' },
-        rebuild: [{ strategy: 'ids', fillCount: 1 }],
+        rebuild: [
+          {
+            strategy: 'ids',
+            fillCount: 1,
+            returnedCount: 1,
+            returnedPourIds: ['p1'],
+            matched: true,
+          },
+        ],
         fill: { pouredIds: ['f1'], fillCount: 1 },
         rollback: 'not_needed',
         collateralPourIds: [],
@@ -437,6 +448,7 @@ describe('PCB pour and image tools', () => {
         outcome: 'created_filled',
         pourId: 'p1',
         commandGroup: { mechanism: 'command-group', groupId: 'g1', state: 'committed' },
+        rebuild: [{ strategy: 'ids', fillCount: 2, returnedPourIds: ['p1'], matched: true }],
         errors: [],
       };
 
@@ -570,6 +582,196 @@ describe('PCB pour and image tools', () => {
         expect(result).toMatchObject({ writeOutcome: 'unknown' });
         expect(getOpenGroup('pcb-1')).toMatchObject({ groupId: 'g-next', state: 'open' });
       });
+
+      it('holds a writer reservation on a joined user group until the reply settles (R4 #6)', async () => {
+        recordBegin('pcb-1', 'g-user', 'user batch', 'external');
+        let reply!: (value: unknown) => void;
+        bridge(
+          () =>
+            new Promise((resolve) => {
+              reply = resolve;
+            }),
+        );
+        const pour = pourTool().handler(context, APPLY);
+        for (let i = 0; i < 50 && !methods().includes('pcb.addPour'); i++) await Promise.resolve();
+        expect(activeWriterCount('pcb-1', 'g-user')).toBe(1);
+        // Neither a commit/rollback nor a forget can close the group underneath the pour.
+        expect(
+          reserveClose('pcb-1', 'commit', 'g-user', { name: 'user batch', owner: 'external' }),
+        ).toBeUndefined();
+        markDangling('pcb-1', 'probe');
+        expect(recordClosed('pcb-1', 'g-user')).toBe(false);
+        recordBegin('pcb-1', 'g-user', 'user batch', 'external');
+        reply({
+          outcome: 'created_filled',
+          pourId: 'p1',
+          commandGroup: { mechanism: 'external-group', state: 'external' },
+          errors: [],
+        });
+        await expect(pour).resolves.toMatchObject({ writeOutcome: 'applied' });
+        expect(activeWriterCount('pcb-1', 'g-user')).toBe(0);
+        const close = reserveClose('pcb-1', 'commit', 'g-user', {
+          name: 'user batch',
+          owner: 'external',
+        });
+        expect(close).toBeDefined();
+        close!.closed();
+        expect(getOpenGroup('pcb-1')).toBeUndefined();
+      });
+
+      it('releases the writer reservation when the joined RPC throws', async () => {
+        recordBegin('pcb-1', 'g-user', 'user batch', 'external');
+        bridge(() => {
+          throw bridgeError('NET_NOT_FOUND');
+        });
+        await pourTool().handler(context, APPLY);
+        expect(activeWriterCount('pcb-1', 'g-user')).toBe(0);
+        expect(getOpenGroup('pcb-1')).toMatchObject({ groupId: 'g-user', state: 'open' });
+      });
+
+      it('dangles a joined user group after any stage timeout or unknown outcome (R4 #11)', async () => {
+        const replies: Array<Record<string, unknown>> = [
+          // Rebuild timed out inside the joined group (evaluated before settlement).
+          {
+            outcome: 'created_filled',
+            pourId: 'p1',
+            commandGroup: { mechanism: 'external-group', state: 'external' },
+            rebuild: [{ strategy: 'ids', timedOut: true }],
+            errors: [],
+          },
+          // Current extension shape of a timed-out Pour.create: only outcome unknown + text.
+          {
+            outcome: 'unknown',
+            commandGroup: { mechanism: 'external-group', state: 'external' },
+            errors: ['Pour.create threw: TIMEOUT', 'Pour.create timed out (pour ids unreadable)'],
+          },
+          // Structured create/compensation timeout flags.
+          {
+            outcome: 'rolled_back',
+            commandGroup: { mechanism: 'external-group', state: 'external' },
+            create: { timedOut: true },
+            errors: [],
+          },
+          {
+            outcome: 'rolled_back',
+            commandGroup: { mechanism: 'external-group', state: 'external' },
+            compensation: { status: 'timeout' },
+            errors: [],
+          },
+        ];
+        for (const body of replies) {
+          resetPcbCommandGroupsForTests();
+          recordBegin('pcb-1', 'g-user', 'user batch', 'external');
+          bridge(() => body);
+          const result = await pourTool().handler(context, APPLY);
+          expect(result).toMatchObject({ writeOutcome: 'unknown', verified: false });
+          expect(result.errors.join(' ')).toContain('easyeda_pcb_command_group');
+          expect(getOpenGroup('pcb-1')).toMatchObject({ groupId: 'g-user', state: 'dangling' });
+          expect(activeWriterCount('pcb-1', 'g-user')).toBe(0);
+        }
+      });
+
+      it('dangles a joined user group after a post-write RPC failure', async () => {
+        recordBegin('pcb-1', 'g-user', 'user batch', 'external');
+        bridge(
+          () => {
+            throw bridgeError('NATIVE_ERROR', 'boom');
+          },
+          { 'PCB_PrimitivePour.getAll': () => [] },
+        );
+        const result = await pourTool().handler(context, APPLY);
+        expect(result).toMatchObject({ writeOutcome: 'unknown' });
+        expect(getOpenGroup('pcb-1')).toMatchObject({ groupId: 'g-user', state: 'dangling' });
+      });
+
+      it('keeps a joined user group open after a settled, known outcome', async () => {
+        recordBegin('pcb-1', 'g-user', 'user batch', 'external');
+        bridge(() => ({
+          outcome: 'rolled_back',
+          commandGroup: { mechanism: 'external-group', state: 'external' },
+          rollback: 'compensated',
+          errors: ['No copper fill is attributed to the new pour.'],
+        }));
+        const result = await pourTool().handler(context, APPLY);
+        expect(result).toMatchObject({ writeOutcome: 'not_applied' });
+        expect(getOpenGroup('pcb-1')).toMatchObject({ groupId: 'g-user', state: 'open' });
+      });
+
+      it('maps top-level timedOut / nativeStatus / timedOutStages to unknown and names the stage', async () => {
+        const shapes: Array<[Record<string, unknown>, string]> = [
+          [{ timedOut: true, nativeStatus: 'timeout', timedOutStages: ['delete'] }, 'delete'],
+          [{ timedOutStages: ['verify', 'inventory'] }, 'verify, inventory'],
+          [{ nativeStatus: 'timeout' }, 'unnamed native step'],
+          [{ timedOut: true, timedOutStages: ['readback'] }, 'readback'],
+        ];
+        for (const external of [true, false]) {
+          for (const [flags, stage] of shapes) {
+            resetPcbCommandGroupsForTests();
+            if (external) recordBegin('pcb-1', 'g-user', 'user batch', 'external');
+            bridge(() => ({
+              outcome: 'rolled_back',
+              commandGroup: external
+                ? { mechanism: 'external-group', state: 'external' }
+                : { mechanism: 'command-group', groupId: 'g1', state: 'dangling' },
+              rollback: 'failed',
+              errors: [],
+              ...flags,
+            }));
+            const result = await pourTool().handler(context, APPLY);
+            expect(result).toMatchObject({ writeOutcome: 'unknown', verified: false });
+            expect(result.errors.join(' ')).toContain(`pcb.addPour timed out in: ${stage}`);
+            expect(getOpenGroup('pcb-1')).toMatchObject({
+              groupId: external ? 'g-user' : 'g1',
+              state: 'dangling',
+            });
+          }
+        }
+      });
+
+      it('names a timed-out group close in the message', async () => {
+        bridge(() => ({
+          ...committed,
+          commandGroup: {
+            mechanism: 'command-group',
+            groupId: 'g1',
+            state: 'dangling',
+            closeTimedOut: 'rollback',
+          },
+        }));
+        const result = await pourTool().handler(context, APPLY);
+        expect(result.errors.join(' ')).toContain('timed out in: command-group rollback');
+      });
+
+      it('verifies created_filled only with a matched rebuild attempt for the new pour', async () => {
+        const attempts: Array<Array<Record<string, unknown>>> = [
+          [],
+          [{ strategy: 'ids', fillCount: 2 }],
+          [{ strategy: 'ids', fillCount: 2, returnedPourIds: ['p1'], matched: false }],
+          [{ strategy: 'ids', fillCount: 2, returnedPourIds: ['other'], matched: true }],
+          [{ strategy: 'ids', fillCount: 2, returnedPourIds: null, matched: true }],
+        ];
+        for (const rebuild of attempts) {
+          resetPcbCommandGroupsForTests();
+          bridge(() => ({ ...committed, rebuild }));
+          const result = await pourTool().handler(context, APPLY);
+          expect(result).toMatchObject({
+            success: false,
+            writeOutcome: 'applied',
+            verified: false,
+          });
+          expect(result.errors.join(' ')).toContain('FILL_UNVERIFIED');
+        }
+        resetPcbCommandGroupsForTests();
+        bridge(() => ({
+          ...committed,
+          rebuild: [
+            { strategy: 'ids', timedOut: false, returnedPourIds: null, matched: false },
+            { strategy: 'layer', fillCount: 2, returnedPourIds: ['x', 'p1'], matched: true },
+          ],
+        }));
+        const verified = await pourTool().handler(context, APPLY);
+        expect(verified).toMatchObject({ success: true, writeOutcome: 'applied', verified: true });
+      });
     });
 
     it('requires confirmWrite through the registry wrapper', async () => {
@@ -592,10 +794,13 @@ describe('PCB pour and image tools', () => {
         nativeStatus: 'ok',
         nativeReturnedCount: 1,
         capabilities: { rebuildByIds: true, rebuildByLayer: false, commandGroup: true },
+        returnedPourIds: ['p1', 'p2'],
         results: [
           { pourId: 'p1', status: 'rebuilt', fillCount: 2 },
-          { pourId: 'p2', status: 'no-copper', fillCount: 0 },
+          { pourId: 'p2', status: 'rebuilt', fillCount: 1 },
         ],
+        unverifiedPourIds: [],
+        allTargetsVerified: true,
         collateralPourIds: [],
       }));
       const result = await handlePcbRebuildPours(context, {
@@ -608,13 +813,133 @@ describe('PCB pour and image tools', () => {
         opts: { timeoutMs: REBUILD_POURS_TIMEOUT_MS },
       });
       expect(result).toMatchObject({
-        success: false,
+        success: true,
         writeOutcome: 'applied',
         verified: true,
         complete: true,
         persisted: false,
       });
       expect(result.results).toHaveLength(2);
+    });
+
+    describe('rebuild correlation (R4 #10, extension allTargetsVerified contract)', () => {
+      const accepted = {
+        strategy: 'ids',
+        complete: true,
+        nativeStatus: 'ok',
+        collateralPourIds: [],
+      };
+
+      it('never verifies existing copper when native returned no record for the pour', async () => {
+        // Inner-layer pour with old copper; native rebuildCopperRegions returned [].
+        bridge(() => ({
+          ...accepted,
+          nativeReturnedCount: 0,
+          returnedPourIds: [],
+          copperChanged: false,
+          results: [
+            { pourId: 'p1', status: 'unverified', reason: 'unsupported-inner-layer', fillCount: 3 },
+          ],
+          unverifiedPourIds: ['p1'],
+          allTargetsVerified: false,
+        }));
+        const result = await handlePcbRebuildPours(context, { strategy: 'ids', pourIds: ['p1'] });
+        expect(result).toMatchObject({ success: false, writeOutcome: 'unknown', verified: false });
+        expect(result.errors.join(' ')).toContain(
+          'REBUILD_UNVERIFIED: p1 (unverified: unsupported-inner-layer)',
+        );
+      });
+
+      it('treats absent or contradictory verification fields as unverified', async () => {
+        const rebuilt = [
+          { pourId: 'p1', status: 'rebuilt' },
+          { pourId: 'p2', status: 'rebuilt' },
+        ];
+        for (const reply of [
+          // Older extension: no allTargetsVerified / unverifiedPourIds at all.
+          { results: rebuilt },
+          { results: rebuilt, unverifiedPourIds: [] },
+          { results: rebuilt, allTargetsVerified: true },
+          { results: rebuilt, allTargetsVerified: 'yes', unverifiedPourIds: [] },
+          // allTargetsVerified contradicted by the per-id lists.
+          { results: rebuilt, allTargetsVerified: true, unverifiedPourIds: ['p2'] },
+          {
+            results: [rebuilt[0], { pourId: 'p2', status: 'unverified', reason: 'omitted' }],
+            allTargetsVerified: true,
+            unverifiedPourIds: [],
+          },
+          // A requested id missing from the results.
+          { results: [rebuilt[0]], allTargetsVerified: true, unverifiedPourIds: [] },
+        ]) {
+          bridge(() => ({ ...accepted, nativeReturnedCount: 2, ...reply }));
+          const result = await handlePcbRebuildPours(context, {
+            strategy: 'ids',
+            pourIds: ['p1', 'p2'],
+          });
+          expect(result).toMatchObject({
+            success: false,
+            writeOutcome: 'unknown',
+            verified: false,
+          });
+          expect(result.errors.join(' ')).toContain('REBUILD_UNVERIFIED');
+        }
+      });
+
+      it('maps a timed-out post-state read of an accepted rebuild to unknown', async () => {
+        bridge(() => ({
+          ...accepted,
+          nativeReturnedCount: 1,
+          timedOut: true,
+          readBackTimedOut: true,
+          complete: false,
+          returnedPourIds: ['p1'],
+          results: [{ pourId: 'p1', status: 'unverified' }],
+          unverifiedPourIds: ['p1'],
+          allTargetsVerified: false,
+        }));
+        const result = await handlePcbRebuildPours(context, { strategy: 'ids', pourIds: ['p1'] });
+        expect(result).toMatchObject({ success: false, writeOutcome: 'unknown', verified: false });
+        expect(result.errors.join(' ')).toContain('post-state read timed out');
+      });
+
+      it('verifies a layer rebuild only when every reported target is verified', async () => {
+        bridge(() => ({
+          ...accepted,
+          strategy: 'layer',
+          nativeReturnedCount: 0,
+          results: [],
+          unverifiedPourIds: [],
+          allTargetsVerified: true,
+        }));
+        const empty = await handlePcbRebuildPours(context, { strategy: 'layer', layer: 1 });
+        expect(empty).toMatchObject({ writeOutcome: 'unknown', verified: false });
+        bridge(() => ({
+          ...accepted,
+          strategy: 'layer',
+          nativeReturnedCount: 1,
+          returnedPourIds: ['p1'],
+          results: [
+            { pourId: 'p1', status: 'rebuilt' },
+            { pourId: 'p3', status: 'unverified', reason: 'omitted' },
+          ],
+          unverifiedPourIds: ['p3'],
+          allTargetsVerified: false,
+        }));
+        const partial = await handlePcbRebuildPours(context, { strategy: 'layer', layer: 1 });
+        expect(partial).toMatchObject({ writeOutcome: 'unknown', verified: false });
+        expect(partial.errors.join(' ')).toContain('p3 (unverified: omitted)');
+        bridge(() => ({
+          ...accepted,
+          strategy: 'layer',
+          nativeReturnedCount: 1,
+          returnedPourIds: ['p1'],
+          results: [{ pourId: 'p1', status: 'rebuilt' }],
+          unverifiedPourIds: [],
+          allTargetsVerified: true,
+        }));
+        const full = await handlePcbRebuildPours(context, { strategy: 'layer', layer: 1 });
+        expect(full).toMatchObject({ success: true, writeOutcome: 'applied', verified: true });
+      });
     });
 
     it('maps a thrown native rebuild with unchanged copper to not_applied, never verified', async () => {
@@ -844,6 +1169,77 @@ describe('PCB pour and image tools', () => {
       });
       expect(result).toMatchObject({ writeOutcome: 'unknown', candidateIds: ['img-new'] });
       expect(methods().filter((m) => m === 'pcb.addImage')).toHaveLength(1);
+    });
+
+    describe('structured extension timeouts (R4 #8/#11)', () => {
+      const APPLY_IMAGE = { ...imageInput, mode: 'apply', confirmWrite: true };
+      const timedOutReplies: Array<Record<string, unknown>> = [
+        {
+          outcome: 'unknown',
+          candidateIds: ['img-new'],
+          timedOut: true,
+          nativeStatus: 'timeout',
+          timedOutStages: ['verify'],
+          errors: ['Image.get timed out; outcome unknown. No deletion or retry attempted.'],
+        },
+        // A timeout flag must win even over a claimed created outcome.
+        { outcome: 'created', primitiveId: 'img-1', timedOutStages: ['inventory'], errors: [] },
+        { outcome: 'created', primitiveId: 'img-1', nativeStatus: 'timeout', errors: [] },
+      ];
+
+      it('maps every timeout shape to unknown and names the stage', async () => {
+        for (const reply of timedOutReplies) {
+          bridge(() => reply, { 'PCB_PrimitiveImage.getAllPrimitiveId': () => [] });
+          const result = await imageTool().handler(context, APPLY_IMAGE);
+          expect(result).toMatchObject({
+            success: false,
+            writeOutcome: 'unknown',
+            verified: false,
+          });
+          expect(result.errors.join(' ')).toMatch(/pcb\.addImage timed out in: \w+/);
+        }
+      });
+
+      it('dangles a joined user group on an unknown outcome and holds a writer meanwhile', async () => {
+        recordBegin('pcb-1', 'g-user', 'user batch', 'external');
+        let reply!: (value: unknown) => void;
+        bridge(
+          () =>
+            new Promise((resolve) => {
+              reply = resolve;
+            }),
+          { 'PCB_PrimitiveImage.getAllPrimitiveId': () => [] },
+        );
+        const image = imageTool().handler(context, APPLY_IMAGE);
+        for (let i = 0; i < 50 && !methods().includes('pcb.addImage'); i++) await Promise.resolve();
+        expect(activeWriterCount('pcb-1', 'g-user')).toBe(1);
+        expect(
+          reserveClose('pcb-1', 'commit', 'g-user', { name: 'user batch', owner: 'external' }),
+        ).toBeUndefined();
+        reply(timedOutReplies[0]);
+        const result = await image;
+        expect(result).toMatchObject({ writeOutcome: 'unknown' });
+        expect(result.errors.join(' ')).toContain('easyeda_pcb_command_group');
+        expect(getOpenGroup('pcb-1')).toMatchObject({ groupId: 'g-user', state: 'dangling' });
+        expect(activeWriterCount('pcb-1', 'g-user')).toBe(0);
+      });
+
+      it('keeps a joined user group open after a verified image', async () => {
+        recordBegin('pcb-1', 'g-user', 'user batch', 'external');
+        bridge(
+          () => ({
+            outcome: 'created',
+            primitiveId: 'img-1',
+            readBack: { x: 100, y: 200, layer: 3 },
+            errors: [],
+          }),
+          { 'PCB_PrimitiveImage.getAllPrimitiveId': () => [] },
+        );
+        const result = await imageTool().handler(context, APPLY_IMAGE);
+        expect(result).toMatchObject({ writeOutcome: 'applied' });
+        expect(getOpenGroup('pcb-1')).toMatchObject({ groupId: 'g-user', state: 'open' });
+        expect(activeWriterCount('pcb-1', 'g-user')).toBe(0);
+      });
     });
   });
 });

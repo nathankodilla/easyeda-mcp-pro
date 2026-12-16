@@ -28,7 +28,6 @@ import {
 import {
   DANGLING_GROUP_HINT,
   isPcbCommandGroupError,
-  markDanglingIfCurrent,
   runInPcbCommandGroup,
   type CommandGroupMechanism,
   type PcbCommandGroupHandle,
@@ -258,19 +257,68 @@ function invalidResult(where: string): Error {
   });
 }
 
+/**
+ * A native call after the write was sent (verification read-back or compensation) timed out:
+ * the outcome is unknown. Thrown out of the command-group callback so the shared runner never
+ * commits, rolls back or compensates, and leaves any group dangling (review R4 #8/#11). The
+ * code makes isBridgeTimeout true; handleRunError maps it to unknown with no further read.
+ */
+class StageTimeoutError extends Error {
+  readonly code = 'BRIDGE_TIMEOUT';
+  readonly group: CommandGroupInfo;
+  readonly rollback: RollbackStatus | undefined;
+
+  constructor(stage: string, cause: unknown, group: CommandGroupInfo, rollback?: RollbackStatus) {
+    super(
+      `BRIDGE_TIMEOUT: ${stage} timed out after the write was sent; the outcome is unknown. ` +
+        'No commit, rollback, compensation or retry was attempted.',
+      { cause },
+    );
+    this.name = 'StageTimeoutError';
+    this.group = group;
+    this.rollback = rollback;
+  }
+}
+
+function stageTimeoutOf(err: unknown): StageTimeoutError | undefined {
+  if (err instanceof StageTimeoutError) return err;
+  const cause = err instanceof Error ? err.cause : undefined;
+  return cause instanceof StageTimeoutError ? cause : undefined;
+}
+
+function handleGroup(handle: Pick<PcbCommandGroupHandle, 'mechanism' | 'groupId'>) {
+  return {
+    mechanism: handle.mechanism,
+    ...(handle.groupId !== undefined ? { groupId: handle.groupId } : {}),
+  };
+}
+
+/** Inside a group callback: a timed-out read stops the run (see StageTimeoutError). */
+function stopOnTimeout(
+  read: { timeout?: unknown },
+  stage: string,
+  handle: Pick<PcbCommandGroupHandle, 'mechanism' | 'groupId'>,
+): void {
+  if (read.timeout !== undefined)
+    throw new StageTimeoutError(stage, read.timeout, handleGroup(handle));
+}
+
 async function readState(
   ctx: ToolContext,
   cls: string,
   id: string,
   opts: NativeCallOptions,
-): Promise<{ state?: Record<string, unknown>; error?: string }> {
+): Promise<{ state?: Record<string, unknown>; error?: string; timeout?: unknown }> {
   try {
     const state = nativeState(await callNative(ctx, `${cls}.get`, [id], opts));
     return state
       ? { state }
       : { error: `PRIMITIVE_UNREADABLE: ${cls}.get(${id}) returned nothing.` };
   } catch (err) {
-    return { error: describeEditError(err, `${cls}.get`) };
+    return {
+      error: describeEditError(err, `${cls}.get`),
+      ...(isBridgeTimeout(err) ? { timeout: err } : {}),
+    };
   }
 }
 
@@ -289,11 +337,14 @@ async function tryReadIdSet(
   ctx: ToolContext,
   cls: string,
   opts: NativeCallOptions,
-): Promise<{ ids?: Set<string>; error?: string }> {
+): Promise<{ ids?: Set<string>; error?: string; timeout?: unknown }> {
   try {
     return { ids: await readIdSet(ctx, cls, opts) };
   } catch (err) {
-    return { error: describeEditError(err, `${cls}.getAllPrimitiveId`) };
+    return {
+      error: describeEditError(err, `${cls}.getAllPrimitiveId`),
+      ...(isBridgeTimeout(err) ? { timeout: err } : {}),
+    };
   }
 }
 
@@ -303,7 +354,7 @@ function groupOptions(pin: PinnedPcb) {
 
 /** Post-state probe used after errors and rollbacks: one read, never a retry. */
 interface Probe {
-  read(): Promise<{ unchanged?: boolean; readBack: unknown; error?: string }>;
+  read(): Promise<{ unchanged?: boolean; readBack: unknown; error?: string; timeout?: unknown }>;
 }
 
 interface WriteStage {
@@ -327,6 +378,34 @@ function writeNotSent(err: unknown): boolean {
   );
 }
 
+/** A stage timeout after the write: unknown, and no further read (the timed-out call was it). */
+function stageTimeoutResult(
+  err: unknown,
+  timeout: StageTimeoutError,
+  extras: OutputExtras,
+): PcbEditOutput {
+  const groupError = isPcbCommandGroupError(err) ? err : undefined;
+  const commandGroup = groupError
+    ? {
+        mechanism: groupError.mechanism,
+        ...(groupError.groupId ? { groupId: groupError.groupId } : {}),
+      }
+    : timeout.group;
+  const errors = [timeout.message];
+  if (groupError) errors.push(`${groupError.code}: ${groupError.message}`);
+  else if (commandGroup.mechanism !== 'none')
+    errors.push(`COMMAND_GROUP_DANGLING: ${DANGLING_GROUP_HINT}`);
+  return editOutput(
+    {
+      mode: 'apply',
+      writeOutcome: 'unknown',
+      ...(timeout.rollback !== undefined ? { rollback: timeout.rollback } : {}),
+      errors,
+    },
+    { ...extras, commandGroup },
+  );
+}
+
 /** Map an error thrown out of runInPcbCommandGroup to an honest result. */
 async function handleRunError(
   err: unknown,
@@ -334,6 +413,8 @@ async function handleRunError(
   probe: Probe,
   extras: OutputExtras,
 ): Promise<PcbEditOutput> {
+  const stageTimeout = stageTimeoutOf(err);
+  if (stageTimeout) return stageTimeoutResult(err, stageTimeout, extras);
   if (isPcbCommandGroupError(err)) {
     const info = {
       ...extras,
@@ -462,6 +543,8 @@ type ModifyResult =
   | { status: 'not_applied'; after: Record<string, unknown> }
   | { status: 'applied'; after: Record<string, unknown>; comparison: EditComparison }
   | { status: 'unacknowledged'; after: Record<string, unknown>; comparison: EditComparison }
+  /** Unacknowledged write, state matches neither snapshot nor request: someone else's edit? */
+  | { status: 'unattributed'; after: Record<string, unknown>; comparison: EditComparison }
   | { status: 'unverified'; acknowledged: boolean; error: string }
   | {
       status: 'mismatch';
@@ -501,16 +584,16 @@ async function restoreSnapshot(
   const errors = missing.length
     ? [`RESTORE_INCOMPLETE: no restorable before value for ${missing.join(', ')}.`]
     : [];
+  const group = { mechanism, ...(groupId !== undefined ? { groupId } : {}) };
   try {
     await callNative(mc.ctx, `${mc.cls}.modify`, [mc.id, properties], mc.pin.opts);
   } catch (err) {
-    if (isBridgeTimeout(err) && mechanism === 'external-group' && groupId !== undefined) {
-      // Only the group this run joined: a stale timeout must never mark a later group.
-      markDanglingIfCurrent(mc.pin.pinned.uuid, groupId, `restore timed out: ${errorText(err)}`);
-    }
+    // The shared runner marks only the group this run joined dangling (never a later one).
+    if (isBridgeTimeout(err)) throw new StageTimeoutError('restore modify', err, group, 'failed');
     return { rollback: 'failed', errors: [...errors, describeEditError(err, 'restore modify')] };
   }
   const read = await readState(mc.ctx, mc.cls, mc.id, mc.pin.opts);
+  stopOnTimeout(read, 'restore read-back', group);
   if (!read.state)
     return {
       rollback: 'failed',
@@ -559,6 +642,7 @@ async function modifyInGroup(
   if ('error' in sent) return { status: 'not_sent', error: sent.error };
   const ack = acknowledged(sent.reply);
   const read = await readState(mc.ctx, mc.cls, mc.id, mc.pin.opts);
+  stopOnTimeout(read, `${mc.cls}.get read-back`, handle);
   if (!read.state)
     return { status: 'unverified', acknowledged: ack, error: read.error ?? 'read-back failed' };
   if (!ack && requestedStateEqual(mc.keys, mc.before, read.state)) {
@@ -568,6 +652,9 @@ async function modifyInGroup(
   if (comparison.mismatches.length === 0) {
     return { status: ack ? 'applied' : 'unacknowledged', after: read.state, comparison };
   }
+  // Same ownership rule as rejected rule writes: nothing attributes this change to our
+  // unacknowledged write, so neither restore the snapshot nor roll the group back (R4 #5).
+  if (!ack) return { status: 'unattributed', after: read.state, comparison };
   const reason = `READ_BACK_MISMATCH: ${comparison.mismatches.join(', ')} did not take the requested value.`;
   return undoModify(mc, handle, reason, read.state, comparison);
 }
@@ -635,6 +722,21 @@ const MODIFY_FINALIZERS: Record<ModifyResult['status'], ModifyFinalizer> = {
         readBack: readBackOf(mc, result.after),
         errors: [
           'NATIVE_UNDEFINED: modify returned no primitive although the read-back shows the request; a native undefined is never success.',
+        ],
+      },
+      { ...extras, comparison: result.comparison },
+    );
+  },
+  unattributed: (mc, run, extras) => {
+    const result = run.result as Extract<ModifyResult, { status: 'unattributed' }>;
+    return editOutput(
+      {
+        mode: 'apply',
+        writeOutcome: 'unknown',
+        readBack: readBackOf(mc, result.after),
+        errors: [
+          'NATIVE_UNDEFINED: modify returned no primitive and the read-back matches neither the snapshot nor the request.',
+          'RESTORE_SKIPPED: the write was not acknowledged, so the observed change cannot be attributed to this call (another writer may have edited it); the snapshot was not restored and no rollback was requested.',
         ],
       },
       { ...extras, comparison: result.comparison },
@@ -797,7 +899,7 @@ function createProbe(cc: CreateContext): Probe {
   return {
     async read() {
       const read = await tryReadIdSet(cc.ctx, cc.cls, cc.pin.opts);
-      if (!read.ids) return { readBack: {}, error: read.error };
+      if (!read.ids) return { readBack: {}, error: read.error, timeout: read.timeout };
       const delta = inventoryDelta(cc.beforeIds, read.ids);
       return {
         unchanged: delta.unchanged,
@@ -816,6 +918,7 @@ function createProbe(cc: CreateContext): Probe {
 async function deleteCreated(
   cc: CreateContext,
   id: string,
+  handle: PcbCommandGroupHandle,
 ): Promise<{ rollback: RollbackStatus; errors: string[] }> {
   // Explicit deletion only of an id this call owns: never a baseline primitive (R3 #3).
   if (cc.beforeIds.has(id)) {
@@ -834,9 +937,21 @@ async function deleteCreated(
         ],
       };
   } catch (err) {
+    // A timed-out compensation may still run: surface it to the runner (group dangling).
+    if (isBridgeTimeout(err)) {
+      throw new StageTimeoutError('compensating delete', err, handleGroup(handle), 'failed');
+    }
     return { rollback: 'failed', errors: [describeEditError(err, 'compensating delete')] };
   }
   const probed = await createProbe(cc).read();
+  if (probed.timeout !== undefined) {
+    throw new StageTimeoutError(
+      'compensation read-back',
+      probed.timeout,
+      handleGroup(handle),
+      'failed',
+    );
+  }
   if (probed.unchanged === true) return { rollback: 'compensated', errors: [] };
   return {
     rollback: 'failed',
@@ -849,6 +964,7 @@ async function identifyWithoutId(
   handle: PcbCommandGroupHandle,
 ): Promise<CreateResult> {
   const read = await tryReadIdSet(cc.ctx, cc.cls, cc.pin.opts);
+  stopOnTimeout(read, `${cc.cls}.getAllPrimitiveId read-back`, handle);
   if (!read.ids) return { status: 'unidentified', error: read.error, rolledBack: false };
   const delta = inventoryDelta(cc.beforeIds, read.ids);
   if (delta.unchanged) return { status: 'not_created' };
@@ -891,13 +1007,20 @@ async function createInGroup(
   if (!id) return identifyWithoutId(cc, handle);
   if (cc.beforeIds.has(id)) return staleReturnedId(id);
   const read = await readState(cc.ctx, cc.cls, id, cc.pin.opts);
+  stopOnTimeout(read, `${cc.cls}.get read-back`, handle);
   if (!read.state) return { status: 'unverified', id, error: read.error ?? 'read-back failed' };
   const comparison = compareEdit(cc.expected, undefined, read.state);
   if (comparison.mismatches.length === 0)
     return { status: 'created', id, after: read.state, comparison };
   const reason = `READ_BACK_MISMATCH: ${comparison.mismatches.join(', ')} differ from the request.`;
   if (handle.requestRollback(reason)) return { status: 'mismatch', id, reason, comparison };
-  return { status: 'mismatch', id, reason, comparison, compensation: await deleteCreated(cc, id) };
+  return {
+    status: 'mismatch',
+    id,
+    reason,
+    comparison,
+    compensation: await deleteCreated(cc, id, handle),
+  };
 }
 
 type CreateFinalizer = (
@@ -1233,11 +1356,20 @@ function summarize(returned: Map<string, Record<string, unknown>> | undefined) {
   }));
 }
 
-function deleteOutcome(reply: unknown, failure: unknown, statuses: DeletionStatus[]): WriteOutcome {
+/**
+ * not_applied only when the post inventory was read and equals the baseline exactly (no
+ * vanished and no new ids; review R4 #14) and every target is still present.
+ */
+function deleteOutcome(
+  reply: unknown,
+  failure: unknown,
+  statuses: DeletionStatus[],
+  inventoryUnchanged: boolean,
+): WriteOutcome {
   const all = (status: DeletionStatus) => statuses.every((s) => s === status);
   if (all('deleted')) return reply === true ? 'applied' : 'unknown';
   const nativeSaidNo = failure === undefined ? reply !== true : !isBridgeTimeout(failure);
-  return all('present') && nativeSaidNo ? 'not_applied' : 'unknown';
+  return all('present') && nativeSaidNo && inventoryUnchanged ? 'not_applied' : 'unknown';
 }
 
 function deleteErrors(
@@ -1288,13 +1420,18 @@ async function applyDelete(dc: DeleteContext): Promise<PcbEditOutput> {
     new Set(returned.keys()),
   );
   const values = Object.values(statuses);
-  const outcome = deleteOutcome(reply, failure, values);
+  const delta = after.ids ? inventoryDelta(dc.beforeIds, after.ids) : undefined;
+  const outcome = deleteOutcome(reply, failure, values, delta?.unchanged === true);
   return editOutput(
     {
       mode: 'apply',
       writeOutcome: outcome,
       verified: outcome === 'applied',
-      readBack: { nativeResult: reply ?? null, inventoryConsistent },
+      readBack: {
+        nativeResult: reply ?? null,
+        inventoryConsistent,
+        ...(delta ? { addedIds: delta.candidates, removedIds: delta.missing } : {}),
+      },
       errors: [
         ...deleteErrors(reply, failure, values, inventoryConsistent),
         ...(after.error ? [after.error] : []),

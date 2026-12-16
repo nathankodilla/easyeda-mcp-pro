@@ -49,8 +49,10 @@ import {
   getOpenGroup,
   isBeginInFlight,
   markDanglingIfCurrent,
+  reserveExternalWriter,
   reserveGroup,
   type GroupReservation,
+  type WriterReservation,
 } from './pcb-command-group.js';
 import { type ToolRegistry } from './registry.js';
 import { writeModeSchema } from './transaction.js';
@@ -367,7 +369,7 @@ async function liveReadiness(
 }
 
 type GroupMode =
-  | { external: true; groupId: string }
+  | { external: true; groupId: string; writer: WriterReservation }
   | { external: false; reservation: GroupReservation }
   | { refusal: string };
 
@@ -376,8 +378,9 @@ const POUR_GROUP_BUSY =
 
 /**
  * Must run synchronously (no await) between the tracker read and the reservation. An
- * established user group (open, with a native id, not closing) is joined; anything in flight
- * is refused. Otherwise the PCB is reserved as an internal group for the whole pcb.addPour
+ * established user group (open, with a native id, not closing) is joined under a writer
+ * reservation (held until the reply settles, so the group cannot be closed underneath the
+ * pour; review R4 #6); anything in flight is refused. Otherwise the PCB is reserved as an internal group for the whole pcb.addPour
  * RPC (the extension may open its own command group), so no explicit begin or other grouped
  * writer can interleave; the reservation is released or turned dangling on the reply.
  */
@@ -396,7 +399,11 @@ function commandGroupMode(pcbUuid: string, pourName: string): GroupMode {
     return { refusal: POUR_GROUP_BUSY };
   }
   return tracked.groupId !== undefined
-    ? { external: true, groupId: tracked.groupId }
+    ? {
+        external: true,
+        groupId: tracked.groupId,
+        writer: reserveExternalWriter(pcbUuid, tracked.groupId),
+      }
     : { refusal: POUR_GROUP_BUSY };
 }
 
@@ -480,19 +487,22 @@ function settleGroup(attempt: PourAttempt, reason: string | undefined, groupId?:
   if (reason !== undefined) markDanglingIfCurrent(attempt.pinned.uuid, group.groupId, reason);
 }
 
-/** Tracker verdict for a thrown pcb.addPour: only a pre-write refusal settles the group. */
-function failureGroupReason(attempt: PourAttempt, err: unknown): string | undefined {
+/**
+ * Tracker verdict for a thrown pcb.addPour: only a pre-write refusal settles the group. Any
+ * later failure leaves an internal group possibly open and a joined user group with unknown
+ * content, so either becomes dangling.
+ */
+function failureGroupReason(err: unknown): string | undefined {
   if (failedBeforeWrite(err)) {
     return bridgeErrorCode(err) === 'COMMAND_GROUP_STATE_UNKNOWN' ? errorText(err) : undefined;
   }
   if (isBridgeTimeout(err)) return `pcb.addPour timed out: ${errorText(err)}`;
-  // An internal command group may still be open after an unacknowledged failure.
-  return attempt.group.external ? undefined : `pcb.addPour failed: ${errorText(err)}`;
+  return `pcb.addPour failed: ${errorText(err)}`;
 }
 
 async function pourFailure(attempt: PourAttempt, err: unknown): Promise<PourOutput> {
   const base = { plan: attempt.plan, nonce: attempt.nonce, pourName: attempt.pourName };
-  settleGroup(attempt, failureGroupReason(attempt, err));
+  settleGroup(attempt, failureGroupReason(err));
   if (failedBeforeWrite(err)) {
     return pourResult('apply', 'not_attempted', { ...base, errors: [prefixedError(err)] });
   }
@@ -518,31 +528,102 @@ const OUTCOME_WRITE: Record<PourOutcome, WriteOutcome> = {
   unknown: 'unknown',
 };
 
+const TIMEOUT_FLAGS = [
+  'timedOut',
+  'groupTimedOut',
+  'commitTimedOut',
+  'createTimedOut',
+  'rebuildTimedOut',
+  'deleteTimedOut',
+  'compensationTimedOut',
+] as const;
+const TIMEOUT_STATUS_KEYS = ['nativeStatus', 'state', 'status'] as const;
+
 /** Any timeout signal: the extension's own flags or a native/group status of 'timeout'. */
 function timedOutSignal(value: unknown): boolean {
   if (!isRecord(value)) return false;
+  if (value.closeTimedOut === 'commit' || value.closeTimedOut === 'rollback') return true;
   return (
-    value.timedOut === true ||
-    value.groupTimedOut === true ||
-    value.commitTimedOut === true ||
-    value.closeTimedOut === 'commit' ||
-    value.closeTimedOut === 'rollback' ||
-    value.nativeStatus === 'timeout' ||
-    value.state === 'timeout' ||
-    value.status === 'timeout'
+    TIMEOUT_FLAGS.some((key) => value[key] === true) ||
+    TIMEOUT_STATUS_KEYS.some((key) => value[key] === 'timeout')
   );
 }
 
-/** Why the reply leaves a command group unsettled (dangling or timed out), if it does. */
+/** Name of the command-group close that timed out, if any. */
+function groupTimeoutStage(group: unknown): string | undefined {
+  if (!timedOutSignal(group)) return undefined;
+  const action = isRecord(group) ? group.closeTimedOut : undefined;
+  return typeof action === 'string' ? `command-group ${action}` : 'command group';
+}
+
+/** Per-stage timeout records the extension may attach (besides `timedOutStages`). */
+function nestedTimeoutStages(r: Record<string, unknown>): string[] {
+  const nested: Array<[string, unknown]> = [
+    ['create', r.create],
+    ['fill', r.fill],
+    ['compensation', r.compensation],
+    ['rollback read-back', r.rollbackReadBack],
+  ];
+  const stages = nested.filter(([, value]) => timedOutSignal(value)).map(([name]) => name);
+  if (Array.isArray(r.rebuild) && r.rebuild.some(timedOutSignal)) stages.push('rebuild');
+  if (r.commitTimedOut === true) stages.push('commit');
+  return stages;
+}
+
+/**
+ * Every timed-out stage of a pcb.addPour / pcb.addImage reply, by name: the extension's
+ * `timedOutStages`, a timed-out group close and nested stage records. A bare top-level
+ * `timedOut` / `nativeStatus:'timeout'` without a named stage is still a timeout.
+ */
+export function replyTimeoutStages(r: Record<string, unknown>): string[] {
+  const stages = new Set([...stringList(r.timedOutStages), ...nestedTimeoutStages(r)]);
+  const group = groupTimeoutStage(r.commandGroup);
+  if (group) stages.add(group);
+  if (stages.size === 0 && timedOutSignal(r)) stages.add('unnamed native step');
+  return [...stages];
+}
+
+/**
+ * Why the reply leaves a command group unsettled, decided only after every timeout signal of
+ * the reply was examined (review R4 #11). Inside a joined user group, any stage timeout or an
+ * unknown outcome leaves that group dangling: its content is no longer known.
+ */
 function unsettledGroupReason(
+  attempt: PourAttempt,
   r: Record<string, unknown>,
-  group: Record<string, unknown> | undefined,
+  outcome: PourOutcome,
+  timedOut: string[],
 ): string | undefined {
-  if (timedOutSignal(group) || timedOutSignal(r)) {
-    return 'pcb.addPour command-group commit/rollback timed out; it may still complete';
+  if (timedOut.length > 0) {
+    return `pcb.addPour timed out in: ${timedOut.join(', ')}; it may still complete`;
   }
+  const group = isRecord(r.commandGroup) ? r.commandGroup : undefined;
   if (group?.state === 'dangling') return 'pcb.addPour could not close its command group';
+  if (attempt.group.external && outcome === 'unknown') {
+    return 'pcb.addPour ended with an unknown outcome inside the joined command group';
+  }
   return undefined;
+}
+
+/**
+ * created_filled is verified only when a rebuild attempt correlated the new pour's own
+ * returned Poured records with the post-state (`matched: true`, `returnedPourIds` naming the
+ * pour). Absent fields mean unverified (R4 #10).
+ */
+function fillUnverified(r: Record<string, unknown>, outcome: PourOutcome): string | undefined {
+  if (outcome !== 'created_filled') return undefined;
+  const pourId = typeof r.pourId === 'string' ? r.pourId : undefined;
+  const attempts = Array.isArray(r.rebuild) ? r.rebuild.filter(isRecord) : [];
+  const matched = attempts.some(
+    (a) =>
+      a.matched === true &&
+      a.timedOut !== true &&
+      pourId !== undefined &&
+      stringList(a.returnedPourIds).includes(pourId),
+  );
+  return matched
+    ? undefined
+    : 'FILL_UNVERIFIED: no rebuild attempt correlated returned Poured records with the new pour; its copper is unverified.';
 }
 
 function mapPourReply(attempt: PourAttempt, reply: unknown): PourOutput {
@@ -550,8 +631,9 @@ function mapPourReply(attempt: PourAttempt, reply: unknown): PourOutput {
   const outcome = pourOutcomeSchema.safeParse(r.outcome);
   const base = { plan: attempt.plan, nonce: attempt.nonce, pourName: attempt.pourName };
   const group = isRecord(r.commandGroup) ? r.commandGroup : undefined;
+  const timedOut = replyTimeoutStages(r);
   const unsettled = outcome.success
-    ? unsettledGroupReason(r, group)
+    ? unsettledGroupReason(attempt, r, outcome.data, timedOut)
     : 'pcb.addPour returned an unrecognised result';
   settleGroup(attempt, unsettled, typeof group?.groupId === 'string' ? group.groupId : undefined);
   if (!outcome.success) {
@@ -562,15 +644,16 @@ function mapPourReply(attempt: PourAttempt, reply: unknown): PourOutput {
   }
   const errors = stringList(r.errors);
   if (unsettled !== undefined) errors.push(`${unsettled}.`, DANGLING_GROUP_HINT);
-  const rebuildTimedOut = Array.isArray(r.rebuild) && r.rebuild.some(timedOutSignal);
   // A timed-out or unclosed group, or a timed-out native step, is never an applied verdict.
   const writeOutcome =
-    unsettled !== undefined || rebuildTimedOut ? 'unknown' : OUTCOME_WRITE[outcome.data];
+    unsettled !== undefined || timedOut.length > 0 ? 'unknown' : OUTCOME_WRITE[outcome.data];
+  const unverifiedFill = fillUnverified(r, outcome.data);
+  if (unverifiedFill) errors.push(unverifiedFill);
   return pourResult('apply', writeOutcome, {
     ...base,
     ...pourReplyDetails(r),
     outcome: outcome.data,
-    verified: writeOutcome === 'applied',
+    verified: writeOutcome === 'applied' && unverifiedFill === undefined,
     errors,
   });
 }
@@ -617,11 +700,22 @@ async function applyPour(
   if ('refusal' in group)
     return pourResult('apply', 'not_attempted', { plan, errors: [group.refusal] });
   const attempt: PourAttempt = { ctx, pinned, input, plan, nonce, pourName, group };
+  try {
+    return await sendPour(attempt);
+  } finally {
+    if (group.external) group.writer.release();
+  }
+}
+
+async function sendPour(attempt: PourAttempt): Promise<PourOutput> {
   let reply: unknown;
   try {
-    reply = await ctx.bridge.call(
+    reply = await attempt.ctx.bridge.call(
       'pcb.addPour',
-      withPinnedTarget(pourBridgeParams(input, pourName, group.external), pinned),
+      withPinnedTarget(
+        pourBridgeParams(attempt.input, attempt.pourName, attempt.group.external),
+        attempt.pinned,
+      ),
       { timeoutMs: POUR_TIMEOUT_MS },
     );
   } catch (err) {
@@ -715,6 +809,11 @@ function nativeRebuildAccepted(r: Record<string, unknown>): boolean {
   );
 }
 
+/** The native rebuild or its post-state read timed out: the rebuild may still be running. */
+function rebuildTimedOut(r: Record<string, unknown>): boolean {
+  return r.nativeStatus === 'timeout' || r.timedOut === true || r.readBackTimedOut === true;
+}
+
 /** Post-state equals pre-state: no target changed and no collateral source changed. */
 function copperUnchanged(r: Record<string, unknown>, results: Record<string, unknown>[]): boolean {
   if (typeof r.copperChanged === 'boolean') return !r.copperChanged;
@@ -727,7 +826,10 @@ const NATIVE_REBUILD_TIMEOUT_HINT =
   'Native rebuild timed out and may still be running; outcome unknown. Inspect copper before any retry.';
 
 function rebuildErrors(r: Record<string, unknown>, accepted: boolean): string[] {
-  if (r.nativeStatus === 'timeout') {
+  if (r.readBackTimedOut === true && r.nativeStatus !== 'timeout') {
+    return ['Rebuild post-state read timed out; outcome unknown. Inspect copper before any retry.'];
+  }
+  if (rebuildTimedOut(r)) {
     const text = typeof r.error === 'string' ? `Native rebuild error: ${r.error}` : undefined;
     return [...(text ? [text] : []), NATIVE_REBUILD_TIMEOUT_HINT];
   }
@@ -747,24 +849,67 @@ function rebuildOutcome(
   results: Record<string, unknown>[],
   accepted: boolean,
 ): WriteOutcome {
-  if (r.complete !== true || r.nativeStatus === 'timeout') return 'unknown';
+  if (r.complete !== true || rebuildTimedOut(r)) return 'unknown';
   if (accepted) return 'applied';
   return copperUnchanged(r, results) ? 'not_applied' : 'unknown';
 }
 
-function mapRebuildReply(reply: unknown): PcbRebuildPoursOutput {
+function describeUnverified(item: Record<string, unknown> | undefined, id: string): string {
+  if (!item) return `${id} (no result)`;
+  const reason = typeof item.reason === 'string' ? item.reason : undefined;
+  return `${id} (${String(item.status ?? 'unknown')}${reason ? `: ${reason}` : ''})`;
+}
+
+/**
+ * Pours not proven rebuilt (R4 #10). The extension correlates returned IPCB_PrimitivePoured
+ * records by getState_PourPrimitiveId with the post-state and reports `allTargetsVerified`,
+ * `unverifiedPourIds` and per-item status/reason. Verified only when allTargetsVerified is true,
+ * unverifiedPourIds is a readable empty list and every target (each requested id, or every
+ * reported target of a layer rebuild) has status 'rebuilt'. Absent fields mean unverified.
+ */
+function unverifiedRebuildTargets(
+  r: Record<string, unknown>,
+  results: Record<string, unknown>[],
+  requested: readonly string[] | undefined,
+): string[] {
+  const byId = new Map(
+    results.filter((item) => typeof item.pourId === 'string').map((i) => [i.pourId as string, i]),
+  );
+  const flagged = new Set(stringList(r.unverifiedPourIds));
+  const targets = requested ?? [...byId.keys()];
+  const problems = targets
+    .filter((id) => flagged.has(id) || byId.get(id)?.status !== 'rebuilt')
+    .map((id) => describeUnverified(byId.get(id), id));
+  if (targets.length === 0) problems.push('no rebuild targets reported');
+  if (problems.length === 0 && r.allTargetsVerified !== true) {
+    problems.push('the extension did not report allTargetsVerified');
+  }
+  if (problems.length === 0 && !Array.isArray(r.unverifiedPourIds)) {
+    problems.push('the extension reported no unverifiedPourIds list');
+  }
+  return problems;
+}
+
+function mapRebuildReply(reply: unknown, requested?: readonly string[]): PcbRebuildPoursOutput {
   const r = isRecord(reply) ? reply : {};
   const accepted = nativeRebuildAccepted(r);
   const raw = Array.isArray(r.results) ? r.results.filter(isRecord) : [];
   const results = accepted ? raw : raw.map((item) => ({ ...item, status: 'error' }));
   const complete = r.complete === true;
   const errors = rebuildErrors(r, accepted);
-  const outcome = rebuildOutcome(r, raw, accepted);
-  const allRebuilt =
-    outcome === 'applied' && results.length > 0 && results.every((i) => i.status === 'rebuilt');
+  let outcome = rebuildOutcome(r, raw, accepted);
+  const unverified = outcome === 'applied' ? unverifiedRebuildTargets(r, results, requested) : [];
+  if (unverified.length > 0) {
+    // Native accepted the call, but no correlated returned record proves these were rebuilt.
+    outcome = 'unknown';
+    errors.push(
+      `REBUILD_UNVERIFIED: ${unverified.join(', ')}; existing copper is not proof of a rebuild.`,
+    );
+  }
   return rebuildResult(outcome, {
     verified: outcome === 'applied',
-    success: allRebuilt && errors.length === 0,
+    success:
+      outcome === 'applied' && errors.length === 0 && results.every((i) => i.status === 'rebuilt'),
     ...(r.strategy === 'ids' || r.strategy === 'layer' ? { strategy: r.strategy } : {}),
     complete,
     results,
@@ -797,7 +942,7 @@ export async function handlePcbRebuildPours(
       withPinnedTarget(strategy === 'ids' ? { strategy, pourIds } : { strategy, layer }, pinned),
       { timeoutMs: REBUILD_POURS_TIMEOUT_MS },
     );
-    return mapRebuildReply(reply);
+    return mapRebuildReply(reply, strategy === 'ids' ? pourIds : undefined);
   } catch (err) {
     if (failedBeforeWrite(err))
       return rebuildResult('not_attempted', { errors: [prefixedError(err)] });
@@ -1140,7 +1285,13 @@ function mapImageReply(reply: unknown, source: ImageSource): ImageOutput {
   }
   const errors = stringList(r.errors);
   const rollback = rollbackStatusSchema.safeParse(r.rollback);
-  const writeOutcome = IMAGE_OUTCOME_WRITE[outcome.data];
+  const timedOut = replyTimeoutStages(r);
+  if (timedOut.length > 0) {
+    errors.push(
+      `pcb.addImage timed out in: ${timedOut.join(', ')}; outcome unknown. Inspect the PCB before any retry.`,
+    );
+  }
+  const writeOutcome = timedOut.length > 0 ? 'unknown' : IMAGE_OUTCOME_WRITE[outcome.data];
   return imageResult('apply', writeOutcome, {
     source,
     outcome: outcome.data,
@@ -1169,15 +1320,52 @@ async function applyImage(
   } catch (err) {
     return imageResult('apply', 'not_attempted', { source, errors: [prefixedError(err)] });
   }
+  // Synchronous from the tracker read to the call: a user group open on this PCB absorbs the
+  // image write, so hold a writer reservation and dangle it on an unknown outcome (R4 #6/#11).
+  const joined = joinOpenUserGroup(pinned.uuid);
+  try {
+    const out = await sendImage(ctx, pinned, before, input, prepared);
+    if (joined && out.writeOutcome === 'unknown') {
+      markDanglingIfCurrent(
+        pinned.uuid,
+        joined.groupId,
+        'pcb.addImage outcome unknown inside the joined command group',
+      );
+      return { ...out, errors: [...out.errors, DANGLING_GROUP_HINT] };
+    }
+    return out;
+  } finally {
+    joined?.writer.release();
+  }
+}
+
+/** The open, established user group on this PCB (if any), joined under a writer reservation. */
+function joinOpenUserGroup(
+  pcbUuid: string,
+): { groupId: string; writer: WriterReservation } | undefined {
+  const tracked = getOpenGroup(pcbUuid);
+  if (tracked?.state !== 'open' || tracked.owner !== 'external' || tracked.closing)
+    return undefined;
+  if (tracked.groupId === undefined) return undefined;
+  return { groupId: tracked.groupId, writer: reserveExternalWriter(pcbUuid, tracked.groupId) };
+}
+
+async function sendImage(
+  ctx: ToolContext,
+  pinned: PinnedTargetDocument,
+  before: Set<string>,
+  input: ImageInput,
+  prepared: PreparedImage,
+): Promise<ImageOutput> {
   try {
     const reply = await ctx.bridge.call(
       'pcb.addImage',
       withPinnedTarget(imageBridgeParams(input, prepared), pinned),
       { timeoutMs: IMAGE_TIMEOUT_MS },
     );
-    return checkImageReadBack(mapImageReply(reply, source), input);
+    return checkImageReadBack(mapImageReply(reply, prepared.source), input);
   } catch (err) {
-    return imageFailure(ctx, pinned, before, source, err);
+    return imageFailure(ctx, pinned, before, prepared.source, err);
   }
 }
 

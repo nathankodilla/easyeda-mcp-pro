@@ -22,6 +22,7 @@ import {
 import {
   DANGLING_GROUP_HINT,
   PCB_COMMAND_GROUP_PATHS,
+  activeWriterCount,
   getOpenGroup,
   isBeginInFlight,
   markDangling,
@@ -196,6 +197,15 @@ function closingProblem(tracked: TrackedCommandGroup): string {
   );
 }
 
+/** A PCB write that joined this group generation is still running. */
+function writersProblem(pcbUuid: string, groupId: string | undefined): string[] {
+  const writers = activeWriterCount(pcbUuid, groupId);
+  if (writers === 0) return [];
+  return [
+    `COMMAND_GROUP_BUSY: ${writers} PCB write(s) running inside command group ${groupId ?? 'unknown'}; retry after they settle.`,
+  ];
+}
+
 interface ActionPlan {
   step?: Step;
   problems: string[];
@@ -234,10 +244,13 @@ function closeProblems(input: CommandGroupInput, tracked?: TrackedCommandGroup):
 }
 
 function planClose(path: string) {
-  return (input: CommandGroupInput, tracked?: TrackedCommandGroup): ActionPlan => {
-    const problems = closeProblems(input, tracked);
+  return (input: CommandGroupInput, tracked: TrackedCommandGroup | undefined, pcbUuid: string) => {
+    // A writer that joined this group generation blocks its close until it settles.
+    const busy = writersProblem(pcbUuid, tracked?.groupId ?? input.groupId);
+    const problems = busy.length > 0 ? busy : closeProblems(input, tracked);
     const groupId = input.groupId ?? tracked?.groupId;
-    return { problems, ...(groupId ? { step: { path, args: [groupId] } } : {}) };
+    const plan: ActionPlan = { problems, ...(groupId ? { step: { path, args: [groupId] } } : {}) };
+    return plan;
   };
 }
 
@@ -248,14 +261,22 @@ function planHistory(path: string) {
   });
 }
 
-function planForget(_input: CommandGroupInput, tracked?: TrackedCommandGroup): ActionPlan {
+/** forget clears only a dangling record that no close or joined writer is still using. */
+function planForget(
+  _input: CommandGroupInput,
+  tracked: TrackedCommandGroup | undefined,
+  pcbUuid: string,
+): ActionPlan {
   if (!tracked) return { problems: ['NO_TRACKED_GROUP: nothing is tracked for this PCB.'] };
   if (tracked.closing) return { problems: [closingProblem(tracked)] };
-  if (tracked.owner === 'internal' && tracked.state === 'open') {
-    return { problems: ['COMMAND_GROUP_BUSY: a PCB write tool owns the open group right now.'] };
+  if (tracked.state !== 'dangling') {
+    return {
+      problems: [
+        `COMMAND_GROUP_NOT_DANGLING: group "${tracked.name}" is ${tracked.state}; forget clears a dangling record only. Commit or roll it back instead.`,
+      ],
+    };
   }
-  if (isBeginInFlight(tracked)) return { problems: [BEGIN_IN_FLIGHT] };
-  return { problems: [] };
+  return { problems: writersProblem(pcbUuid, tracked.groupId) };
 }
 
 // ── per-action apply ───────────────────────────────────────────────────────
@@ -316,7 +337,10 @@ async function applyClose(call: GroupCall, step: Step): Promise<CommandGroupOutp
     { name: call.tracked?.name ?? DEFAULT_GROUP_NAME, owner: 'external' },
   );
   if (!reservation) {
-    const problems = openGroupProblem(getOpenGroup(call.pin.pinned.uuid));
+    const uuid = call.pin.pinned.uuid;
+    const current = getOpenGroup(uuid);
+    const busy = writersProblem(uuid, current?.groupId ?? String(step.args[0]));
+    const problems = busy.length > 0 ? busy : openGroupProblem(current);
     return refuse(call, problems.length > 0 ? problems : [BEGIN_IN_FLIGHT]);
   }
   const result = await send(call, step);
@@ -361,7 +385,8 @@ async function applyHistory(call: GroupCall, step: Step): Promise<CommandGroupOu
 }
 
 function applyForget(call: GroupCall): CommandGroupOutput {
-  // Only the record that was planned against (same group id); planForget refused closing ones.
+  // Only the dangling record that was planned against (same group id, no joined writer);
+  // planForget refused closing, open and in-use ones.
   const cleared = recordClosed(call.pin.pinned.uuid, call.tracked?.groupId);
   return output(
     'forget',
@@ -371,7 +396,11 @@ function applyForget(call: GroupCall): CommandGroupOutput {
 }
 
 interface ActionSpec {
-  plan: (input: CommandGroupInput, tracked?: TrackedCommandGroup) => ActionPlan;
+  plan: (
+    input: CommandGroupInput,
+    tracked: TrackedCommandGroup | undefined,
+    pcbUuid: string,
+  ) => ActionPlan;
   apply: (call: GroupCall, step: Step) => Promise<CommandGroupOutput> | CommandGroupOutput;
 }
 
@@ -421,7 +450,7 @@ async function handleCommandGroup(ctx: ToolContext, raw: unknown): Promise<Comma
   }
   const tracked = getOpenGroup(pin.pinned.uuid);
   const spec = ACTION_SPECS[input.action];
-  const plan = spec.plan(input, tracked);
+  const plan = spec.plan(input, tracked, pin.pinned.uuid);
   const call: GroupCall = { ctx, pin, input, tracked, ...(plan.step ? { step: plan.step } : {}) };
   if (plan.problems.length > 0) return refuse(call, plan.problems);
   if (input.mode === 'preview') {
