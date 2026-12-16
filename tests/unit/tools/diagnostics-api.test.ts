@@ -3,7 +3,10 @@ import { registerBuiltinTools } from '../../../src/tools/register.js';
 import { EnvSchema } from '../../../src/config/env.js';
 import { ToolRegistry } from '../../../src/tools/registry.js';
 import { type ToolContext } from '../../../src/tools/types.js';
-import { getOpenGroup } from '../../../src/tools/pcb-command-group.js';
+import {
+  getOpenGroup,
+  resetPcbCommandGroupsForTests,
+} from '../../../src/tools/pcb-command-group.js';
 import { ADMISSION_BLOCKERS, admissionRefusal, pcbWritesIn } from './pcb-admission-blockers.js';
 
 function createDevContext(bridgeCall = vi.fn()): ToolContext {
@@ -136,6 +139,56 @@ describe('diagnostics API tools', () => {
       owner: 'ungrouped-write',
       state: 'dangling',
     });
+  });
+
+  describe('raw PCB writes that fail after a possible dispatch (review R8 #9)', () => {
+    const deleteVia = { path: 'PCB_PrimitiveVia.delete', args: [['via-1']], confirmWrite: true };
+
+    it('settles a confirmed raw delete that threw EASYEDA_API_ERROR as unknown and dangling', async () => {
+      resetPcbCommandGroupsForTests();
+      const call = vi.fn(async () => {
+        throw Object.assign(new Error('native delete failed'), { code: 'EASYEDA_API_ERROR' });
+      });
+      const tool = createDevRegistry().get('easyeda_api_call')!;
+      const result = await tool.handler(createDevContext(call), deleteVia);
+      expect(result).toMatchObject({ ok: false, writeOutcome: 'unknown' });
+      expect((result as { error: string }).error).toMatch(
+        /outcome is unknown.*COMMAND_GROUP_DANGLING/,
+      );
+      expect(getOpenGroup('pcb-focused')).toMatchObject({
+        owner: 'ungrouped-write',
+        state: 'dangling',
+      });
+      resetPcbCommandGroupsForTests();
+    });
+
+    it('settles a create that returned nothing as unknown and dangling', async () => {
+      resetPcbCommandGroupsForTests();
+      const call = vi.fn(async () => ({ path: 'PCB_PrimitiveVia.create', result: undefined }));
+      const tool = createDevRegistry().get('easyeda_api_call')!;
+      const result = await tool.handler(createDevContext(call), {
+        path: 'PCB_PrimitiveVia.create',
+        args: [],
+        confirmWrite: true,
+      });
+      expect(result).toMatchObject({ ok: false, writeOutcome: 'unknown' });
+      expect(getOpenGroup('pcb-focused')).toMatchObject({ owner: 'ungrouped-write' });
+      resetPcbCommandGroupsForTests();
+    });
+
+    it.each(['TARGET_DOCUMENT_MISMATCH', 'INVALID_PARAMS', 'BRIDGE_NOT_CONNECTED'])(
+      'leaves no marker when the raw delete was refused before dispatch (%s)',
+      async (code) => {
+        resetPcbCommandGroupsForTests();
+        const call = vi.fn(async () => {
+          throw Object.assign(new Error('refused'), { code });
+        });
+        const tool = createDevRegistry().get('easyeda_api_call')!;
+        const result = await tool.handler(createDevContext(call), deleteVia);
+        expect(result).toMatchObject({ ok: false, writeOutcome: 'not_attempted' });
+        expect(getOpenGroup('pcb-focused')).toBeUndefined();
+      },
+    );
   });
 
   it.each(['PCB_PrimitivePour.getAll', 'DMT_Project.getCurrentProjectInfo'])(

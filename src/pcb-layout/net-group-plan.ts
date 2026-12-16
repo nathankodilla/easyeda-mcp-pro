@@ -529,13 +529,40 @@ export interface LayerItem {
 /** `EPCB_LayerStatus` (pro-api-types 0.4.33): NOT_USED = 0, SHOW = 1, HIDDEN = 2. */
 const LAYER_STATUSES: ReadonlySet<unknown> = new Set([0, 1, 2]);
 
+/** Inner copper layers may be SIGNAL or internal-plane (`EPCB_LayerType.INTERNAL_ELECTRICAL`). */
+const COPPER_LAYER_TYPES = new Set(['SIGNAL', 'PLANE']);
+
+/** `EPCB_LayerType` values (pro-api-types 0.4.33 ~9789). */
+const LAYER_TYPES: ReadonlySet<unknown> = new Set([
+  'SIGNAL',
+  'PLANE',
+  'SILKSCREEN',
+  'SOLDER_MASK',
+  'PASTE_MASK',
+  'ASSEMBLY',
+  'OTHER',
+  'CUSTOM',
+]);
+
+/**
+ * The id/type pairs the native API allows: outer copper (TOP, BOTTOM) is SIGNAL, inner copper
+ * (INNER_1..30) is SIGNAL or PLANE (`TPCB_LayerTypesOfInnerLayer`), and no other layer is a
+ * copper type. Anything else is contradictory copper evidence.
+ */
+function layerTypeAllowed(id: number, type: string): boolean {
+  if (id === 1 || id === 2) return type === 'SIGNAL';
+  if (isCopperLayerId(id)) return COPPER_LAYER_TYPES.has(type);
+  return !COPPER_LAYER_TYPES.has(type);
+}
+
 function layerItem(entry: unknown): LayerItem | undefined {
   if (
     !isRecord(entry) ||
     typeof entry.id !== 'number' ||
     !Number.isInteger(entry.id) ||
     typeof entry.name !== 'string' ||
-    typeof entry.type !== 'string' ||
+    !LAYER_TYPES.has(entry.type) ||
+    !layerTypeAllowed(entry.id, entry.type as string) ||
     !LAYER_STATUSES.has(entry.layerStatus)
   ) {
     return undefined;
@@ -543,16 +570,18 @@ function layerItem(entry: unknown): LayerItem | undefined {
   return {
     id: entry.id,
     name: entry.name,
-    type: entry.type,
+    type: entry.type as string,
     layerStatus: entry.layerStatus as number,
   };
 }
 
 /**
- * Normalise `getAllLayers` output; undefined if malformed. Every entry needs an integer id
- * and a declared `EPCB_LayerStatus` (0, 1 or 2: a missing or out-of-enum status is never
- * read as enabled), and ids must be unique: a repeated id would be counted twice and could
- * manufacture a layer count.
+ * Normalise `getAllLayers` output; undefined if malformed. Every entry needs an integer id,
+ * a declared `EPCB_LayerType` allowed for that id (copper types only on copper ids, PLANE
+ * only on inner copper: contradictory copper evidence is unreadable, never silently skipped
+ * by the copper count) and a declared `EPCB_LayerStatus` (0, 1 or 2: a missing or
+ * out-of-enum status is never read as enabled), and ids must be unique: a repeated id would
+ * be counted twice and could manufacture a layer count.
  */
 export function normalizeLayers(raw: unknown): LayerItem[] | undefined {
   if (!Array.isArray(raw)) return undefined;
@@ -569,9 +598,6 @@ export function normalizeLayers(raw: unknown): LayerItem[] | undefined {
 export function isCopperLayerId(id: number): boolean {
   return id === 1 || id === 2 || (Number.isInteger(id) && id >= 15 && id <= 44);
 }
-
-/** Inner copper layers may be SIGNAL or internal-plane (`EPCB_LayerType.INTERNAL_ELECTRICAL`). */
-const COPPER_LAYER_TYPES = new Set(['SIGNAL', 'PLANE']);
 
 /** Enabled copper layers: copper ids of type SIGNAL or PLANE. `getAllLayers` also lists
  * disabled inner layers (layerStatus 0 = NOT_USED), so those must not be counted. */

@@ -180,7 +180,7 @@ describe('layer planning', () => {
       { id: 17, name: 'In3', type: 'SIGNAL', layerStatus: 1 },
       { id: 44, name: 'In30', type: 'PLANE', layerStatus: 1 },
       { id: 18, name: 'Off', type: 'PLANE', layerStatus: 0 },
-      { id: 72, name: 'Weird', type: 'SIGNAL', layerStatus: 1 },
+      { id: 72, name: 'C2', type: 'CUSTOM', layerStatus: 1 },
       { id: 3, name: 'Silk', type: 'SILKSCREEN', layerStatus: 1 },
     ])!;
     expect(countCopperLayers(sixWithPlanes)).toBe(6);
@@ -206,6 +206,49 @@ describe('layer planning', () => {
     expect(normalizeLayers([row(1, 1), row(2, 2), row(15, 0)])).toHaveLength(3);
   });
 
+  it('rejects layer types outside EPCB_LayerType and contradictory id/type pairs (review R8 #20)', () => {
+    const row = (id: number, type: unknown, layerStatus = 1) => ({
+      id,
+      name: `L${id}`,
+      type,
+      layerStatus,
+    });
+    // The reproduced fallback: outer copper 1, 2 and enabled inner 15, 16 with invalid types.
+    expect(
+      normalizeLayers([row(1, 'SIGNAL'), row(2, 'SIGNAL'), row(15, 'BOGUS'), row(16, 'BOGUS')]),
+    ).toBeUndefined();
+    const contradictions: unknown[][] = [
+      [row(1, 'PLANE'), row(2, 'SIGNAL')], // outer copper is SIGNAL only
+      [row(1, 'SIGNAL'), row(2, 'SILKSCREEN')], // a copper id with a non-copper type
+      [row(1, 'SIGNAL'), row(2, 'SIGNAL'), row(15, 'CUSTOM')],
+      [row(1, 'SIGNAL'), row(2, 'SIGNAL'), row(72, 'SIGNAL')], // a copper type off copper ids
+      [row(1, 'SIGNAL'), row(2, 'SIGNAL'), row(3, 'PLANE')],
+      [row(1, 'SIGNAL'), row(2, 'SIGNAL'), row(15, 'signal')],
+      [row(1, 'SIGNAL'), row(2, 'SIGNAL'), row(15, null)],
+    ];
+    for (const rows of contradictions) {
+      expect(normalizeLayers(rows), JSON.stringify(rows)).toBeUndefined();
+    }
+    // Disabled inner layers still need a valid inner type.
+    expect(
+      normalizeLayers([row(1, 'SIGNAL'), row(2, 'SIGNAL'), row(15, 'BOGUS', 0)]),
+    ).toBeUndefined();
+    expect(
+      normalizeLayers([
+        row(1, 'SIGNAL'),
+        row(2, 'SIGNAL'),
+        row(15, 'PLANE'),
+        row(16, 'SIGNAL', 0),
+        row(3, 'SILKSCREEN'),
+        row(5, 'SOLDER_MASK'),
+        row(7, 'PASTE_MASK'),
+        row(9, 'ASSEMBLY'),
+        row(11, 'OTHER'),
+        row(71, 'CUSTOM'),
+      ]),
+    ).toHaveLength(10);
+  });
+
   it('derives a fallback copper count only from a plausible, complete stack-up', () => {
     const row = (id: number, layerStatus = 1, type = 'SIGNAL') => ({
       id,
@@ -224,11 +267,12 @@ describe('layer planning', () => {
       [row(1), row(15), row(16)],
       [row(1), row(2, 0)],
       [row(1), row(2), row(15)],
-      [row(1, 1, 'OTHER'), row(2)],
     ];
     for (const rows of implausible) {
       expect(() => state(rows), JSON.stringify(rows)).toThrow(/plausible/);
     }
+    // Contradictory copper evidence never reaches the count: the list is unreadable.
+    expect(normalizeLayers([row(1, 1, 'OTHER'), row(2)])).toBeUndefined();
     // The native counter still wins when it answered.
     expect(copperLayerState([], 6)).toMatchObject({
       copperLayerCount: 6,
