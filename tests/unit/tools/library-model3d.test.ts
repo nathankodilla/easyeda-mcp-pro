@@ -169,6 +169,37 @@ describe('easyeda_library_upload_3d_model', () => {
     expect(call).not.toHaveBeenCalled();
   });
 
+  it('never uploads a file reached through a folder swapped for a junction (R3 #14)', async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'm3d-outside-'));
+    fs.writeFileSync(path.join(outside, 'part.stl'), 'secret outside ARTIFACT_DIR');
+    const sub = path.join(dir, 'race');
+    fs.mkdirSync(sub);
+    fs.writeFileSync(path.join(sub, 'part.stl'), BYTES);
+    const realpath = fs.realpathSync;
+    let swapped = false;
+    const spy = vi.spyOn(fs, 'realpathSync').mockImplementation(((p: fs.PathLike, o?: never) => {
+      const resolved = realpath(p, o);
+      if (!swapped && String(p).endsWith(path.join('race', 'part.stl'))) {
+        swapped = true;
+        fs.renameSync(sub, `${sub}-moved`);
+        fs.symlinkSync(outside, sub, 'junction');
+      }
+      return resolved;
+    }) as typeof fs.realpathSync);
+    const call = vi.fn().mockResolvedValue(reply);
+    try {
+      const { run } = setup(call);
+      const out = await run({ mode: 'apply', filePath: 'race/part.stl' });
+      expect(swapped).toBe(true);
+      expect(out).toMatchObject({ success: false, errorCode: 'FILE_UNAVAILABLE' });
+      expect(call).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      fs.rmSync(sub, { force: true, recursive: true });
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
   it('refuses filePath through a remote relay and non-canonical base64', async () => {
     const call = vi.fn();
     const remote = setup(call, { MCP_BRIDGE_BACKEND: 'remote_relay' });

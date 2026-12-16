@@ -233,6 +233,37 @@ const arcAngle = z
   .describe('Arc sweep in degrees.');
 
 /** Per-kind modify properties, field-for-field from IPCB_Primitive*ModifyOptions. */
+/** Coordinate count per EPCB_PrimitiveDimensionType (d.ts TPCB_PrimitiveDimensionCoordinateSet). */
+export const DIMENSION_COORDINATE_COUNTS: ReadonlyMap<string, number> = new Map([
+  ['Length Dimension', 8],
+  ['Radius Dimension', 6],
+  ['Protractor Dimension', 6],
+]);
+
+/**
+ * Validate a dimension edit's coordinate set against the effective dimension type: the patch's
+ * type, else the existing primitive's (`existing` is its native state). A type change without
+ * new coordinates is checked against the existing set. Undefined when valid or not touched.
+ */
+export function dimensionCoordinateProblem(
+  patch: { dimensionType?: unknown; coordinateSet?: unknown },
+  existing?: Record<string, unknown>,
+): string | undefined {
+  if (patch.dimensionType === undefined && patch.coordinateSet === undefined) return undefined;
+  const type = patch.dimensionType ?? existing?.DimensionType;
+  const set = patch.coordinateSet ?? existing?.CoordinateSet;
+  const expected = typeof type === 'string' ? DIMENSION_COORDINATE_COUNTS.get(type) : undefined;
+  if (expected === undefined) {
+    return `DIMENSION_TYPE_UNKNOWN: the dimension type ${JSON.stringify(type) ?? 'undefined'} is not readable, so the coordinate set cannot be validated.`;
+  }
+  if (!Array.isArray(set)) {
+    return `DIMENSION_COORDINATES_UNREADABLE: the existing coordinate set is not readable; supply coordinateSet with ${expected} numbers.`;
+  }
+  return set.length === expected
+    ? undefined
+    : `DIMENSION_COORDINATES_INVALID: a ${String(type)} needs ${expected} coordinates, got ${set.length}.`;
+}
+
 export const PRIMITIVE_PROPERTY_SCHEMAS = {
   line: z
     .strictObject({
@@ -362,7 +393,10 @@ export const PRIMITIVE_PROPERTY_SCHEMAS = {
         .refine((set) => set.length === 6 || set.length === 8, {
           message: 'coordinateSet must hold 6 or 8 numbers.',
         })
-        .optional(),
+        .optional()
+        .describe(
+          'Length Dimension: 8 numbers; Radius and Protractor Dimension: 6. Checked against the existing type when dimensionType is omitted.',
+        ),
       layer: layerField(
         isDimensionLayer,
         'silkscreen 3/4, document 13, mechanical 14 or custom',
@@ -372,7 +406,18 @@ export const PRIMITIVE_PROPERTY_SCHEMAS = {
       precision: z.number().int().min(0).max(4).optional(),
       primitiveLock: lockField.optional(),
     })
-    .refine(nonEmpty, NON_EMPTY),
+    .refine(nonEmpty, NON_EMPTY)
+    .refine(
+      (props) =>
+        props.dimensionType === undefined ||
+        props.coordinateSet === undefined ||
+        dimensionCoordinateProblem(props) === undefined,
+      {
+        message:
+          'coordinateSet must hold 8 numbers for a Length Dimension and 6 for a Radius or Protractor Dimension.',
+        path: ['coordinateSet'],
+      },
+    ),
   pad: z
     .strictObject({
       layer: z

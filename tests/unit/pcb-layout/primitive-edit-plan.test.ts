@@ -5,6 +5,7 @@ import {
   classifyDeletion,
   compareEdit,
   diffNameSets,
+  dimensionCoordinateProblem,
   fieldVerdict,
   isFillLayer,
   isLineLayer,
@@ -52,6 +53,37 @@ describe('primitive edit property schemas', () => {
     expect(isLineLayer(56)).toBe(true);
     expect(isFillLayer(12)).toBe(true);
     expect(isFillLayer(11)).toBe(false);
+  });
+});
+
+describe('dimensionCoordinateProblem (R3 #19)', () => {
+  const six = [0, 0, 1, 1, 2, 2];
+  const eight = [0, 0, 1, 1, 2, 2, 3, 3];
+
+  it('validates the count against the patch type, else the existing type', () => {
+    expect(
+      dimensionCoordinateProblem({ dimensionType: 'Length Dimension', coordinateSet: six }),
+    ).toMatch(/^DIMENSION_COORDINATES_INVALID/);
+    expect(
+      dimensionCoordinateProblem({ dimensionType: 'Length Dimension', coordinateSet: eight }),
+    ).toBeUndefined();
+    const radius = { DimensionType: 'Radius Dimension', CoordinateSet: six };
+    expect(dimensionCoordinateProblem({ coordinateSet: eight }, radius)).toMatch(/INVALID/);
+    expect(dimensionCoordinateProblem({ coordinateSet: six }, radius)).toBeUndefined();
+    expect(dimensionCoordinateProblem({ dimensionType: 'Length Dimension' }, radius)).toMatch(
+      /INVALID/,
+    );
+    expect(dimensionCoordinateProblem({ lineWidth: 5 } as never, radius)).toBeUndefined();
+  });
+
+  it('refuses when the effective type or existing set is unreadable', () => {
+    expect(dimensionCoordinateProblem({ coordinateSet: six })).toMatch(/^DIMENSION_TYPE_UNKNOWN/);
+    expect(
+      dimensionCoordinateProblem({ coordinateSet: six }, { DimensionType: 'constructor' }),
+    ).toMatch(/^DIMENSION_TYPE_UNKNOWN/);
+    expect(
+      dimensionCoordinateProblem({ dimensionType: 'Radius Dimension' }, { CoordinateSet: null }),
+    ).toMatch(/^DIMENSION_COORDINATES_UNREADABLE/);
   });
 });
 

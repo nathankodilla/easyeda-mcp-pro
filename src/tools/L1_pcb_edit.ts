@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
 import { type EnvConfig } from '../config/env.js';
@@ -35,6 +34,7 @@ import {
   type PcbCommandGroupHandle,
   type PcbCommandGroupRun,
 } from './pcb-command-group.js';
+import { isFileRefusal, writeArtifactFile } from './bridge-file-transfer.js';
 import { type ToolRegistry } from './registry.js';
 import { type ToolContext, type ToolDefinition } from './types.js';
 import {
@@ -45,6 +45,7 @@ import {
   checkPadPairReadBack,
   classifyDeletion,
   compareEdit,
+  dimensionCoordinateProblem,
   diffNameSets,
   isFillLayer,
   nameSetsEqual,
@@ -685,6 +686,15 @@ async function applyModify(mc: ModifyContext): Promise<PcbEditOutput> {
   return MODIFY_FINALIZERS[run.result.status](mc, run, extras);
 }
 
+/** Checks that need the existing primitive: a dimension's coordinate count vs its type. */
+function modifyShapeProblem(
+  primitive: ModifyInput['primitive'],
+  state: Record<string, unknown>,
+): string | undefined {
+  if (primitive.kind !== 'dimension') return undefined;
+  return dimensionCoordinateProblem(primitive.properties as Record<string, unknown>, state);
+}
+
 async function handleModifyPrimitive(ctx: ToolContext, raw: unknown): Promise<PcbEditOutput> {
   const prepared = await prepare(ctx, raw, pcbModifyPrimitiveInputSchema as z.ZodType<ModifyInput>);
   if (!isPrepared(prepared)) return prepared;
@@ -705,6 +715,8 @@ async function handleModifyPrimitive(ctx: ToolContext, raw: unknown): Promise<Pc
       extras,
     );
   }
+  const shapeProblem = modifyShapeProblem(input.primitive, before.state);
+  if (shapeProblem) return refuse(input.mode, [`${shapeProblem} No write attempted.`], extras);
   const keys = Object.keys(nativeProps);
   if (input.mode === 'preview') {
     return editOutput(
@@ -757,15 +769,35 @@ type CreateResult =
       compensation?: { rollback: RollbackStatus; errors: string[] };
     };
 
+/** New ids and vanished baseline ids of a validated post-create inventory. */
+function inventoryDelta(
+  beforeIds: Set<string>,
+  after: Set<string>,
+): { candidates: string[]; missing: string[]; unchanged: boolean } {
+  const candidates = [...after].filter((id) => !beforeIds.has(id));
+  const missing = [...beforeIds].filter((id) => !after.has(id));
+  return { candidates, missing, unchanged: candidates.length === 0 && missing.length === 0 };
+}
+
+/**
+ * Unchanged only when the post inventory equals the baseline exactly: "no new id" alone is
+ * not proof (a baseline primitive may have vanished; review R3 #15).
+ */
 function createProbe(cc: CreateContext): Probe {
   return {
     async read() {
       const read = await tryReadIdSet(cc.ctx, cc.cls, cc.pin.opts);
       if (!read.ids) return { readBack: {}, error: read.error };
-      const candidates = [...read.ids].filter((id) => !cc.beforeIds.has(id));
+      const delta = inventoryDelta(cc.beforeIds, read.ids);
       return {
-        unchanged: candidates.length === 0,
-        readBack: { candidatePrimitiveIds: candidates },
+        unchanged: delta.unchanged,
+        readBack: {
+          candidatePrimitiveIds: delta.candidates,
+          ...(delta.missing.length > 0 ? { missingBaselineIds: delta.missing } : {}),
+        },
+        ...(delta.missing.length > 0
+          ? { error: `BASELINE_CHANGED: ${delta.missing.join(', ')} vanished from the inventory.` }
+          : {}),
       };
     },
   };
@@ -775,6 +807,13 @@ async function deleteCreated(
   cc: CreateContext,
   id: string,
 ): Promise<{ rollback: RollbackStatus; errors: string[] }> {
+  // Explicit deletion only of an id this call owns: never a baseline primitive (R3 #3).
+  if (cc.beforeIds.has(id)) {
+    return {
+      rollback: 'failed',
+      errors: [`COMPENSATION_REFUSED: ${id} existed before the create; it is never deleted.`],
+    };
+  }
   try {
     const reply = await callNative(cc.ctx, `${cc.cls}.delete`, [[id]], cc.pin.opts);
     if (reply !== true)
@@ -801,10 +840,28 @@ async function identifyWithoutId(
 ): Promise<CreateResult> {
   const read = await tryReadIdSet(cc.ctx, cc.cls, cc.pin.opts);
   if (!read.ids) return { status: 'unidentified', error: read.error, rolledBack: false };
-  const candidates = [...read.ids].filter((id) => !cc.beforeIds.has(id));
-  if (candidates.length === 0) return { status: 'not_created' };
+  const delta = inventoryDelta(cc.beforeIds, read.ids);
+  if (delta.unchanged) return { status: 'not_created' };
+  if (delta.candidates.length === 0) {
+    return {
+      status: 'unidentified',
+      candidates: [],
+      error: `BASELINE_CHANGED: no new id, but ${delta.missing.join(', ')} vanished from the inventory.`,
+      rolledBack: false,
+    };
+  }
   const rolledBack = handle.requestRollback('NATIVE_UNDEFINED: create returned no primitive id.');
-  return { status: 'unidentified', candidates, rolledBack };
+  return { status: 'unidentified', candidates: delta.candidates, rolledBack };
+}
+
+/** A returned id that already existed is no proof of a create: report it, never compensate. */
+function staleReturnedId(id: string): CreateResult {
+  return {
+    status: 'unidentified',
+    candidates: [],
+    error: `RETURNED_ID_NOT_FRESH: create returned ${id}, which existed before the call; it is not treated as created and never deleted.`,
+    rolledBack: false,
+  };
 }
 
 async function createInGroup(
@@ -822,6 +879,7 @@ async function createInGroup(
   }
   const id = nativePrimitiveId(reply);
   if (!id) return identifyWithoutId(cc, handle);
+  if (cc.beforeIds.has(id)) return staleReturnedId(id);
   const read = await readState(cc.ctx, cc.cls, id, cc.pin.opts);
   if (!read.state) return { status: 'unverified', id, error: read.error ?? 'read-back failed' };
   const comparison = compareEdit(cc.expected, undefined, read.state);
@@ -1513,7 +1571,11 @@ function safeName(value: string): string {
   return value.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 12) || 'pcb';
 }
 
-/** Write the pre-import netlist into ARTIFACT_DIR (never overwrites). */
+/**
+ * Write the pre-import netlist into ARTIFACT_DIR (never overwrites) through the hardened
+ * artifact writer: component-wise directory checks, O_EXCL, and descriptor identity verified
+ * before any byte is written (review R3 #14).
+ */
 export function writeNetlistBackup(
   ctx: ToolContext,
   pcbUuid: string,
@@ -1521,28 +1583,13 @@ export function writeNetlistBackup(
   text: string,
   now: Date = new Date(),
 ): NonNullable<PcbEditOutput['backup']> {
-  const artifactDir = path.resolve(ctx.config.artifactDir);
-  const dir = path.join(artifactDir, 'netlist-backups');
   const stamp = now.toISOString().replace(/[:.]/g, '-');
   const buffer = Buffer.from(text, 'utf8');
-  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Fixed netlist-backups subfolder of ARTIFACT_DIR; realpath checked below.
-  fs.mkdirSync(dir, { recursive: true });
-  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Configured local artifact directory.
-  const root = fs.realpathSync(artifactDir);
-  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Fixed subfolder of ARTIFACT_DIR; canonical result checked below.
-  const realDir = fs.realpathSync(dir);
-  const relative = path.relative(root, realDir);
-  if (relative.startsWith('..') || path.isAbsolute(relative)) {
-    throw new Error('The netlist-backups folder resolves outside ARTIFACT_DIR.');
-  }
-  const filePath = path.join(
-    realDir,
-    `pcb-netlist-${safeName(pcbUuid)}-${safeName(type)}-${stamp}.txt`,
-  );
-  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Server-chosen name inside the realpath-verified folder; exclusive create.
-  fs.writeFileSync(filePath, buffer, { flag: 'wx' });
+  const name = `pcb-netlist-${safeName(pcbUuid)}-${safeName(type)}-${stamp}.txt`;
+  const written = writeArtifactFile(ctx, path.join('netlist-backups', name), buffer);
+  if (isFileRefusal(written)) throw new Error(`${written.code}: ${written.message}`);
   return {
-    filePath,
+    filePath: written.filePath,
     sha256: createHash('sha256').update(buffer).digest('hex'),
     byteLength: buffer.byteLength,
   };

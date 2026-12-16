@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
@@ -20,6 +19,7 @@ import {
   pinnedNativeOptions,
   type PinnedTargetDocument,
 } from './native-call-target.js';
+import { isFileRefusal, writeArtifactFile } from './bridge-file-transfer.js';
 import { type ToolRegistry } from './registry.js';
 import { type ToolContext, type ToolDefinition } from './types.js';
 import {
@@ -249,6 +249,13 @@ async function readNamedConfiguration(
   return unwrapRuleConfiguration(raw)?.document ?? raw;
 }
 
+/**
+ * A rejected write gives no positive attribution of an observed change: someone else may have
+ * edited the rules, so restoring the baseline could overwrite their work (review R3 #13).
+ */
+const TARGET_RESTORE_UNATTRIBUTED =
+  'RESTORE_SKIPPED: the write was rejected, so the observed change cannot be attributed to this call; the rules were not restored automatically.';
+
 function targetLocation(
   spec: TargetSpec,
   pinned: PinnedTargetDocument,
@@ -260,7 +267,7 @@ function targetLocation(
     read: async (ctx) => (await readTargetDocument(ctx, spec, pinned)).document,
     write: (ctx, doc) => callNative(ctx, spec.setter, [doc], opts(pinned, RULE_WRITE_TIMEOUT_MS)),
     restore: (ctx) => callNative(ctx, spec.setter, [baseline], opts(pinned, RULE_WRITE_TIMEOUT_MS)),
-    restoreRefusal: () => undefined,
+    restoreRefusal: (acknowledged) => (acknowledged ? undefined : TARGET_RESTORE_UNATTRIBUTED),
   };
 }
 
@@ -523,25 +530,14 @@ function safeToken(value: string): string {
   return value.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 16) || 'pcb';
 }
 
-/** Exclusive-create a JSON backup under ARTIFACT_DIR; server-chosen name, never a caller path. */
+/**
+ * Exclusive-create a JSON backup under ARTIFACT_DIR; server-chosen name, never a caller path.
+ * Written through the hardened artifact writer (component-wise directory checks, O_EXCL +
+ * descriptor identity verified before any byte is written; review R3 #14).
+ */
 export function writeRuleBackup(ctx: ToolContext, edit: EditContext): BackupInfo {
-  const artifactDir = path.resolve(ctx.config.artifactDir);
-  const dir = path.resolve(artifactDir, BACKUP_SUBDIR);
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Fixed backup subfolder of ARTIFACT_DIR; realpath checked below.
-  fs.mkdirSync(dir, { recursive: true });
-  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Configured local artifact directory.
-  const root = fs.realpathSync(artifactDir);
-  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Fixed subfolder of ARTIFACT_DIR; canonical result checked below.
-  const realDir = fs.realpathSync(dir);
-  const file = path.join(
-    realDir,
-    `${edit.input.target}-${safeToken(edit.pinned.uuid)}-${stamp}-${randomBytes(4).toString('hex')}.json`,
-  );
-  const relative = path.relative(root, file);
-  if (relative.startsWith('..') || path.isAbsolute(relative)) {
-    throw new Error('Backup path escaped the artifact directory.');
-  }
+  const name = `${edit.input.target}-${safeToken(edit.pinned.uuid)}-${stamp}-${randomBytes(4).toString('hex')}.json`;
   const payload = {
     kind: 'easyeda-pcb-design-rules-backup',
     version: 1,
@@ -555,13 +551,13 @@ export function writeRuleBackup(ctx: ToolContext, edit: EditContext): BackupInfo
     baseline: edit.baseline,
     proposedSha256: sha256Json(edit.proposed),
   };
-  const text = `${JSON.stringify(payload, null, 2)}\n`;
-  // eslint-disable-next-line security/detect-non-literal-fs-filename -- Server-chosen name inside the realpath-verified folder; exclusive create.
-  fs.writeFileSync(file, text, { flag: 'wx', mode: 0o600 });
+  const bytes = Buffer.from(`${JSON.stringify(payload, null, 2)}\n`, 'utf8');
+  const written = writeArtifactFile(ctx, path.join(BACKUP_SUBDIR, name), bytes);
+  if (isFileRefusal(written)) throw new Error(`${written.code}: ${written.message}`);
   return {
-    path: file,
-    sha256: createHash('sha256').update(text).digest('hex'),
-    byteLength: Buffer.byteLength(text, 'utf8'),
+    path: written.filePath,
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    byteLength: bytes.byteLength,
   };
 }
 
@@ -606,11 +602,40 @@ interface RestoreResult {
   readBack: Record<string, unknown>;
 }
 
-function rollbackStatus(edit: EditContext, after: ReadBack, ackOk: boolean): RollbackStatus {
-  if (after.error === undefined && deepEqualJson(after.state, edit.location.before)) {
-    return 'compensated';
-  }
+/**
+ * A timed-out restore may still land later, so it never counts as compensated even when the
+ * one read-back already equals the baseline (review R3 #6): the outcome stays unknown.
+ */
+function rollbackStatus(
+  edit: EditContext,
+  after: ReadBack,
+  ackOk: boolean,
+  timedOut: boolean,
+): RollbackStatus {
+  const restored = after.error === undefined && deepEqualJson(after.state, edit.location.before);
+  if (restored) return timedOut ? 'partial' : 'compensated';
   return ackOk ? 'partial' : 'failed';
+}
+
+function restoreErrors(
+  restoreError: string | undefined,
+  restoreAck: unknown,
+  after: ReadBack,
+  timedOut: boolean,
+): string[] {
+  const ackOk = restoreAck === true;
+  return [
+    ...(restoreError ? [restoreError] : []),
+    ...(!restoreError && !ackOk
+      ? [`RESTORE_REJECTED: restore returned ${JSON.stringify(restoreAck) ?? 'undefined'}.`]
+      : []),
+    ...(timedOut
+      ? [
+          'RESTORE_TIMED_OUT: the restore may still complete; no further writes were sent. Re-read the rules before acting.',
+        ]
+      : []),
+    ...(after.error ? [after.error] : []),
+  ];
 }
 
 /** Exactly one restore attempt after a confirmed mismatch, then one read. */
@@ -621,25 +646,20 @@ async function restoreOnce(
 ): Promise<RestoreResult> {
   let restoreAck: unknown;
   let restoreError: string | undefined;
+  let timedOut = false;
   try {
     restoreAck = await edit.location.restore(ctx);
   } catch (err) {
+    timedOut = isBridgeTimeout(err);
     restoreError = describeError(err, `restore of ${edit.location.label}`);
   }
+  // Exactly one diagnostic read, also after a restore timeout; never a second restore.
   const after = await readLocation(ctx, edit);
-  const ackOk = restoreAck === true;
-  const rollback = rollbackStatus(edit, after, ackOk);
-  const errors = [
-    ...(restoreError ? [restoreError] : []),
-    ...(!restoreError && !ackOk
-      ? [`RESTORE_REJECTED: restore returned ${JSON.stringify(restoreAck) ?? 'undefined'}.`]
-      : []),
-    ...(after.error ? [after.error] : []),
-  ];
+  const rollback = rollbackStatus(edit, after, restoreAck === true, timedOut);
   return {
     rollback,
     outcome: rollback === 'compensated' ? 'not_applied' : 'unknown',
-    errors,
+    errors: restoreErrors(restoreError, restoreAck, after, timedOut),
     readBack: {
       mismatch: readBackSummary(edit, mismatch),
       afterRestore: readBackSummary(edit, after),
@@ -662,7 +682,11 @@ async function finishWithRestore(
       {
         mode: 'apply',
         writeOutcome: 'unknown',
-        readBack: { mismatch: readBackSummary(edit, after) },
+        readBack: {
+          mismatch: readBackSummary(edit, after, {
+            observedDiff: diffJson(edit.location.before, after.state, DIFF_CAP),
+          }),
+        },
         errors: [...leadErrors, skipped, `BACKUP: pre-write rules saved at ${backup.path}.`],
       },
       { backup },
@@ -901,7 +925,7 @@ const editDesignRulesTool: ToolDefinition<typeof inputSchema, typeof outputSchem
     'Preview or apply an edit to the focused PCB design rules (rule configuration, net, ' +
     'net-by-net or region rules) as an RFC 7396 merge patch or full replacement. Preview ' +
     'returns a diff. Apply needs confirmWrite, saves a JSON backup first, re-reads the rules ' +
-    'and restores once on mismatch.',
+    'and restores once on mismatch after an acknowledged write.',
   profile: 'full',
   evidence: ['pro-api-types', 'inferred'],
   risk: 'high',
