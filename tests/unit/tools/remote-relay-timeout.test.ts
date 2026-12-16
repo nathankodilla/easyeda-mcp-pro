@@ -142,6 +142,10 @@ describe('Remote Relay typed timeouts through the registered handler', () => {
         grantId: 'grant_1',
       })),
       revokeInvocationGrant: vi.fn(() => true),
+      resolveRoutableSession: (_identity: unknown, _risk: unknown, sessionId?: string) => ({
+        ok: true as const,
+        sessionId: sessionId ?? 'sess_bound',
+      }),
       routeToolRequest: vi.fn(async (request: { input?: Json }) => {
         const path = String(request.input?.path);
         paths.push(path);
@@ -195,6 +199,10 @@ describe('Remote Relay typed timeouts through the registered handler', () => {
           grantId: 'grant_1',
         })),
         revokeInvocationGrant: vi.fn(() => true),
+        resolveRoutableSession: (_identity: unknown, _risk: unknown, sessionId?: string) => ({
+          ok: true as const,
+          sessionId: sessionId ?? 'sess_bound',
+        }),
         routeToolRequest: vi.fn(async (request: { riskLevel: string }) =>
           // Like RemoteGateway.relayedTimeout: only a non-read timeout is outcome-unknown.
           vi.mocked(gateway.routeToolRequest).mock.calls.length === 1

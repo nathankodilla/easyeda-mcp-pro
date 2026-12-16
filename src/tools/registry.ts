@@ -14,7 +14,11 @@ import { SERVER_VERSION } from '../config/version.js';
 import { getGlobalMetricsCollector, type ObservabilityCategory } from '../observability/index.js';
 import { requiredScopeForRisk, type RemoteIdentity } from '../remote/scope.js';
 import { type RemoteRiskLevel } from '../remote/protocol.js';
-import { type RemoteGatewayToolResult } from '../remote/gateway.js';
+import {
+  type RemoteGateway,
+  type RemoteGatewaySessionResolution,
+  type RemoteGatewayToolResult,
+} from '../remote/gateway.js';
 import { remoteCommandGroupScope, runInCommandGroupScope } from './pcb-command-group.js';
 import {
   DOCUMENT_SWITCH_RESULT,
@@ -27,7 +31,11 @@ import {
   targetDocumentUuidOf,
   withoutTargetControls,
 } from './document-targeting.js';
-import { documentDomainForTool, focusLockModeFor } from './document-scope.js';
+import {
+  READ_ACROSS_DOCUMENTS_TOOL,
+  documentDomainForTool,
+  focusLockModeFor,
+} from './document-scope.js';
 import { isDocumentFocusBusyError, withDocumentFocusLock } from './document-focus-lock.js';
 import { isPcbWriterRefusedError } from './pcb-writer-admission.js';
 
@@ -550,6 +558,131 @@ function remoteResultOrThrow<TResult>(
   return result.result as TResult;
 }
 
+/** Refusals of a targeting request made before any switch: writeOutcome not_attempted. */
+export type TargetingPolicyReason = 'relay_document_bound' | 'persistent_focus_requires_activation';
+
+export class TargetingPolicyError extends Error {
+  readonly code = 'TARGET_DOCUMENT_SWITCH_FAILED';
+  readonly writeOutcome = 'not_attempted';
+
+  constructor(
+    readonly reason: TargetingPolicyReason,
+    message: string,
+  ) {
+    super(`TARGET_DOCUMENT_SWITCH_FAILED (${reason}): ${message} The tool was not run.`);
+    this.name = 'TargetingPolicyError';
+  }
+}
+
+function isTargetedDocumentCall(tool: ToolDefinition, parsed: unknown): boolean {
+  return targetDocumentUuidOf(parsed) !== undefined && documentDomainForTool(tool) !== undefined;
+}
+
+/**
+ * A targeted read leaves focus on the target only with restoreFocus:false. That is the same
+ * persistent focus change as easyeda_document_activate (a local-state write), so it is
+ * refused for tools authorized below that tier (remote 'read' or 'export') instead of letting
+ * their authorization cover it; such callers activate the document explicitly. Write tools
+ * already hold remote 'write'/'destructive' authorization, whose approval binds this exact
+ * input (restoreFocus included).
+ */
+function assertRestoreFocusAuthorized(tool: ToolDefinition, parsed: unknown): void {
+  if (!isTargetedDocumentCall(tool, parsed) || rawRecord(parsed).restoreFocus !== false) return;
+  const risk = remoteRiskForTool(tool);
+  if (risk === 'write' || risk === 'destructive') return;
+  throw new TargetingPolicyError(
+    'persistent_focus_requires_activation',
+    `restoreFocus:false would leave the editor on another document, which needs the same authorization as easyeda_document_activate; "${tool.name}" is only ${risk}-authorized. Omit restoreFocus (the previous tab is restored) or call easyeda_document_activate first.`,
+  );
+}
+
+/** Documents a call would focus: target UUIDs, 'all' for a scope-wide sweep, or none. */
+function documentsFocusedBy(tool: ToolDefinition, parsed: unknown): string[] | 'all' | undefined {
+  if (tool.name === READ_ACROSS_DOCUMENTS_TOOL) {
+    const input = rawRecord(parsed);
+    if (input.scope !== undefined) return 'all';
+    return Array.isArray(input.documents)
+      ? input.documents.filter((doc): doc is string => typeof doc === 'string')
+      : 'all';
+  }
+  const target = targetDocumentUuidOf(parsed);
+  return target !== undefined && documentDomainForTool(tool) !== undefined ? [target] : undefined;
+}
+
+/**
+ * The relay stamps every RPC with the session's advertised document and the extension
+ * refuses it once focus differs (PROJECT_INACTIVE), so a switch to another document would
+ * strand the call and its restoration. Until the relay supports an authorized, project-bound
+ * document transition, refuse such targeting before anything is switched. Targeting the
+ * advertised (focused) document stays allowed.
+ */
+function assertRelayTargetAllowed(
+  tool: ToolDefinition,
+  parsed: unknown,
+  resolution: RemoteGatewaySessionResolution,
+): void {
+  const documents = documentsFocusedBy(tool, parsed);
+  if (documents === undefined) return;
+  if (!resolution.ok) throw new RemoteRelayRouteError(resolution);
+  const advertised = resolution.activeProject?.documentId;
+  if (documents !== 'all' && advertised !== undefined && documents.every((d) => d === advertised)) {
+    return;
+  }
+  throw new TargetingPolicyError(
+    'relay_document_bound',
+    `Remote Relay calls are bound to the document the EasyEDA session advertises (${advertised ?? 'none'}); switching to another document is not supported over the relay yet. Activate the document in EasyEDA (or select it in Cloud) and call without targetDocumentUuid.`,
+  );
+}
+
+interface RemoteSessionBinding {
+  sessionId?: string;
+  grantId?: string;
+  /** Resolution failure of a read: every RPC of this call fails with it (none is routed). */
+  unresolved?: RemoteGatewayFailure;
+}
+
+/**
+ * Bind the invocation to one relay session before the focus lock is taken. Reads resolve it
+ * without side effects; non-reads are authorized for that same session. Every RPC of the
+ * call (catalog, inner reads, restoration) then routes to this session only.
+ */
+async function bindRemoteSession(
+  gateway: RemoteGateway,
+  input: {
+    tool: ToolDefinition;
+    parsed: unknown;
+    identity: RemoteIdentity | undefined;
+    sessionId: string | undefined;
+    approvalId: string | undefined;
+    riskLevel: RemoteRiskLevel;
+  },
+): Promise<RemoteSessionBinding> {
+  const { tool, parsed, identity, riskLevel } = input;
+  const resolution = gateway.resolveRoutableSession(identity, riskLevel, input.sessionId);
+  assertRelayTargetAllowed(tool, parsed, resolution);
+  const sessionId = resolution.ok ? resolution.sessionId : input.sessionId;
+  if (riskLevel === 'read') {
+    return resolution.ok ? { sessionId } : { sessionId, unresolved: resolution };
+  }
+  const authorization = await gateway.authorizeToolInvocation({
+    identity,
+    sessionId,
+    toolName: tool.name,
+    riskLevel,
+    input: parsed,
+    approvalId: input.approvalId,
+    sessionApprovalEligible: projectSessionConsentEligible(tool),
+  });
+  if (!authorization.ok) throw new RemoteRelayRouteError(authorization);
+  return { sessionId: authorization.sessionId, grantId: authorization.grantId };
+}
+
+function relaySessionIdFor(context: ToolContext, controls: Record<string, unknown>) {
+  if (typeof controls.remoteSessionId === 'string') return controls.remoteSessionId;
+  const configured = context.config.MCP_REMOTE_SESSION_ID;
+  return typeof configured === 'string' && configured !== '' ? configured : undefined;
+}
+
 async function contextForRemoteRelay(
   context: ToolContext,
   tool: ToolDefinition,
@@ -564,35 +697,21 @@ async function contextForRemoteRelay(
   }
 
   const controls = rawRecord(raw);
-  const configuredSessionId =
-    typeof context.config.MCP_REMOTE_SESSION_ID === 'string'
-      ? context.config.MCP_REMOTE_SESSION_ID
-      : '';
-  let sessionId =
-    typeof controls.remoteSessionId === 'string'
-      ? controls.remoteSessionId
-      : configuredSessionId || undefined;
-  const approvalId =
-    typeof controls.remoteApprovalId === 'string' ? controls.remoteApprovalId : undefined;
   const identity = remoteIdentityFromExtra(extra);
   const riskLevel = remoteRiskForTool(tool);
-  let grantId: string | undefined;
+  const { sessionId, grantId, unresolved } = await bindRemoteSession(gateway, {
+    tool,
+    parsed,
+    identity,
+    sessionId: relaySessionIdFor(context, controls),
+    approvalId:
+      typeof controls.remoteApprovalId === 'string' ? controls.remoteApprovalId : undefined,
+    riskLevel,
+  });
   let terminalRelayFailure: RemoteRelayRouteError | undefined;
-
-  if (riskLevel !== 'read') {
-    const authorization = await gateway.authorizeToolInvocation({
-      identity,
-      sessionId,
-      toolName: tool.name,
-      riskLevel,
-      input: parsed,
-      approvalId,
-      sessionApprovalEligible: projectSessionConsentEligible(tool),
-    });
-    if (!authorization.ok) throw new RemoteRelayRouteError(authorization);
-    sessionId = authorization.sessionId;
-    grantId = authorization.grantId;
-  }
+  const recordTerminal = (error: RemoteRelayRouteError) => {
+    terminalRelayFailure ??= error;
+  };
 
   return {
     context: {
@@ -603,9 +722,8 @@ async function contextForRemoteRelay(
           // Ordinary tools still dispatch through the relay so its precise
           // SESSION_UNPAIRED/PROJECT_INACTIVE errors survive. Diagnostics must
           // not claim the editor is connected just because MCP OAuth succeeded.
-          return tool.group === 'diagnostics'
-            ? gateway.hasRoutableSession(identity, sessionId)
-            : true;
+          if (tool.group !== 'diagnostics') return true;
+          return unresolved === undefined && gateway.hasRoutableSession(identity, sessionId);
         },
         call: async <TParams, TResult>(
           method: string,
@@ -613,6 +731,7 @@ async function contextForRemoteRelay(
           opts?: { timeoutMs?: number; traceparent?: string },
         ): Promise<TResult> => {
           if (terminalRelayFailure) throw terminalRelayFailure;
+          if (unresolved) return remoteResultOrThrow<TResult>(unresolved, recordTerminal);
           const result = await gateway.routeToolRequest({
             identity,
             sessionId,
@@ -622,16 +741,15 @@ async function contextForRemoteRelay(
             grantId,
             deadlineMs: opts?.timeoutMs,
           });
-          return remoteResultOrThrow<TResult>(result, (error) => {
-            terminalRelayFailure ??= error;
-          });
+          return remoteResultOrThrow<TResult>(result, recordTerminal);
         },
       },
     },
     release: grantId ? () => void gateway.revokeInvocationGrant(grantId) : undefined,
     getTerminalRelayFailure: () => terminalRelayFailure,
-    // Requests route to this resolved relay session, so command-group state is scoped to it.
-    commandGroupScope: remoteCommandGroupScope(sessionId),
+    // Every request routes to this bound relay session, so command-group and focus-lock
+    // state are scoped to it (an unresolved read routes nowhere).
+    commandGroupScope: remoteCommandGroupScope(unresolved ? undefined : sessionId),
   };
 }
 
@@ -700,7 +818,7 @@ function assertNoTerminalRelayFailure(prepared: PreparedToolContext): void {
 
 /** Targeted calls switch focus (caller holds the exclusive lock); others run guarded in place. */
 function runToolHandler(context: ToolContext, tool: ToolDefinition, parsed: unknown) {
-  if (targetDocumentUuidOf(parsed) !== undefined && documentDomainForTool(tool) !== undefined) {
+  if (isTargetedDocumentCall(tool, parsed)) {
     return executeTargeted(context, tool, parsed, {
       restoreFocus: rawRecord(parsed).restoreFocus !== false,
     });
@@ -718,13 +836,14 @@ async function executeToolWithMetrics(
   const startedAt = Date.now();
   let prepared: PreparedToolContext | undefined;
   try {
+    assertRestoreFocusAuthorized(tool, parsed);
     prepared = await contextForRemoteRelay(context, tool, raw, extra, parsed);
     const ready = prepared;
     const run = () =>
       runInCommandGroupScope(ready.commandGroupScope, () =>
         runToolHandler(ready.context, tool, parsed),
       );
-    const lockMode = focusLockModeFor(tool, targetDocumentUuidOf(parsed) !== undefined);
+    const lockMode = focusLockModeFor(tool, targetDocumentUuidOf(parsed) !== undefined, parsed);
     const resultWithTarget = lockMode
       ? await withDocumentFocusLock(ready.commandGroupScope ?? 'local', lockMode, run)
       : await run();
@@ -800,6 +919,18 @@ function hostedOAuthMetadataUrl(context: ToolContext): string | undefined {
 
 /** Target switch and focus-lock refusals: nothing was attempted. */
 function documentFocusFailureResponse(tool: ToolDefinition, err: unknown) {
+  if (err instanceof TargetingPolicyError) {
+    return structuredErrorResponse({
+      errorCode: ErrorCodes.TARGET_DOCUMENT_SWITCH_FAILED,
+      message: err.message,
+      details: {
+        toolName: tool.name,
+        code: err.code,
+        reason: err.reason,
+        writeOutcome: err.writeOutcome,
+      },
+    });
+  }
   if (isDocumentFocusBusyError(err)) {
     return structuredErrorResponse({
       errorCode: ErrorCodes.DOCUMENT_FOCUS_BUSY,

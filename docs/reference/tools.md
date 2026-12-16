@@ -1284,6 +1284,8 @@ Returns a JSON object matching the schema:
 | `width`                     | `number (optional)`                                                                                                                                                                                                                                             | No       | pcb_png / schematic_png only: image width in pixels (native default).                                                                                                                                                  |
 | `height`                    | `number (optional)`                                                                                                                                                                                                                                             | No       | pcb_png / schematic_png only: image height in pixels (native default).                                                                                                                                                 |
 | `shellFormat`               | `'step'` \| `'stl'` \| `'obj' (optional)`                                                                                                                                                                                                                       | No       | shell_3d only: 3D shell file type (default step).                                                                                                                                                                      |
+| `targetDocumentUuid`        | `string (optional)`                                                                                                                                                                                                                                             | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated.                                                                 |
+| `restoreFocus`              | `boolean (optional)`                                                                                                                                                                                                                                            | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                                                                                             |
 
 ### Output Format
 
@@ -1303,6 +1305,8 @@ Returns a JSON object matching the schema:
   exported: boolean;
   not_available: boolean(optional);
   error: string(optional);
+  targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -1415,6 +1419,8 @@ Returns a JSON object matching the schema:
 | `expectedSchematicPageUuid` | `string (optional)`                   | No       | Expected focused schematic page UUID. The export is refused, and no file is written or returned, unless the EasyEDA extension verifies that this document of projectId was focused before and after the native export. |
 | `format`                    | `'pads'` \| `'allegro'` \| `'altium'` | Yes      |                                                                                                                                                                                                                        |
 | `filePath`                  | `string (optional)`                   | No       |                                                                                                                                                                                                                        |
+| `targetDocumentUuid`        | `string (optional)`                   | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated.                                                                 |
+| `restoreFocus`              | `boolean (optional)`                  | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                                                                                             |
 
 ### Output Format
 
@@ -1430,6 +1436,8 @@ Returns a JSON object matching the schema:
   exported: boolean;
   not_available: boolean(optional);
   error: string(optional);
+  targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 
@@ -1443,13 +1451,15 @@ Returns a JSON object matching the schema:
 
 ### Input Parameters
 
-| Parameter         | Type                | Required | Description                                                                                                                                                                                                          |
-| ----------------- | ------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `projectId`       | `string`            | Yes      |                                                                                                                                                                                                                      |
-| `expectedPcbUuid` | `string (optional)` | No       | Expected focused PCB document UUID. The export is refused, and no file is written or returned, unless the EasyEDA extension verifies that this document of projectId was focused before and after the native export. |
-| `filePath`        | `string (optional)` | No       |                                                                                                                                                                                                                      |
-| `platedHoles`     | `boolean`           | Yes      |                                                                                                                                                                                                                      |
-| `nonPlatedHoles`  | `boolean`           | Yes      |                                                                                                                                                                                                                      |
+| Parameter            | Type                 | Required | Description                                                                                                                                                                                                          |
+| -------------------- | -------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `projectId`          | `string`             | Yes      |                                                                                                                                                                                                                      |
+| `expectedPcbUuid`    | `string (optional)`  | No       | Expected focused PCB document UUID. The export is refused, and no file is written or returned, unless the EasyEDA extension verifies that this document of projectId was focused before and after the native export. |
+| `filePath`           | `string (optional)`  | No       |                                                                                                                                                                                                                      |
+| `platedHoles`        | `boolean`            | Yes      |                                                                                                                                                                                                                      |
+| `nonPlatedHoles`     | `boolean`            | Yes      |                                                                                                                                                                                                                      |
+| `targetDocumentUuid` | `string (optional)`  | No       | Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated.                                                               |
+| `restoreFocus`       | `boolean (optional)` | No       | With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).                                                                                                                           |
 
 ### Output Format
 
@@ -1464,6 +1474,8 @@ Returns a JSON object matching the schema:
   exported: boolean;
   not_available: boolean(optional);
   error: string(optional);
+  targetDocument: object(optional);
+  documentSwitch: object(optional);
 }
 ```
 

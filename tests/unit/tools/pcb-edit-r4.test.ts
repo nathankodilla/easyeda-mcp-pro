@@ -308,6 +308,10 @@ describe('PCB edit review R4 fixes', () => {
         })),
         revokeInvocationGrant: vi.fn(() => true),
         hasRoutableSession: vi.fn(() => true),
+        resolveRoutableSession: (_identity: unknown, _risk: unknown, sessionId?: string) => ({
+          ok: true as const,
+          sessionId,
+        }),
         routeToolRequest: vi.fn(
           async (req: { sessionId: string; toolName: string; input: Json }) => ({
             ok: true,

@@ -22,7 +22,11 @@ import {
   sha256Hex,
   writeArtifactFile,
 } from './bridge-file-transfer.js';
-import { ALLOWED_API_PATH_PATTERN, isAllowedApiPath } from '../bridge/api-path-policy.js';
+import {
+  ALLOWED_API_PATH_PATTERN,
+  isAllowedApiPath,
+  normalizeApiClassName,
+} from '../bridge/api-path-policy.js';
 
 const apiCallInputSchema = z.object({
   // Defence in depth: the same DMT_/SCH_/PCB_/LIB_ Class.method policy both bridges enforce.
@@ -493,14 +497,25 @@ function saveApiFileResult(ctx: ToolContext, result: unknown, target: string): S
 
 const COMMAND_GROUP_PATH = /^PCB_Document\.(begin|commit|rollback|undoLast|redoLast)CommandGroup$/;
 
+/**
+ * The canonical spelling of an allowed native path: the extension resolves `pcb_X.m` and
+ * `PCB_X.m` to the same native class (withClassNameVariants), so every authorization,
+ * command-group denial and PCB admission decision must look at one spelling.
+ */
+function canonicalApiPath(path: string): string {
+  const dot = path.indexOf('.');
+  if (dot < 0) return path;
+  return `${normalizeApiClassName(path.slice(0, dot))}${path.slice(dot)}`;
+}
+
 /** A PCB_ method that may mutate the PCB: it runs under the shared PCB writer admission. */
 function isPcbNativeWritePath(path: unknown): boolean {
+  if (typeof path !== 'string' || !isAllowedApiPath(path)) return false;
+  const canonical = canonicalApiPath(path);
   return (
-    typeof path === 'string' &&
-    isAllowedApiPath(path) &&
-    !COMMAND_GROUP_PATH.test(path) &&
-    path.startsWith('PCB_') &&
-    isPcbWriteRequest('api.call', { path })
+    !COMMAND_GROUP_PATH.test(canonical) &&
+    canonical.startsWith('PCB_') &&
+    isPcbWriteRequest('api.call', { path: canonical })
   );
 }
 
@@ -512,7 +527,7 @@ function commandGroupPathRefusal(
   params: unknown,
 ): { ok: false; path: string; error: string } | null {
   const path = (params as { path?: unknown } | null)?.path;
-  if (typeof path !== 'string' || !COMMAND_GROUP_PATH.test(path)) return null;
+  if (typeof path !== 'string' || !COMMAND_GROUP_PATH.test(canonicalApiPath(path))) return null;
   return {
     ok: false,
     path,
@@ -523,8 +538,10 @@ function commandGroupPathRefusal(
 async function handleApiCall(ctx: ToolContext, params: unknown) {
   const refused = disallowedPathRefusal(params) ?? commandGroupPathRefusal(params);
   if (refused) return refused;
-  const { path, args, confirmWrite, maxDepth, includeMethods, saveFileResultAs } =
-    apiCallInputSchema.parse(params);
+  const parsed = apiCallInputSchema.parse(params);
+  const { args, confirmWrite, maxDepth, includeMethods, saveFileResultAs } = parsed;
+  // Dispatch the canonical spelling so bridge-side guards see the same class as this policy.
+  const path = canonicalApiPath(parsed.path);
   if (requiresWriteConfirmation(path) && !confirmWrite) {
     return {
       ok: false,
