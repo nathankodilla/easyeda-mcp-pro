@@ -50,6 +50,8 @@ interface WorldOptions {
   netOverride?: string;
   effectivePriority?: number;
   latch?: CopperWriteLatch;
+  /** Production-like reader (dispatcher safeGetState swallows getter failures). */
+  readState?: (obj: unknown, key: string) => unknown;
 }
 
 function makeWorld(options: WorldOptions = {}) {
@@ -188,7 +190,7 @@ function makeWorld(options: WorldOptions = {}) {
     callFirst: vi.fn(),
     readFirstPath: (<T>(paths: readonly string[]) => classes[paths[0]!] as T) as never,
     createBridgeError: bridgeError,
-    readState,
+    readState: options.readState ?? readState,
     extractPrimitiveId: (value) => (readState(value, 'PrimitiveId') as string | undefined) ?? '',
     requireActivePcbContext: vi.fn(async () => undefined),
     isRecord: (v): v is Record<string, unknown> =>
@@ -203,6 +205,9 @@ function makeWorld(options: WorldOptions = {}) {
     instanceRebuild,
     classes,
     getPoured: () => poured,
+    setPoured: (next: unknown[]) => {
+      poured = next as typeof poured;
+    },
   };
 }
 
@@ -1175,7 +1180,7 @@ describe('returned Poured evidence and the reconciliation latch (review r5 #12)'
       pouredFake('f-old', 'p-old', 2),
     ]);
     const result = await rebuildOld(world);
-    expect(result.results[0]).toMatchObject({ reason: 'post-state-mismatch' });
+    expect(result.results[0]).toMatchObject({ reason: 'wrong-layer' });
   });
 
   it('an omitted target keeps the latch held', async () => {
@@ -1376,5 +1381,268 @@ describe('pour inventories and read-back identity (review r5 pattern sweep)', ()
     const result = (await world.operations.addPour(PARAMS)) as PourResult;
     expect(result.outcome).toBe('unknown');
     expect(world.pour.delete).not.toHaveBeenCalled();
+  });
+});
+
+describe('copper evidence identity (review r6 #12-#14)', () => {
+  const timeout = () => Object.assign(new Error('native call timed out'), { code: 'TIMEOUT' });
+  const mocked = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
+  const pouredGetAll = (world: ReturnType<typeof makeWorld>) =>
+    (world.classes.PCB_PrimitivePoured as { getAll: ReturnType<typeof vi.fn> }).getAll;
+  // Like the dispatcher safeGetState: a throwing getter reads as a missing value.
+  const swallowing = (obj: unknown, key: string): unknown => {
+    try {
+      return readState(obj, key);
+    } catch {
+      return undefined;
+    }
+  };
+  const rebuildOld = async (world: ReturnType<typeof makeWorld>) =>
+    (await world.operations.rebuildPours({ strategy: 'ids', pourIds: ['p-old'] })) as PourResult;
+  const rebuildLayer = async (world: ReturnType<typeof makeWorld>, layer: number) =>
+    (await world.operations.rebuildPours({ strategy: 'layer', layer })) as PourResult;
+
+  describe('#12 grading uses the target layer and complete per-owner record sets', () => {
+    it('a layer-1 rebuild whose filled copper reads back on layer 2 is never rebuilt', async () => {
+      const latch = createCopperWriteLatch();
+      const world = makeWorld({ latch, rebuildByLayer: true, fill: 'never' });
+      mocked(world.pour.rebuildCopperRegionsByLayer).mockImplementationOnce(async () => {
+        const moved = pouredFake('f-old', 'p-old', 2, 2);
+        world.setPoured([moved]);
+        return [moved];
+      });
+      const result = await rebuildLayer(world, 1);
+      expect(result.results[0]).toMatchObject({
+        pourId: 'p-old',
+        status: 'unverified',
+        reason: 'wrong-layer',
+      });
+      expect(result.allTargetsVerified).toBe(false);
+      expect(latch.requiresReconciliation).toBe(true);
+    });
+
+    it('addPour: new copper attributed on another layer is not created_filled', async () => {
+      const world = makeWorld();
+      mocked(world.pour.rebuildCopperRegions).mockImplementationOnce(async () => {
+        const wrong = pouredFake('f-p-new1', 'p-new1', 2);
+        world.setPoured([...world.getPoured(), wrong]);
+        return [wrong];
+      });
+      const result = (await world.operations.addPour(PARAMS)) as PourResult;
+      expect(result.outcome).not.toBe('created_filled');
+      expect(result.rebuild[0]).toMatchObject({ matched: false, evidence: 'wrong-layer' });
+    });
+
+    it('copper that moved layers with the same id and geometry is a change', async () => {
+      const world = makeWorld();
+      mocked(world.pour.rebuildCopperRegions).mockImplementationOnce(async () => {
+        world.setPoured([pouredFake('f-old', 'p-old', 2)]);
+        throw new Error('rebuild failed');
+      });
+      const result = await rebuildOld(world);
+      expect(result).toMatchObject({ nativeStatus: 'error', complete: true, copperChanged: true });
+      expect(result.results[0]).toMatchObject({ changed: true });
+    });
+
+    it('a stale proper subset of the old copper is not unchanged and keeps the latch', async () => {
+      const latch = createCopperWriteLatch();
+      const world = makeWorld({ latch, fill: 'never' });
+      world.setPoured([pouredFake('f-old', 'p-old', 1), pouredFake('f-old2', 'p-old', 1)]);
+      mocked(world.pour.rebuildCopperRegions).mockImplementationOnce(async () => {
+        const kept = pouredFake('f-old', 'p-old', 1);
+        world.setPoured([kept]);
+        return [kept];
+      });
+      const result = await rebuildOld(world);
+      expect(result.results[0]).toMatchObject({
+        status: 'unverified',
+        reason: 'stale-subset',
+        changed: true,
+      });
+      expect(result.unchangedPourIds).toEqual([]);
+      expect(result.allTargetsSettled).toBe(false);
+      expect(latch.requiresReconciliation).toBe(true);
+    });
+  });
+
+  describe('#13 unreadable ownership never proves plane copper or an unfilled pour', () => {
+    const throwingOwner = (id: string, layer: number) => ({
+      ...pouredFake(id, undefined, layer),
+      getState_PourPrimitiveId: () => {
+        throw new Error('getter unavailable');
+      },
+    });
+
+    it('allowUnfilled: new top copper with a failed owner getter is unknown', async () => {
+      const latch = createCopperWriteLatch();
+      const world = makeWorld({ latch, readState: swallowing });
+      mocked(world.pour.rebuildCopperRegions).mockImplementationOnce(async () => {
+        world.setPoured([...world.getPoured(), throwingOwner('f-p-new1', 1)]);
+        return [];
+      });
+      const result = (await world.operations.addPour({
+        ...PARAMS,
+        allowUnfilled: true,
+      })) as PourResult;
+      expect(result.outcome).toBe('unknown');
+      expect(result.rebuild[0]).toMatchObject({ readBack: 'unreadable' });
+      expect(result.collateralPourIds).not.toContain('plane:f-p-new1');
+      expect(latch.requiresReconciliation).toBe(true);
+    });
+
+    it('ownerless or ERROR: owned surface copper makes the inventory unreadable', async () => {
+      for (const record of [
+        pouredFake('f-x', undefined, 1),
+        { ...pouredFake('f-x', undefined, 2), getState_PourPrimitiveId: () => null },
+        { ...pouredFake('f-x', undefined, 1), getState_PourPrimitiveId: () => 'ERROR: boom' },
+        throwingOwner('f-x', 1),
+      ]) {
+        const world = makeWorld({ readState: swallowing });
+        world.setPoured([...world.getPoured(), record]);
+        await expect(rebuildOld(world)).rejects.toMatchObject({ code: 'INVENTORY_UNREADABLE' });
+        expect(world.pour.rebuildCopperRegions).not.toHaveBeenCalled();
+      }
+    });
+
+    it('ownerless inner-layer plane copper stays readable', async () => {
+      const world = makeWorld({ readState: swallowing });
+      world.setPoured([...world.getPoured(), pouredFake('f-plane', undefined, 15)]);
+      const result = await rebuildOld(world);
+      expect(result).toMatchObject({ complete: true, allTargetsVerified: true });
+    });
+
+    it('a timed-out Poured getter in the post-state read stays typed', async () => {
+      const latch = createCopperWriteLatch();
+      const world = makeWorld({ latch, fill: 'never' });
+      mocked(world.pour.rebuildCopperRegions).mockImplementationOnce(async () => {
+        world.setPoured([
+          {
+            ...pouredFake('f-old', 'p-old', 1),
+            getState_PourFills: () => {
+              throw timeout();
+            },
+          },
+        ]);
+        return [];
+      });
+      const result = await rebuildOld(world);
+      expect(result).toMatchObject({ complete: false, timedOut: true, readBackTimedOut: true });
+      expect(latch.requiresReconciliation).toBe(true);
+    });
+
+    it('a timed-out geometry read of the return stops every further native read', async () => {
+      const world = makeWorld();
+      const rebuild = mocked(world.pour.rebuildCopperRegions);
+      const original = rebuild.getMockImplementation()!;
+      rebuild.mockImplementationOnce(async (ids: string[]) => {
+        await original(ids);
+        return [
+          {
+            ...pouredFake('f-p-new1', 'p-new1', 1),
+            getState_PourFills: () => [
+              {
+                id: 'x',
+                lineWidth: 0,
+                fill: true,
+                path: {
+                  getSource: () => {
+                    throw timeout();
+                  },
+                },
+              },
+            ],
+          },
+        ];
+      });
+      const result = (await world.operations.addPour(PARAMS)) as PourResult;
+      expect(result.outcome).toBe('unknown');
+      expect(result.timedOutStages).toContain('readback');
+      expect(result.rebuild[0]).toMatchObject({ readBack: 'timeout', timedOut: true });
+      // Baseline read only: no post-state read after the timed-out return read.
+      expect(pouredGetAll(world).mock.calls).toHaveLength(1);
+      expect(world.pour.delete).not.toHaveBeenCalled();
+    });
+
+    it('a timed-out getter in a class rebuild return skips the post-state read', async () => {
+      const latch = createCopperWriteLatch();
+      const world = makeWorld({ latch, fill: 'never' });
+      mocked(world.pour.rebuildCopperRegions).mockResolvedValueOnce([
+        {
+          ...pouredFake('f-old', 'p-old', 1),
+          getState_Layer: () => {
+            throw timeout();
+          },
+        },
+      ]);
+      const result = await rebuildOld(world);
+      expect(result).toMatchObject({ complete: false, timedOut: true, readBackTimedOut: true });
+      expect(pouredGetAll(world).mock.calls).toHaveLength(1);
+      expect(latch.requiresReconciliation).toBe(true);
+    });
+  });
+
+  it('a timed-out beginCommandGroup refusal stays typed', async () => {
+    const world = makeWorld();
+    mocked(world.document.beginCommandGroup).mockRejectedValueOnce(timeout());
+    await expect(world.operations.addPour(PARAMS)).rejects.toMatchObject({
+      code: 'COMMAND_GROUP_STATE_UNKNOWN',
+      data: { timedOut: true },
+    });
+    expect(world.pour.create).not.toHaveBeenCalled();
+  });
+
+  describe('#14 an empty layer is a documented no-op, never a latched write', () => {
+    it('an empty surface layer returns no-targets without a native call or latch', async () => {
+      const latch = createCopperWriteLatch();
+      const world = makeWorld({ latch, rebuildByLayer: true });
+      const result = await rebuildLayer(world, 2);
+      expect(result).toMatchObject({
+        noOp: true,
+        reason: 'no-targets',
+        nativeStatus: 'not-called',
+        complete: true,
+        copperChanged: false,
+        results: [],
+      });
+      expect(world.pour.rebuildCopperRegionsByLayer).not.toHaveBeenCalled();
+      expect(latch.requiresReconciliation).toBe(false);
+      const next = (await world.operations.addPour(PARAMS)) as PourResult;
+      expect(next.outcome).toBe('created_filled');
+    });
+
+    it('a surface layer with copper but no pours is rebuilt, then reconciled as a no-op', async () => {
+      const latch = createCopperWriteLatch();
+      const world = makeWorld({ latch, rebuildByLayer: true, fill: 'never' });
+      world.setPoured([...world.getPoured(), pouredFake('f-orphan', 'p-gone', 2)]);
+      const result = await rebuildLayer(world, 2);
+      expect(world.pour.rebuildCopperRegionsByLayer).toHaveBeenCalledWith(2);
+      expect(result).toMatchObject({ noOp: true, nativeStatus: 'ok', copperChanged: false });
+      expect(latch.requiresReconciliation).toBe(false);
+    });
+
+    it('an inner layer with only plane copper is rebuilt and stays latched', async () => {
+      const latch = createCopperWriteLatch();
+      const world = makeWorld({ latch, rebuildByLayer: true });
+      world.setPoured([...world.getPoured(), pouredFake('f-plane', undefined, 15)]);
+      mocked(world.pour.rebuildCopperRegionsByLayer).mockImplementationOnce(async () => {
+        const plane = pouredFake('f-plane2', undefined, 15, 2);
+        world.setPoured([pouredFake('f-old', 'p-old', 1), plane]);
+        return [plane];
+      });
+      const result = await rebuildLayer(world, 15);
+      expect(world.pour.rebuildCopperRegionsByLayer).toHaveBeenCalledWith(15);
+      expect(result.noOp).toBeUndefined();
+      expect(result.copperChanged).toBe(true);
+      expect(latch.requiresReconciliation).toBe(true);
+    });
+
+    it('an empty inner layer still calls native; [] with unchanged copper is a no-op', async () => {
+      const latch = createCopperWriteLatch();
+      const world = makeWorld({ latch, rebuildByLayer: true, fill: 'never' });
+      const result = await rebuildLayer(world, 15);
+      expect(world.pour.rebuildCopperRegionsByLayer).toHaveBeenCalledWith(15);
+      expect(result).toMatchObject({ noOp: true, reason: 'no-targets', nativeStatus: 'ok' });
+      expect(latch.requiresReconciliation).toBe(false);
+    });
   });
 });

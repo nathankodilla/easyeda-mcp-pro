@@ -1472,5 +1472,70 @@ describe('PCB pour and image tools', () => {
         expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
       });
     });
+
+    describe('empty-layer no-op (review r6 #14)', () => {
+      const noOp = {
+        strategy: 'layer',
+        noOp: true,
+        reason: 'no-targets',
+        complete: true,
+        copperChanged: false,
+        nativeStatus: 'not-called',
+        nativeReturnedCount: null,
+        results: [],
+        collateralPourIds: [],
+        unverifiedPourIds: [],
+        unchangedPourIds: [],
+        allTargetsVerified: false,
+        allTargetsSettled: false,
+      };
+
+      it('maps zero targets on a readable layer to not_applied no-targets, no marker', async () => {
+        for (const reply of [
+          noOp,
+          { ...noOp, nativeStatus: 'ok', nativeReturnedCount: 0, returnedPourIds: [] },
+        ]) {
+          resetPcbCommandGroupsForTests();
+          bridge(() => reply);
+          const out = await handlePcbRebuildPours(context, { strategy: 'layer', layer: 2 });
+          expect(out).toMatchObject({
+            success: true,
+            writeOutcome: 'not_applied',
+            verified: false,
+            readBack: { reason: 'no-targets' },
+            results: [],
+            errors: [],
+          });
+          expect(getOpenGroup('pcb-1')).toBeUndefined();
+        }
+      });
+
+      it('never maps disagreeing no-op evidence to a successful no-op', async () => {
+        for (const reply of [
+          { ...noOp, copperChanged: true },
+          { ...noOp, complete: false },
+          { ...noOp, results: [{ pourId: 'p1', status: 'rebuilt' }] },
+          { ...noOp, collateralPourIds: ['plane:f1'] },
+          { ...noOp, nativeStatus: 'ok', nativeReturnedCount: 1 },
+          { ...noOp, nativeStatus: 'ok', nativeReturnedCount: 0, readBackTimedOut: true },
+          { ...noOp, reason: 'other' },
+          { ...noOp, noOp: undefined, nativeStatus: 'ok', nativeReturnedCount: 0 },
+        ]) {
+          resetPcbCommandGroupsForTests();
+          bridge(() => reply);
+          const out = await handlePcbRebuildPours(context, { strategy: 'layer', layer: 2 });
+          expect(out.writeOutcome).not.toBe('applied');
+          expect(out.success).toBe(false);
+          expect(out.readBack).toBeUndefined();
+        }
+      });
+
+      it('never treats a no-op claim on an ids rebuild as a no-op', async () => {
+        bridge(() => ({ ...noOp, strategy: 'ids' }));
+        const out = await handlePcbRebuildPours(context, { strategy: 'ids', pourIds: ['p1'] });
+        expect(out.success).toBe(false);
+        expect(out.readBack).toBeUndefined();
+      });
+    });
   });
 });

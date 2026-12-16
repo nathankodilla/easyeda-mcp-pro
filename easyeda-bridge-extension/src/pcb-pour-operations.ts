@@ -2,11 +2,14 @@ import type { ApiRuntime, BridgeErrorFactory } from './api-runtime.js';
 import { createCopperWriteLatch, type CopperWriteLatch } from './copper-write-latch.js';
 import {
   TIMED_OUT,
+  UNREADABLE,
   attributeFill,
   changedSources,
   gradeReturnedFill,
+  isInnerCopperLayer,
   layerSignature,
   readPouredRecords,
+  readPrimitiveState,
   returnedPouredByPour,
   type PourAttribution,
   type PouredRecord,
@@ -122,6 +125,8 @@ interface NativeRebuild {
   returnedCount: number | null;
   /** Returned IPCB_PrimitivePoured records grouped by pour; undefined when unreadable. */
   returned?: Map<string, PouredRecord[]>;
+  /** A getter or geometry read of the native return timed out: no further native read. */
+  returnTimedOut?: true;
   error?: string;
 }
 
@@ -257,19 +262,19 @@ type UnverifiedReason =
   | 'returned-unreadable'
   | 'omitted'
   | 'returned-unfilled'
+  | 'wrong-layer'
   | 'post-state-mismatch'
-  | 'unchanged-copper';
+  | 'unchanged-copper'
+  | 'stale-subset';
 
 const GRADE_REASON: Record<Exclude<ReturnedFillGrade, 'matched'>, UnverifiedReason> = {
   missing: 'omitted',
   unfilled: 'returned-unfilled',
+  'wrong-layer': 'wrong-layer',
   'post-state-mismatch': 'post-state-mismatch',
   'unchanged-copper': 'unchanged-copper',
+  'stale-subset': 'stale-subset',
 };
-
-function innerCopperLayer(layer: number | undefined): boolean {
-  return layer !== undefined && layer >= 15 && layer <= 44;
-}
 
 /**
  * Existing fill is no proof of a rebuild. A target counts only when native accepted the call
@@ -281,27 +286,22 @@ function innerCopperLayer(layer: number | undefined): boolean {
 function rebuildVerdict(
   native: NativeRebuild,
   pourId: string,
-  unsupported: boolean,
+  target: { layer: number | undefined; unsupported: boolean },
   states: { before: PouredRecord[]; after: PouredRecord[] },
 ): { status: RebuildItemStatus; reason?: UnverifiedReason } {
   if (native.status === 'timeout') return { status: 'unverified', reason: 'timeout' };
   if (native.status !== 'ok') return { status: 'error' };
-  if (unsupported) return { status: 'unverified', reason: 'unsupported-inner-layer' };
+  if (target.unsupported) return { status: 'unverified', reason: 'unsupported-inner-layer' };
   if (!native.returned) return { status: 'unverified', reason: 'returned-unreadable' };
   const own = native.returned.get(pourId);
-  const grade = gradeReturnedFill(pourId, own, states.after, states.before);
+  const grade = gradeReturnedFill(pourId, target.layer, own, states.after, states.before);
   if (grade === 'matched') return { status: 'rebuilt' };
   if (grade === 'unchanged-copper') return { status: 'unchanged', reason: 'unchanged-copper' };
   return { status: 'unverified', reason: GRADE_REASON[grade] };
 }
 
-function targetLayer(pourId: string, ...snapshots: PouredRecord[][]): number | undefined {
-  for (const records of snapshots) {
-    const found = records.find((record) => record.pourId === pourId);
-    if (found) return found.layer;
-  }
-  return undefined;
-}
+/** Marks the documented empty-layer no-op of a layer rebuild (nothing to rebuild). */
+const NO_TARGETS = { noOp: true, reason: 'no-targets' } as const;
 
 export function boundingRectangle(points: ReadonlyArray<[number, number]>): ZoneRectangle {
   const xs = points.map(([x]) => x);
@@ -571,7 +571,12 @@ export function createPcbPourOperations(
     try {
       reply = await invoke(classes.document, 'beginCommandGroup', `MCP pour ${request.pourName}`);
     } catch (error) {
-      throw fail('COMMAND_GROUP_STATE_UNKNOWN', `beginCommandGroup failed: ${message(error)}`);
+      // A timed-out begin may still open the group: keep the timeout typed.
+      throw fail(
+        'COMMAND_GROUP_STATE_UNKNOWN',
+        `beginCommandGroup failed: ${message(error)}`,
+        timeoutData(error),
+      );
     }
     const groupId = dependencies.isRecord(reply) ? reply.groupId : undefined;
     if (typeof groupId !== 'string' || !groupId.trim()) {
@@ -798,8 +803,8 @@ export function createPcbPourOperations(
       // The read-back must be the requested pour itself, not another object.
       return (
         Boolean(pour) &&
-        readState(pour, 'PrimitiveId') === id &&
-        readState(pour, 'PourName') === run.request.pourName
+        strictState(pour, 'PrimitiveId') === id &&
+        strictState(pour, 'PourName') === run.request.pourName
       );
     } catch (error) {
       if (!isNativeTimeout(error)) return false;
@@ -854,25 +859,37 @@ export function createPcbPourOperations(
     }
   }
 
+  /**
+   * Strict primitive state: a failed getter or a bridge `ERROR: ...` value reads as undefined
+   * (never equal to a requested value); a native getter timeout is rethrown typed.
+   */
+  function strictState(primitive: unknown, key: string): unknown {
+    const value = readPrimitiveState(primitive, key, readState);
+    return value === UNREADABLE ? undefined : value;
+  }
+
   /** Read-back mismatches, or TIMED_OUT: a timed-out read is never a mismatch to compensate. */
   async function verifyPour(run: PourRun, id: string): Promise<string[] | typeof TIMED_OUT> {
     if (!(await held(run))) return [FOCUS_LOST];
-    let pour: unknown;
     try {
-      pour = await invoke(run.classes.pour, 'get', id);
+      const pour = await invoke(run.classes.pour, 'get', id);
+      return pour ? pourMismatches(run, id, pour) : ['Pour.get returned nothing for the new pour.'];
     } catch (error) {
       if (!isNativeTimeout(error)) return [`Pour.get threw: ${message(error)}`];
       noteTimeout(run, 'verify');
       run.errors.push(`Pour.get threw: ${message(error)}`);
       return TIMED_OUT;
     }
-    if (!pour) return ['Pour.get returned nothing for the new pour.'];
-    const readId = readState(pour, 'PrimitiveId');
+  }
+
+  /** Requested vs effective state of the read-back pour; getter timeouts propagate typed. */
+  function pourMismatches(run: PourRun, id: string, pour: unknown): string[] {
+    const readId = strictState(pour, 'PrimitiveId');
     if (readId !== id) {
       // Another object's state is no evidence for this pour: never adopt it as effective.
       return [`Pour.get(${id}) returned primitive ${JSON.stringify(readId ?? null)}.`];
     }
-    const s = (key: string) => readState(pour, key);
+    const s = (key: string) => strictState(pour, key);
     const r = run.request;
     run.effective = {
       net: s('Net'),
@@ -916,6 +933,14 @@ export function createPcbPourOperations(
           : await invoke(run.classes.pour, 'rebuildCopperRegionsByLayer', run.request.layer);
       attempt.returnedCount = Array.isArray(returned) ? returned.length : null;
       const grouped = returnedPouredByPour(returned, readState);
+      if (grouped === TIMED_OUT) {
+        // A timed-out getter read of the return: no further native call, outcome unknown.
+        attempt.returnedPourIds = null;
+        attempt.readBack = 'timeout';
+        attempt.timedOut = true;
+        noteTimeout(run, 'readback');
+        return undefined;
+      }
       attempt.returnedPourIds = grouped ? [...grouped.keys()] : null;
       return grouped?.get(id);
     } catch (error) {
@@ -931,7 +956,7 @@ export function createPcbPourOperations(
   async function rebuildOnce(run: PourRun, attempt: RebuildAttempt, id: string): Promise<boolean> {
     if (!(await held(run))) return false;
     const own = await nativeRebuildOnce(run, attempt, id);
-    if (!(await held(run))) return false;
+    if (attempt.readBack === 'timeout' || !(await held(run))) return false;
     const records = await readPouredRecords(run.classes.poured, readState);
     if (records === TIMED_OUT) {
       attempt.readBack = 'timeout';
@@ -945,7 +970,7 @@ export function createPcbPourOperations(
     }
     run.fill = attributeFill(records, id);
     attempt.fillCount = run.fill.fillCount;
-    attempt.evidence = gradeReturnedFill(id, own, records, run.baselinePoured);
+    attempt.evidence = gradeReturnedFill(id, run.request.layer, own, records, run.baselinePoured);
     attempt.matched = attempt.evidence === 'matched';
     run.collateral = changedSources(run.baselinePoured, records).filter((key) => key !== id);
     // A timed-out rebuild may still be running: its read-back is evidence, never success.
@@ -1209,14 +1234,15 @@ export function createPcbPourOperations(
     return [...ids];
   }
 
-  /** Pour id → layer for the whole Pour inventory; undefined unless complete and unique. */
+  /** Pour id → layer for the whole Pour inventory; undefined unless complete and unique.
+   * Strict reads: a failed getter is unreadable and a getter timeout propagates typed. */
   function pourLayers(all: unknown): Map<string, unknown> | undefined {
     if (!Array.isArray(all)) return undefined;
     const layers = new Map<string, unknown>();
     for (const item of all) {
-      const id = readState(item, 'PrimitiveId');
+      const id = strictState(item, 'PrimitiveId');
       if (typeof id !== 'string' || !id.trim() || layers.has(id)) return undefined;
-      layers.set(id, readState(item, 'Layer'));
+      layers.set(id, strictState(item, 'Layer'));
     }
     return layers;
   }
@@ -1224,9 +1250,13 @@ export function createPcbPourOperations(
   /**
    * rebuildCopperRegions excludes inner-layer copper (d.ts 0.4.33), so an inner-layer target
    * of strategy ids is refused before any write. An unreadable or timed-out layer read
-   * refuses too: the rebuild is never started on an unproven target layer.
+   * refuses too: the rebuild is never started on an unproven target layer. Returns each
+   * target's layer: the expected layer its rebuilt copper is graded against.
    */
-  async function refuseInnerLayerTargets(pour: unknown, targets: readonly string[]) {
+  async function refuseInnerLayerTargets(
+    pour: unknown,
+    targets: readonly string[],
+  ): Promise<Map<string, number>> {
     let layers: Map<string, unknown> | undefined;
     try {
       layers = pourLayers(await invoke(pour, 'getAll'));
@@ -1240,7 +1270,7 @@ export function createPcbPourOperations(
         unreadablePourIds: layers ? unread : [...targets],
       });
     }
-    const inner = targets.filter((id) => innerCopperLayer(layers.get(id) as number));
+    const inner = targets.filter((id) => isInnerCopperLayer(layers.get(id)));
     if (inner.length > 0) {
       throw fail(
         'POUR_LAYER_STRATEGY_REQUIRED',
@@ -1248,20 +1278,71 @@ export function createPcbPourOperations(
         { innerPourIds: inner, requiredStrategy: 'layer' },
       );
     }
+    return new Map(targets.map((id) => [id, layers.get(id) as number]));
+  }
+
+  /** Target pour ids with the layer each is expected to be rebuilt on. */
+  interface RebuildPlan {
+    targets: string[];
+    layers: Map<string, number>;
   }
 
   async function rebuildTargets(
     pour: unknown,
     request: ReturnType<typeof parseRebuild>,
-  ): Promise<string[]> {
-    if (request.strategy === 'layer') return layerTargets(pour, request.layer);
+  ): Promise<RebuildPlan> {
+    if (request.strategy === 'layer') {
+      const targets = await layerTargets(pour, request.layer);
+      return { targets, layers: new Map(targets.map((id) => [id, request.layer])) };
+    }
     const read = await readIds(pour);
     const all = idSet(read);
     if (!all) throw inventoryUnreadable('Pour ids unreadable.', read === TIMED_OUT);
     const missing = request.pourIds.filter((id) => !all.has(id));
     if (missing.length > 0)
       throw fail('POUR_NOT_FOUND', `Unknown pour ids: ${missing.join(', ')}.`);
-    return request.pourIds;
+    const layers = await refuseInnerLayerTargets(pour, request.pourIds);
+    return { targets: request.pourIds, layers };
+  }
+
+  /**
+   * A surface layer with no pours (complete unique id read) and no Poured copper (complete
+   * inventory) has nothing to rebuild: the by-layer API documents [] and no change (d.ts
+   * 0.4.33). Inner layers are never short-cut: the by-layer API also rebuilds plane copper.
+   */
+  function emptySurfaceLayer(
+    request: ReturnType<typeof parseRebuild>,
+    targets: readonly string[],
+    before: readonly PouredRecord[],
+  ): boolean {
+    return (
+      request.strategy === 'layer' &&
+      !isInnerCopperLayer(request.layer) &&
+      targets.length === 0 &&
+      before.every((record) => record.layer !== request.layer)
+    );
+  }
+
+  /** Pre-mutation no-op: no native call, no latch. */
+  function noTargetsResult(classes: PourClasses, layer: number) {
+    return {
+      strategy: 'layer' as const,
+      capabilities: capabilitiesOf(classes),
+      persisted: false,
+      nativeStatus: 'not-called' as const,
+      nativeReturnedCount: null,
+      returnedPourIds: null,
+      complete: true,
+      copperChanged: false,
+      results: [],
+      collateralPourIds: [],
+      unverifiedPourIds: [],
+      unchangedPourIds: [],
+      allTargetsVerified: false,
+      allTargetsSettled: false,
+      layer,
+      ...NO_TARGETS,
+    };
   }
 
   async function runRebuild(
@@ -1276,8 +1357,7 @@ export function createPcbPourOperations(
       ['pour', request.strategy === 'ids' ? 'rebuildCopperRegions' : 'rebuildCopperRegionsByLayer'],
       ...(request.strategy === 'ids' ? [['pour', 'getAll'] as ['pour', string]] : []),
     ]);
-    const targets = await rebuildTargets(classes.pour, request);
-    if (request.strategy === 'ids') await refuseInnerLayerTargets(classes.pour, targets);
+    const plan = await rebuildTargets(classes.pour, request);
     const before = await readPouredRecords(classes.poured, readState);
     if (!Array.isArray(before)) {
       throw inventoryUnreadable(
@@ -1285,34 +1365,58 @@ export function createPcbPourOperations(
         before === TIMED_OUT,
       );
     }
-    // Latch before the native call; release only after every target was graded rebuilt.
-    // Native error, timeout, unreadable read-back or any unverified target keeps it.
+    // The empty-layer evidence was read on the pinned PCB, or nothing is reported.
     await requireFocus(pin);
+    if (request.strategy === 'layer' && emptySurfaceLayer(request, plan.targets, before)) {
+      return noTargetsResult(classes, request.layer);
+    }
+    return rebuildAndSettle(classes, request, plan, before, pin);
+  }
+
+  /** Latch before the native call; release only after every target was graded rebuilt (or
+   * settled unchanged), or on the documented empty-layer no-op after full reconciliation.
+   * Native error, timeout, unreadable read-back or any unverified target keeps it. */
+  async function rebuildAndSettle(
+    classes: PourClasses,
+    request: ReturnType<typeof parseRebuild>,
+    plan: RebuildPlan,
+    before: PouredRecord[],
+    pin: PcbFocusPin | undefined,
+  ): Promise<unknown> {
     latch.requiresReconciliation = true;
-    const native = await invokeRebuild(classes.pour, request, targets);
+    const native = await invokeRebuild(classes.pour, request, plan.targets);
     const focused = await pcbFocusHeld(readFirstPath, pin);
-    const read = focused ? await readPouredRecords(classes.poured, readState) : undefined;
+    // A timed-out read of the native return stops every further native read.
+    const read =
+      focused && !native.returnTimedOut
+        ? await readPouredRecords(classes.poured, readState)
+        : undefined;
     const after = Array.isArray(read) ? read : undefined;
     const result = rebuildResult(
       request.strategy,
       capabilitiesOf(classes),
-      targets,
+      plan,
       before,
       after,
       native,
     );
-    const timedOut = native.status === 'timeout' || read === TIMED_OUT;
-    if (rebuildSettled(native, result, targets, timedOut)) latch.requiresReconciliation = false;
+    const readTimedOut = read === TIMED_OUT || native.returnTimedOut === true;
+    const timedOut = native.status === 'timeout' || readTimedOut;
+    const noOp = !timedOut && documentedNoOp(native, result, plan.targets);
+    if (noOp || rebuildSettled(native, result, plan.targets, timedOut)) {
+      latch.requiresReconciliation = false;
+    }
     return {
       ...result,
+      ...(noOp ? NO_TARGETS : {}),
       ...(timedOut ? { timedOut: true } : {}),
-      ...(read === TIMED_OUT ? { readBackTimedOut: true } : {}),
+      ...(readTimedOut ? { readBackTimedOut: true } : {}),
       ...(focused ? {} : { focusChanged: true }),
     };
   }
 
   /** Graded evidence, not acceptance alone: every target rebuilt, or proven unchanged (its
-   * returned copper equals a fully read post-state and the old copper), and no timeout. */
+   * complete copper set equals the old copper and a fully read post-state), and no timeout. */
   function rebuildSettled(
     native: NativeRebuild,
     result: { complete: boolean; allTargetsSettled: boolean },
@@ -1328,6 +1432,22 @@ export function createPcbPourOperations(
     );
   }
 
+  /** The documented no-op (d.ts 0.4.33 rebuildCopperRegionsByLayer): no pour on the layer,
+   * native returned [] and the complete Poured inventory read back unchanged. */
+  function documentedNoOp(
+    native: NativeRebuild,
+    result: { complete: boolean; copperChanged?: boolean },
+    targets: readonly string[],
+  ): boolean {
+    return (
+      targets.length === 0 &&
+      native.status === 'ok' &&
+      native.returnedCount === 0 &&
+      result.complete &&
+      result.copperChanged === false
+    );
+  }
+
   async function invokeRebuild(
     pour: unknown,
     request: ReturnType<typeof parseRebuild>,
@@ -1340,6 +1460,9 @@ export function createPcbPourOperations(
           : await invoke(pour, 'rebuildCopperRegionsByLayer', request.layer);
       if (!Array.isArray(returned)) return { status: 'non-array', returnedCount: null };
       const grouped = returnedPouredByPour(returned, readState);
+      if (grouped === TIMED_OUT) {
+        return { status: 'ok', returnedCount: returned.length, returnTimedOut: true };
+      }
       return {
         status: 'ok',
         returnedCount: returned.length,
@@ -1354,11 +1477,12 @@ export function createPcbPourOperations(
   function rebuildResult(
     strategy: 'ids' | 'layer',
     capabilities: PourCapabilities,
-    targets: string[],
+    plan: RebuildPlan,
     before: PouredRecord[],
     after: PouredRecord[] | undefined,
     native: NativeRebuild,
   ) {
+    const { targets } = plan;
     const base = {
       strategy,
       capabilities,
@@ -1381,9 +1505,9 @@ export function createPcbPourOperations(
     const changed = changedSources(before, after);
     const results = targets.map((pourId) => {
       const fill = attributeFill(after, pourId);
-      const unsupported =
-        strategy === 'ids' && innerCopperLayer(targetLayer(pourId, before, after));
-      const verdict = rebuildVerdict(native, pourId, unsupported, { before, after });
+      const layer = plan.layers.get(pourId);
+      const unsupported = strategy === 'ids' && isInnerCopperLayer(layer);
+      const verdict = rebuildVerdict(native, pourId, { layer, unsupported }, { before, after });
       return { pourId, ...verdict, ...fill, changed: changed.includes(pourId) };
     });
     // unchanged targets stay in unverifiedPourIds (not a verified rebuild) and are also
