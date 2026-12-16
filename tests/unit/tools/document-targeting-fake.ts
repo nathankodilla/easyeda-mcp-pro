@@ -21,6 +21,8 @@ export interface FakeFailures {
   timeouts?: Set<string>;
   /** Guarded bridge methods that answer without targetDocument evidence. */
   dropEvidence?: Set<string>;
+  /** getCurrentDocumentInfo answers without the focused tab id (or with this string). */
+  hideFocusTab?: boolean | string;
 }
 
 export function bridgeTimeout(what: string): Error {
@@ -67,10 +69,16 @@ export class FakeEditor {
       ? {
           uuid: doc.uuid,
           documentType: doc.type,
-          tabId: this.focusedTab,
+          ...this.focusTab(),
           parentProjectUuid: doc.project,
         }
       : undefined;
+  }
+
+  private focusTab(): { tabId?: string } {
+    const hidden = this.failures.hideFocusTab;
+    if (hidden === true) return {};
+    return { tabId: typeof hidden === 'string' ? hidden : this.focusedTab };
   }
 
   private native(path: string, args: unknown[]): unknown {
@@ -99,6 +107,9 @@ export class FakeEditor {
         return this.activate(first ?? '');
       case 'DMT_EditorControl.waitForDocumentReady':
         return !this.failures.readyFails?.has(this.tabs.get(first ?? '') ?? '');
+      case 'PCB_SelectControl.getAllSelectedPrimitives_PrimitiveId':
+      case 'SCH_SelectControl.getAllSelectedPrimitives_PrimitiveId':
+        return [`sel@${this.focusedUuid}`];
       default:
         throw new Error(`unexpected native path ${path}`);
     }

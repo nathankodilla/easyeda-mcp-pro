@@ -15,8 +15,9 @@ import { AsyncLocalStorage } from 'node:async_hooks';
  * advances. A shared (implicit-target) call then refuses with FOCUS_RESTORE_FAILED while the
  * scope is unconfirmed, or when it was queued under an older epoch, instead of running on
  * whichever document happens to be focused. Calls with an explicit target (targeted calls,
- * expectedPcbUuid / expectedSchematicPageUuid, exclusive focus-changing tools) still run, and
- * a call that confirms focus clears the state (advancing the epoch again).
+ * exclusive focus-changing tools, and expectedPcbUuid / expectedSchematicPageUuid calls for
+ * every bridge request the guard pins) still run, and a call that confirms focus clears the
+ * state (advancing the epoch again).
  */
 
 export type FocusLockMode = 'shared' | 'exclusive';
@@ -230,23 +231,31 @@ export function documentFocusUnconfirmedReason(): string | undefined {
 }
 
 /**
- * Refuse an implicit-target call (shared hold, no explicit document) when focus is unconfirmed
- * or changed state while it was queued. Exclusive holders choose their own focus.
+ * The refusal an implicit-target call (shared hold, no enforceably pinned document) gets when
+ * focus is unconfirmed or changed state while it was queued; undefined when focus is usable.
+ * Exclusive holders choose their own focus.
  */
-export function assertImplicitDocumentFocusUsable(): void {
+export function implicitDocumentFocusRefusal(): DocumentFocusUnconfirmedError | undefined {
   const hold = held.getStore();
-  if (hold?.mode !== 'shared') return;
+  if (hold?.mode !== 'shared') return undefined;
   const state = focusStates.get(hold.scope);
-  if (state === undefined) return;
+  if (state === undefined) return undefined;
   if (state.unconfirmed !== undefined) {
-    throw new DocumentFocusUnconfirmedError(hold.mode, state.unconfirmed);
+    return new DocumentFocusUnconfirmedError(hold.mode, state.unconfirmed);
   }
   if (state.epoch !== hold.epoch) {
-    throw new DocumentFocusUnconfirmedError(
+    return new DocumentFocusUnconfirmedError(
       hold.mode,
       'Editor focus was lost and re-confirmed by another call while this call waited.',
     );
   }
+  return undefined;
+}
+
+/** Throw implicitDocumentFocusRefusal(), if any. */
+export function assertImplicitDocumentFocusUsable(): void {
+  const refusal = implicitDocumentFocusRefusal();
+  if (refusal) throw refusal;
 }
 
 /** Test hook: forget every focus epoch and unconfirmed state. */
