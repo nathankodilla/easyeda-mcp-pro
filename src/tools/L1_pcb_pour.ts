@@ -46,6 +46,7 @@ import {
 } from './native-call-target.js';
 import {
   DANGLING_GROUP_HINT,
+  UNGROUPED_DANGLING_HINT,
   admitPcbWriter,
   getOpenGroup,
   isBeginInFlight,
@@ -88,6 +89,7 @@ const PRE_WRITE_CODES = new Set([
   'INVENTORY_UNREADABLE',
   'POUR_BUSY',
   'POUR_NOT_FOUND',
+  'POUR_LAYER_STRATEGY_REQUIRED',
   'RECONCILIATION_REQUIRED',
   'COMMAND_GROUP_STATE_UNKNOWN',
   'IMAGE_TRACE_FAILED',
@@ -146,16 +148,19 @@ function admitWriter(pcbUuid: string): PcbWriterAdmission | { refusal: string; c
   }
 }
 
-/** An unknown verdict inside a joined user group leaves that generation dangling. */
+/**
+ * An unknown verdict leaves the joined user group dangling, or (ungrouped) records an
+ * 'ungrouped-write' dangling marker so no begin can absorb a late write.
+ */
 function settleAdmission<T extends { writeOutcome: WriteOutcome; errors: string[] }>(
   admission: PcbWriterAdmission,
   out: T,
   what: string,
 ): T {
   if (out.writeOutcome !== 'unknown') return out;
-  if (!admission.settleAmbiguous(`${what} outcome unknown inside the joined command group`))
-    return out;
-  return { ...out, errors: [...out.errors, DANGLING_GROUP_HINT] };
+  if (!admission.settleAmbiguous(`${what} outcome unknown`)) return out;
+  const hint = admission.mechanism === 'none' ? UNGROUPED_DANGLING_HINT : DANGLING_GROUP_HINT;
+  return { ...out, errors: [...out.errors, hint] };
 }
 
 function stringList(value: unknown): string[] {
@@ -895,27 +900,59 @@ function describeUnverified(item: Record<string, unknown> | undefined, id: strin
  * unverifiedPourIds is a readable empty list and every target (each requested id, or every
  * reported target of a layer rebuild) has status 'rebuilt'. Absent fields mean unverified.
  */
+interface RebuildGrade {
+  /** Targets neither rebuilt nor settled unchanged: the outcome is unknown. */
+  problems: string[];
+  /** Targets whose copper read back equal to the old copper (applied, not verified). */
+  unchanged: string[];
+}
+
+/**
+ * A target is settled unchanged only when its item status is 'unchanged' and the extension
+ * lists it in unchangedPourIds; the whole set then needs allTargetsSettled instead of
+ * allTargetsVerified (z18 extension contract).
+ */
+function settledUnchanged(
+  r: Record<string, unknown>,
+  byId: Map<string, Record<string, unknown>>,
+  targets: readonly string[],
+): string[] {
+  const listed = new Set(stringList(r.unchangedPourIds));
+  return targets.filter((id) => byId.get(id)?.status === 'unchanged' && listed.has(id));
+}
+
+function rebuildSetProblem(r: Record<string, unknown>, unchanged: readonly string[]) {
+  if (unchanged.length > 0) {
+    if (r.allTargetsSettled !== true) return 'the extension did not report allTargetsSettled';
+    if (!Array.isArray(r.unchangedPourIds))
+      return 'the extension reported no unchangedPourIds list';
+  } else if (r.allTargetsVerified !== true) {
+    return 'the extension did not report allTargetsVerified';
+  }
+  return Array.isArray(r.unverifiedPourIds)
+    ? undefined
+    : 'the extension reported no unverifiedPourIds list';
+}
+
 function unverifiedRebuildTargets(
   r: Record<string, unknown>,
   results: Record<string, unknown>[],
   requested: readonly string[] | undefined,
-): string[] {
+): RebuildGrade {
   const byId = new Map(
     results.filter((item) => typeof item.pourId === 'string').map((i) => [i.pourId as string, i]),
   );
   const flagged = new Set(stringList(r.unverifiedPourIds));
   const targets = requested ?? [...byId.keys()];
+  const unchanged = settledUnchanged(r, byId, targets);
   const problems = targets
+    .filter((id) => !unchanged.includes(id))
     .filter((id) => flagged.has(id) || byId.get(id)?.status !== 'rebuilt')
     .map((id) => describeUnverified(byId.get(id), id));
   if (targets.length === 0) problems.push('no rebuild targets reported');
-  if (problems.length === 0 && r.allTargetsVerified !== true) {
-    problems.push('the extension did not report allTargetsVerified');
-  }
-  if (problems.length === 0 && !Array.isArray(r.unverifiedPourIds)) {
-    problems.push('the extension reported no unverifiedPourIds list');
-  }
-  return problems;
+  const setProblem = problems.length === 0 ? rebuildSetProblem(r, unchanged) : undefined;
+  if (setProblem) problems.push(setProblem);
+  return { problems, unchanged };
 }
 
 function mapRebuildReply(reply: unknown, requested?: readonly string[]): PcbRebuildPoursOutput {
@@ -926,16 +963,24 @@ function mapRebuildReply(reply: unknown, requested?: readonly string[]): PcbRebu
   const complete = r.complete === true;
   const errors = rebuildErrors(r, accepted);
   let outcome = rebuildOutcome(r, raw, accepted);
-  const unverified = outcome === 'applied' ? unverifiedRebuildTargets(r, results, requested) : [];
-  if (unverified.length > 0) {
+  const grade =
+    outcome === 'applied'
+      ? unverifiedRebuildTargets(r, results, requested)
+      : { problems: [], unchanged: [] };
+  if (grade.problems.length > 0) {
     // Native accepted the call, but no correlated returned record proves these were rebuilt.
     outcome = 'unknown';
     errors.push(
-      `REBUILD_UNVERIFIED: ${unverified.join(', ')}; existing copper is not proof of a rebuild.`,
+      `REBUILD_UNVERIFIED: ${grade.problems.join(', ')}; existing copper is not proof of a rebuild.`,
+    );
+  } else if (grade.unchanged.length > 0) {
+    // Settled: the rebuild ran and the copper read back equal to the old copper.
+    errors.push(
+      `REBUILD_UNCHANGED: ${grade.unchanged.join(', ')} (unchanged-copper); the copper equals the previous fill, so the rebuild is applied but not verified.`,
     );
   }
   return rebuildResult(outcome, {
-    verified: outcome === 'applied',
+    verified: outcome === 'applied' && grade.unchanged.length === 0 && grade.problems.length === 0,
     success:
       outcome === 'applied' && errors.length === 0 && results.every((i) => i.status === 'rebuilt'),
     ...(r.strategy === 'ids' || r.strategy === 'layer' ? { strategy: r.strategy } : {}),
@@ -947,6 +992,13 @@ function mapRebuildReply(reply: unknown, requested?: readonly string[]): PcbRebu
       : {}),
     errors,
   });
+}
+
+const LAYER_STRATEGY_HINT =
+  'Strategy ids omits inner-layer pours (rebuildCopperRegions); rebuild them with strategy layer. Nothing was written.';
+
+function refusalHints(err: unknown): string[] {
+  return bridgeErrorCode(err) === 'POUR_LAYER_STRATEGY_REQUIRED' ? [LAYER_STRATEGY_HINT] : [];
 }
 
 /** Rebuild pour copper through bridge pcb.rebuildPours with fills attributed per pour id. */
@@ -991,7 +1043,7 @@ async function sendRebuild(
     return mapRebuildReply(reply, strategy === 'ids' ? pourIds : undefined);
   } catch (err) {
     if (failedBeforeWrite(err))
-      return rebuildResult('not_attempted', { errors: [prefixedError(err)] });
+      return rebuildResult('not_attempted', { errors: [prefixedError(err), ...refusalHints(err)] });
     const hint = isBridgeTimeout(err)
       ? 'Rebuild timed out; outcome unknown. Inspect copper before any retry.'
       : 'Rebuild failed after it may have run; inspect copper before any retry.';

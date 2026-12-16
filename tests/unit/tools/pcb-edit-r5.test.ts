@@ -246,6 +246,57 @@ describe('PCB edit review R5 fixes', () => {
       expect(ungroupedWriterCount(PCB_UUID)).toBe(0);
     });
 
+    it('leaves an ungrouped-write marker after a timed-out delete: status shows it, begin refused', async () => {
+      pcb.faults.set('PCB_PrimitiveLine.delete', 'timeout');
+      const out = await run('easyeda_pcb_delete_primitives', DELETE);
+      expect(out.writeOutcome).toBe('unknown');
+      expect(out.errors.join(' ')).toMatch(/COMMAND_GROUP_DANGLING.*forget/);
+      const status = await run('easyeda_pcb_command_group', { action: 'status' });
+      expect(status.trackedGroup).toMatchObject({ owner: 'ungrouped-write', state: 'dangling' });
+      const begin = await run('easyeda_pcb_command_group', { ...APPLY, action: 'begin' });
+      expect(begin.writeOutcome).toBe('not_attempted');
+      expect(begin.errors.join(' ')).toMatch(/COMMAND_GROUP_DANGLING/);
+      const commit = await run('easyeda_pcb_command_group', {
+        ...APPLY,
+        action: 'commit',
+        groupId: 'g1',
+      });
+      expect(commit.errors.join(' ')).toMatch(/NOT_A_GROUP/);
+      pcb.faults.delete('PCB_PrimitiveLine.delete');
+      const next = await run('easyeda_pcb_delete_primitives', DELETE);
+      expect(next.errors.join(' ')).toMatch(/COMMAND_GROUP_DANGLING/);
+      expect(pcb.paths()).not.toContain('PCB_Document.beginCommandGroup');
+      expect(pcb.writes().filter((p) => p.endsWith('.delete'))).toHaveLength(1);
+    });
+
+    it('allows a begin again after forget clears the ungrouped-write marker', async () => {
+      pcb.faults.set('PCB_PrimitiveLine.delete', 'timeout');
+      await run('easyeda_pcb_delete_primitives', DELETE);
+      const forget = await run('easyeda_pcb_command_group', { ...APPLY, action: 'forget' });
+      expect(forget.serverRecordCleared).toBe(true);
+      const begin = await run('easyeda_pcb_command_group', { ...APPLY, action: 'begin' });
+      expect(begin).toMatchObject({ writeOutcome: 'applied', readBack: { groupId: 'g1' } });
+    });
+
+    it('marks a timed-out group-less modify through runInPcbCommandGroup', async () => {
+      pcb.groupSupported = false;
+      pcb.faults.set('PCB_PrimitiveLine.modify', 'timeout');
+      const out = await run('easyeda_pcb_modify_primitive', {
+        ...APPLY,
+        primitive: { kind: 'line', primitiveId: 'line-1', properties: { lineWidth: 12 } },
+      });
+      expect(out.writeOutcome).toBe('unknown');
+      expect(getOpenGroup(PCB_UUID)).toMatchObject({ owner: 'ungrouped-write' });
+    });
+
+    it('leaves no marker after a clean ungrouped write', async () => {
+      const out = await run('easyeda_pcb_delete_primitives', DELETE);
+      expect(out.writeOutcome).toBe('applied');
+      expect(getOpenGroup(PCB_UUID)).toBeUndefined();
+      const begin = await run('easyeda_pcb_command_group', { ...APPLY, action: 'begin' });
+      expect(begin.writeOutcome).toBe('applied');
+    });
+
     it('refuses a begin while a group-less runInPcbCommandGroup writer runs', async () => {
       pcb.groupSupported = false;
       let finish!: () => void;

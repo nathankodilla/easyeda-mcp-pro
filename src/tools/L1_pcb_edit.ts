@@ -27,7 +27,9 @@ import {
 } from './native-call-target.js';
 import {
   DANGLING_GROUP_HINT,
+  UNGROUPED_DANGLING_HINT,
   admitPcbWriter,
+  getOpenGroup,
   isPcbCommandGroupError,
   runInPcbCommandGroup,
   type CommandGroupMechanism,
@@ -415,6 +417,7 @@ function stageTimeoutResult(
   if (groupError) errors.push(`${groupError.code}: ${groupError.message}`);
   else if (commandGroup.mechanism !== 'none')
     errors.push(`COMMAND_GROUP_DANGLING: ${DANGLING_GROUP_HINT}`);
+  else errors.push(...ungroupedMarkerErrors(extras));
   return editOutput(
     {
       mode: 'apply',
@@ -424,6 +427,13 @@ function stageTimeoutResult(
     },
     { ...extras, commandGroup },
   );
+}
+
+/** The ungrouped-write dangling marker a timed-out group-less write left (see pcb-command-group). */
+function ungroupedMarkerErrors(extras: OutputExtras): string[] {
+  const uuid = extras.pinned?.uuid;
+  const marked = uuid !== undefined && getOpenGroup(uuid)?.owner === 'ungrouped-write';
+  return marked ? [`COMMAND_GROUP_DANGLING: ${UNGROUPED_DANGLING_HINT}`] : [];
 }
 
 /** Map an error thrown out of runInPcbCommandGroup to an honest result. */
@@ -454,7 +464,14 @@ async function handleRunError(
     return refuse('apply', [describeEditError(err, 'native write')], extras);
   }
   const timedOut = isBridgeTimeout(err);
-  return probedFailure(probe, describeEditError(err, 'native write'), !timedOut, undefined, extras);
+  const out = await probedFailure(
+    probe,
+    describeEditError(err, 'native write'),
+    !timedOut,
+    undefined,
+    extras,
+  );
+  return timedOut ? { ...out, errors: [...out.errors, ...ungroupedMarkerErrors(extras)] } : out;
 }
 
 /** One read-back after a failed write: not_applied only when post-state equals pre-state. */
@@ -513,18 +530,15 @@ function settleEditAdmission(
   out: PcbEditOutput,
   what: string,
 ): PcbEditOutput {
-  if (admission.mechanism === 'none') return out;
-  const withGroup: PcbEditOutput = {
-    ...out,
-    commandGroup: { mechanism: admission.mechanism, groupId: admission.groupId },
-  };
+  const ungrouped = admission.mechanism === 'none';
+  const withGroup: PcbEditOutput = ungrouped
+    ? out
+    : { ...out, commandGroup: { mechanism: admission.mechanism, groupId: admission.groupId } };
   if (out.writeOutcome !== 'unknown') return withGroup;
-  if (!admission.settleAmbiguous(`${what} outcome unknown inside the joined command group`))
-    return withGroup;
-  return {
-    ...withGroup,
-    errors: [...out.errors, `COMMAND_GROUP_DANGLING: ${DANGLING_GROUP_HINT}`],
-  };
+  // Ungrouped: an 'ungrouped-write' dangling marker blocks begins until forget.
+  if (!admission.settleAmbiguous(`${what} outcome unknown`)) return withGroup;
+  const hint = ungrouped ? UNGROUPED_DANGLING_HINT : DANGLING_GROUP_HINT;
+  return { ...withGroup, errors: [...out.errors, `COMMAND_GROUP_DANGLING: ${hint}`] };
 }
 
 /**

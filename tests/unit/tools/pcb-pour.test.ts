@@ -871,6 +871,7 @@ describe('PCB pour and image tools', () => {
           // A requested id missing from the results.
           { results: [rebuilt[0]], allTargetsVerified: true, unverifiedPourIds: [] },
         ]) {
+          resetPcbCommandGroupsForTests(); // an unknown ungrouped write leaves a marker
           bridge(() => ({ ...accepted, nativeReturnedCount: 2, ...reply }));
           const result = await handlePcbRebuildPours(context, {
             strategy: 'ids',
@@ -913,6 +914,7 @@ describe('PCB pour and image tools', () => {
         }));
         const empty = await handlePcbRebuildPours(context, { strategy: 'layer', layer: 1 });
         expect(empty).toMatchObject({ writeOutcome: 'unknown', verified: false });
+        resetPcbCommandGroupsForTests(); // an unknown ungrouped write leaves a marker
         bridge(() => ({
           ...accepted,
           strategy: 'layer',
@@ -928,6 +930,7 @@ describe('PCB pour and image tools', () => {
         const partial = await handlePcbRebuildPours(context, { strategy: 'layer', layer: 1 });
         expect(partial).toMatchObject({ writeOutcome: 'unknown', verified: false });
         expect(partial.errors.join(' ')).toContain('p3 (unverified: omitted)');
+        resetPcbCommandGroupsForTests(); // an unknown ungrouped write leaves a marker
         bridge(() => ({
           ...accepted,
           strategy: 'layer',
@@ -1189,6 +1192,7 @@ describe('PCB pour and image tools', () => {
 
       it('maps every timeout shape to unknown and names the stage', async () => {
         for (const reply of timedOutReplies) {
+          resetPcbCommandGroupsForTests(); // an unknown ungrouped write leaves a marker
           bridge(() => reply, { 'PCB_PrimitiveImage.getAllPrimitiveId': () => [] });
           const result = await imageTool().handler(context, APPLY_IMAGE);
           expect(result).toMatchObject({
@@ -1244,6 +1248,17 @@ describe('PCB pour and image tools', () => {
 
     describe('shared writer admission (R5 #5)', () => {
       const APPLY_IMAGE = { ...imageInput, mode: 'apply', confirmWrite: true };
+      const cleanLayerReply = {
+        strategy: 'layer',
+        complete: true,
+        nativeStatus: 'ok',
+        nativeReturnedCount: 1,
+        returnedPourIds: ['p1'],
+        results: [{ pourId: 'p1', status: 'rebuilt' }],
+        unverifiedPourIds: [],
+        allTargetsVerified: true,
+        collateralPourIds: [],
+      };
 
       it('refuses an image while an internal, closing or dangling group is tracked', async () => {
         bridge(() => ({ outcome: 'created', primitiveId: 'img-1', errors: [] }), {
@@ -1333,11 +1348,128 @@ describe('PCB pour and image tools', () => {
         });
         expect(pour).toMatchObject({ writeOutcome: 'not_attempted' });
         expect(methods()).not.toContain('pcb.addPour');
-        reply({ complete: true, nativeStatus: 'ok', nativeReturnedCount: 0, results: [] });
-        await pending;
+        reply(cleanLayerReply);
+        expect((await pending).writeOutcome).toBe('applied');
+        // A clean ungrouped write leaves no marker: a begin is allowed again.
+        expect(getOpenGroup('pcb-1')).toBeUndefined();
         const after = reserveGroup('pcb-1', 'user batch', 'external');
         expect(after).toBeDefined();
         after?.release();
+      });
+
+      it('leaves an ungrouped-write marker after a timed-out rebuild until forget', async () => {
+        bridge(() => {
+          throw timeoutError();
+        });
+        const out = await handlePcbRebuildPours(context, { strategy: 'layer', layer: 1 });
+        expect(out.writeOutcome).toBe('unknown');
+        expect(out.errors.join(' ')).toMatch(/forget/);
+        expect(getOpenGroup('pcb-1')).toMatchObject({
+          owner: 'ungrouped-write',
+          state: 'dangling',
+        });
+        expect(reserveGroup('pcb-1', 'user batch', 'external')).toBeUndefined();
+        const next = await handlePcbRebuildPours(context, { strategy: 'layer', layer: 1 });
+        expect(next.writeOutcome).toBe('not_attempted');
+        expect(next.errors.join(' ')).toMatch(/COMMAND_GROUP_DANGLING/);
+        expect(recordClosed('pcb-1')).toBe(true);
+        const begin = reserveGroup('pcb-1', 'user batch', 'external');
+        expect(begin).toBeDefined();
+        begin?.release();
+      });
+    });
+
+    describe('z18 extension rebuild contract', () => {
+      it('refuses an inner-layer ids rebuild as not_attempted with a layer hint', async () => {
+        bridge(() => {
+          throw bridgeError('POUR_LAYER_STRATEGY_REQUIRED', 'p9 is on inner layer 15.');
+        });
+        const out = await handlePcbRebuildPours(context, { strategy: 'ids', pourIds: ['p9'] });
+        expect(out.writeOutcome).toBe('not_attempted');
+        expect(out.errors.join(' ')).toMatch(/POUR_LAYER_STRATEGY_REQUIRED/);
+        expect(out.errors.join(' ')).toMatch(/strategy layer/);
+        expect(getOpenGroup('pcb-1')).toBeUndefined();
+      });
+
+      const base = {
+        strategy: 'ids',
+        complete: true,
+        nativeStatus: 'ok',
+        nativeReturnedCount: 2,
+        collateralPourIds: [],
+        returnedPourIds: ['p1', 'p2'],
+      };
+
+      it('maps settled unchanged copper to applied, unverified, reason unchanged-copper', async () => {
+        bridge(() => ({
+          ...base,
+          results: [
+            { pourId: 'p1', status: 'rebuilt' },
+            { pourId: 'p2', status: 'unchanged', reason: 'unchanged-copper' },
+          ],
+          unverifiedPourIds: ['p2'],
+          unchangedPourIds: ['p2'],
+          allTargetsVerified: false,
+          allTargetsSettled: true,
+        }));
+        const out = await handlePcbRebuildPours(context, {
+          strategy: 'ids',
+          pourIds: ['p1', 'p2'],
+        });
+        expect(out).toMatchObject({ writeOutcome: 'applied', verified: false, success: false });
+        expect(out.errors.join(' ')).toMatch(/p2 \(unchanged-copper\)/);
+        expect(getOpenGroup('pcb-1')).toBeUndefined();
+      });
+
+      it('keeps unknown for unlisted, unsettled or mixed unverified targets', async () => {
+        const unchanged = { pourId: 'p2', status: 'unchanged', reason: 'unchanged-copper' };
+        for (const reply of [
+          // status unchanged but not listed in unchangedPourIds
+          { results: [{ pourId: 'p1', status: 'rebuilt' }, unchanged], unchangedPourIds: [] },
+          // listed but the set is not settled
+          {
+            results: [{ pourId: 'p1', status: 'rebuilt' }, unchanged],
+            unchangedPourIds: ['p2'],
+            allTargetsSettled: false,
+          },
+          // one omitted target besides an unchanged one
+          {
+            results: [{ pourId: 'p1', status: 'unverified', reason: 'omitted' }, unchanged],
+            unchangedPourIds: ['p2'],
+            allTargetsSettled: true,
+          },
+        ]) {
+          resetPcbCommandGroupsForTests();
+          bridge(() => ({
+            ...base,
+            unverifiedPourIds: ['p2'],
+            allTargetsVerified: false,
+            ...reply,
+          }));
+          const out = await handlePcbRebuildPours(context, {
+            strategy: 'ids',
+            pourIds: ['p1', 'p2'],
+          });
+          expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
+        }
+      });
+
+      it('still requires allTargetsVerified for verified:true', async () => {
+        bridge(() => ({
+          ...base,
+          results: [
+            { pourId: 'p1', status: 'rebuilt' },
+            { pourId: 'p2', status: 'rebuilt' },
+          ],
+          unverifiedPourIds: [],
+          unchangedPourIds: [],
+          allTargetsSettled: true,
+        }));
+        const out = await handlePcbRebuildPours(context, {
+          strategy: 'ids',
+          pourIds: ['p1', 'p2'],
+        });
+        expect(out).toMatchObject({ writeOutcome: 'unknown', verified: false });
       });
     });
   });

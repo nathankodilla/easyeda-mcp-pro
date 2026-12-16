@@ -79,7 +79,7 @@ const trackedGroupSchema = z.object({
   pcbUuid: z.string(),
   groupId: z.string().optional(),
   name: z.string(),
-  owner: z.enum(['external', 'internal']),
+  owner: z.enum(['external', 'internal', 'ungrouped-write']),
   state: z.enum(['open', 'dangling']),
   openedAt: z.number(),
   danglingReason: z.string().optional(),
@@ -247,6 +247,15 @@ function planBegin(
   };
 }
 
+/** An ungrouped-write marker has no native group to commit or roll back. */
+function notAGroupProblem(tracked: TrackedCommandGroup | undefined): string[] {
+  return tracked?.owner === 'ungrouped-write'
+    ? [
+        'COMMAND_GROUP_NOT_A_GROUP: the tracked record is an ungrouped-write marker, not a native group; inspect the PCB, then use forget.',
+      ]
+    : [];
+}
+
 function closeProblems(input: CommandGroupInput, tracked?: TrackedCommandGroup): string[] {
   if (tracked?.closing) return [closingProblem(tracked)];
   if (tracked?.owner === 'internal' && tracked.state === 'open') {
@@ -266,7 +275,8 @@ function planClose(path: string) {
   return (input: CommandGroupInput, tracked: TrackedCommandGroup | undefined, pcbUuid: string) => {
     // A writer that joined this group generation blocks its close until it settles.
     const busy = writersProblem(pcbUuid, tracked?.groupId ?? input.groupId);
-    const problems = busy.length > 0 ? busy : closeProblems(input, tracked);
+    const problems =
+      busy.length > 0 ? busy : [...notAGroupProblem(tracked), ...closeProblems(input, tracked)];
     const groupId = input.groupId ?? tracked?.groupId;
     const plan: ActionPlan = { problems, ...(groupId ? { step: { path, args: [groupId] } } : {}) };
     return plan;

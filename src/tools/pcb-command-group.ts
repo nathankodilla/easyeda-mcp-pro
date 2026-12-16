@@ -38,8 +38,12 @@ export interface TrackedCommandGroup {
   /** Native group id; undefined only for a dangling group whose begin outcome is unknown. */
   groupId?: string;
   name: string;
-  /** 'external' = opened by the easyeda_pcb_command_group tool; 'internal' = by a writer. */
-  owner: 'external' | 'internal';
+  /**
+   * 'external' = opened by the easyeda_pcb_command_group tool; 'internal' = by a writer;
+   * 'ungrouped-write' = a dangling marker (no native group) left by an ungrouped write whose
+   * outcome is unknown: it may still land, so no begin may open a group to absorb it.
+   */
+  owner: 'external' | 'internal' | 'ungrouped-write';
   state: 'open' | 'dangling';
   openedAt: number;
   danglingReason?: string;
@@ -260,6 +264,30 @@ export function resetPcbCommandGroupsForTests(): void {
   groups.clear();
   activeWriters.clear();
   ungroupedWriters.clear();
+}
+
+export const UNGROUPED_DANGLING_HINT =
+  'An ungrouped PCB write has an unknown outcome and may still land, so command-group begins and ' +
+  'other PCB writes on this PCB are refused. Inspect the PCB, then clear the marker with ' +
+  'easyeda_pcb_command_group action forget.';
+
+/**
+ * Record (unless a record already exists) a dangling marker for an ungrouped write whose
+ * outcome is unknown. Returns whether a marker is now tracked for this PCB.
+ */
+function markUngroupedDangling(pcbUuid: string, reason: string): boolean {
+  const key = scopedKey(pcbUuid);
+  const existing = groups.get(key);
+  if (existing) return existing.state === 'dangling';
+  groups.set(key, {
+    pcbUuid,
+    name: 'ungrouped PCB write',
+    owner: 'ungrouped-write',
+    state: 'dangling',
+    openedAt: Date.now(),
+    danglingReason: reason,
+  });
+  return true;
 }
 
 export const DANGLING_GROUP_HINT =
@@ -595,8 +623,8 @@ export interface PcbWriterAdmission {
   readonly groupId?: string;
   /**
    * The dispatched write's outcome is ambiguous (timeout, unknown verdict): mark exactly the
-   * joined group generation dangling. Call before release. Ungrouped: nothing to settle
-   * (returns false).
+   * joined group generation dangling, or (ungrouped) record an 'ungrouped-write' dangling
+   * marker so no begin can absorb the late write. Call before release.
    */
   settleAmbiguous(reason: string): boolean;
   /** Idempotent; call in `finally`. */
@@ -618,7 +646,11 @@ export function admitPcbWriter(pcbUuid: string): PcbWriterAdmission {
   const groupId = tracked?.groupId;
   if (groupId === undefined) {
     const writer = reserveUngroupedWriter(pcbUuid);
-    return { mechanism: 'none', settleAmbiguous: () => false, release: () => writer.release() };
+    return {
+      mechanism: 'none',
+      settleAmbiguous: (reason) => markUngroupedDangling(pcbUuid, reason),
+      release: () => writer.release(),
+    };
   }
   const writer = reserveExternalWriter(pcbUuid, groupId);
   return {
@@ -670,12 +702,18 @@ async function runInExternalGroup<T>(
 
 /** No group API: fn runs under the ungrouped-writer reservation taken in beginReserved. */
 async function runUngrouped<T>(
+  pcbUuid: string,
   writer: WriterReservation,
   fn: (handle: PcbCommandGroupHandle) => Promise<T>,
 ): Promise<PcbCommandGroupRun<T>> {
   const { handle } = makeHandle({ mechanism: 'none' });
   try {
     return { result: await fn(handle), mechanism: 'none', rollback: 'not_needed' };
+  } catch (err) {
+    // Same rule as a timeout inside a group: settled before the reservation is released.
+    if (isBridgeTimeout(err))
+      markUngroupedDangling(pcbUuid, `ungrouped PCB write timed out: ${errorText(err)}`);
+    throw err;
   } finally {
     writer.release();
   }
@@ -799,7 +837,7 @@ export async function runInPcbCommandGroup<T>(
   if (refusal) throw refusal;
   if (tracked?.groupId !== undefined) return runInExternalGroup(opts.pcbUuid, tracked.groupId, fn);
   const begin = await beginReserved(ctx, name, opts);
-  if (begin.mechanism === 'none') return runUngrouped(begin.writer, fn);
+  if (begin.mechanism === 'none') return runUngrouped(opts.pcbUuid, begin.writer, fn);
   const { handle, rollbackReason } = makeHandle(begin);
   let result: T;
   try {

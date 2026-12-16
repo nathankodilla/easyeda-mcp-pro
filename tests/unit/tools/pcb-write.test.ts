@@ -3,6 +3,7 @@ import { ToolRegistry, handleRegisteredToolCall } from '../../../src/tools/regis
 import { type ToolContext } from '../../../src/tools/types.js';
 import { registerPcbWriteTools } from '../../../src/tools/L1_pcb_write.js';
 import { EnvSchema } from '../../../src/config/env.js';
+import { resetPcbCommandGroupsForTests } from '../../../src/tools/pcb-command-group.js';
 
 const mmToPcbMil = (millimetres: number): number => millimetres / 0.0254;
 import {
@@ -25,6 +26,8 @@ describe('PCB Write Tools', () => {
     const config = EnvSchema.parse({ NODE_ENV: 'test' });
     registerPcbWriteTools(registry, config);
     resetGlobalTransactionManagerForTests();
+    // A rebuild with an unknown outcome leaves a session-scoped dangling marker.
+    resetPcbCommandGroupsForTests();
 
     bridgeCall = vi.fn();
 
