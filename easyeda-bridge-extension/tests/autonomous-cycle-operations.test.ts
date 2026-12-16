@@ -369,6 +369,109 @@ describe('pcb.importFromSchematic', () => {
     );
   });
 
+  const twoBoards = {
+    uuid: 'p1',
+    data: [
+      ...project.data,
+      {
+        name: 'Board2',
+        pcb: { uuid: 'pcb2', name: 'PCB2' },
+        schematic: { uuid: 'sch2', page: [{ uuid: 'page2', name: 'P2' }] },
+      },
+    ],
+  };
+  const focusOn = (uuid: string) => ({ uuid, parentProjectUuid: 'p1', documentType: 3 });
+
+  it('refuses when focus moves to another PCB of the project after the guard', async () => {
+    // The dispatcher guard passed on pcb1; focus is on pcb2 by the time the project is read.
+    const callFirst = nativeApi({
+      'dmt_Project.getCurrentProjectInfo': () => twoBoards,
+      'dmt_SelectControl.getCurrentDocumentInfo': () => focusOn('pcb2'),
+      'pcb_Document.importChanges': () => true,
+    });
+    await expect(
+      createProjectOperations({ callFirst }).importSchematicToPcb({
+        projectId: 'p1',
+        confirmWrite: true,
+        expectedPcbUuid: 'pcb1',
+        expectedProjectUuid: 'p1',
+      }),
+    ).resolves.toEqual({ success: false, status: 'target_document_changed', projectId: 'p1' });
+    expect(callFirst).not.toHaveBeenCalledWith(
+      ['pcb_Document.importChanges'],
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+
+  it.each([
+    ['pinned', { expectedPcbUuid: 'pcb1' }],
+    ['unpinned', {}],
+  ])('rechecks focus immediately before the native import (%s)', async (_label, pin) => {
+    let reads = 0;
+    const callFirst = nativeApi({
+      'dmt_Project.getCurrentProjectInfo': () => twoBoards,
+      'dmt_SelectControl.getCurrentDocumentInfo': () => focusOn(++reads === 1 ? 'pcb1' : 'pcb2'),
+      'pcb_Document.importChanges': () => true,
+    });
+    await expect(
+      createProjectOperations({ callFirst }).importSchematicToPcb({
+        projectId: 'p1',
+        confirmWrite: true,
+        ...pin,
+      }),
+    ).resolves.toEqual({
+      success: false,
+      status: 'target_document_changed',
+      projectId: 'p1',
+      pcbId: 'pcb1',
+    });
+    expect(callFirst).not.toHaveBeenCalledWith(
+      ['pcb_Document.importChanges'],
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+
+  it('imports the pinned PCB and rejects a contradictory project or blank pin', async () => {
+    const callFirst = nativeApi({
+      'dmt_Project.getCurrentProjectInfo': () => twoBoards,
+      'dmt_SelectControl.getCurrentDocumentInfo': () => focusOn('pcb2'),
+      'pcb_Document.importChanges': () => true,
+    });
+    const operations = createProjectOperations({ callFirst });
+    await expect(
+      operations.importSchematicToPcb({
+        projectId: 'p1',
+        confirmWrite: true,
+        expectedPcbUuid: ' ',
+      }),
+    ).resolves.toMatchObject({ success: false, status: 'invalid_expected_pcb' });
+    await expect(
+      operations.importSchematicToPcb({
+        projectId: 'p1',
+        confirmWrite: true,
+        expectedPcbUuid: 'pcb2',
+        expectedProjectUuid: 'p2',
+      }),
+    ).resolves.toMatchObject({ success: false, status: 'target_project_mismatch' });
+    expect(callFirst).not.toHaveBeenCalled();
+    await expect(
+      operations.importSchematicToPcb({
+        projectId: 'p1',
+        confirmWrite: true,
+        expectedPcbUuid: 'pcb2',
+      }),
+    ).resolves.toEqual({
+      success: true,
+      status: 'imported',
+      projectId: 'p1',
+      pcbId: 'pcb2',
+      schematicId: 'sch2',
+    });
+    expect(callFirst).toHaveBeenCalledWith(['pcb_Document.importChanges'], 'sch2', true);
+  });
+
   it('reports a native refusal instead of success', async () => {
     const callFirst = nativeApi({
       'dmt_Project.getCurrentProjectInfo': () => project,

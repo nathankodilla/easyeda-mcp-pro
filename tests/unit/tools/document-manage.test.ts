@@ -799,7 +799,7 @@ describe('R5 review #6: linked deletion resolves first and grades every inventor
     uuid: 's1',
     name: 'Module',
     parentBoardName: 'B1',
-    page: [{ uuid: 'pg1' }],
+    page: [{ uuid: 'pg1', parentSchematicUuid: 's1' }],
   };
   const linkedPcb = { uuid: 'p1', name: 'Module', parentBoardName: 'B1' };
   const deleteS1 = {
@@ -1091,7 +1091,7 @@ describe('R6 review #15: nested inventories', () => {
         ...common,
         'DMT_Pcb.getAllPcbsInfo': () => [linkedPcb],
         'DMT_Schematic.getAllSchematicsInfo': () => [
-          schematicWith([{ uuid: 'a' }], deleted ? changed : {}),
+          schematicWith([{ uuid: 'a', parentSchematicUuid: 's1' }], deleted ? changed : {}),
         ],
         'DMT_Pcb.deletePcb': () => {
           deleted = true;
@@ -1105,12 +1105,14 @@ describe('R6 review #15: nested inventories', () => {
   });
 
   it('is unknown when a counterpart page inventory changed, in either direction', async () => {
+    const a = { uuid: 'a', parentSchematicUuid: 's1' };
+    const b = { uuid: 'b', parentSchematicUuid: 's1' };
     for (const [before, afterPages] of [
-      [[{ uuid: 'a' }], [{ uuid: 'a' }, { uuid: 'b' }]],
-      [[{ uuid: 'a' }, { uuid: 'b' }], [{ uuid: 'a' }]],
+      [[a], [a, b]],
+      [[a, b], [a]],
       [
-        [{ uuid: 'a' }, { uuid: 'b' }],
-        [{ uuid: 'a' }, { uuid: 'a' }],
+        [a, b],
+        [a, a],
       ],
     ]) {
       let deleted = false;
@@ -1177,5 +1179,107 @@ describe('R6 review #15: nested inventories', () => {
     });
     const c = await changed.run(boardDelete);
     expect(c.writeOutcome).toBe('unknown');
+  });
+});
+
+describe('R7 review #20: nested relationships and the recomputed counterpart set', () => {
+  const page = (parentSchematicUuid: string) => ({ uuid: 'pg1', name: 'P1', parentSchematicUuid });
+  const schematic = (parent = 's1', extra: Record<string, unknown> = {}) => ({
+    uuid: 's1',
+    name: 'Module',
+    parentBoardName: 'B1',
+    page: [page(parent)],
+    ...extra,
+  });
+  const linkedPcb = { uuid: 'p1', name: 'Module', parentBoardName: 'B1' };
+  const deleteP1 = { kind: 'pcb', action: 'delete', uuid: 'p1', confirmName: 'Module', ...APPLY };
+
+  function rejectedPcbDelete(after: { schematics?: unknown[]; pcbs?: unknown[] }) {
+    let deleted = false;
+    return setup({
+      ...common,
+      'DMT_Pcb.getAllPcbsInfo': () => (deleted && after.pcbs ? after.pcbs : [linkedPcb]),
+      'DMT_Schematic.getAllSchematicsInfo': () =>
+        deleted && after.schematics ? after.schematics : [schematic()],
+      'DMT_Pcb.deletePcb': () => {
+        deleted = true;
+        return false;
+      },
+    });
+  }
+
+  it('is unknown when a retained counterpart page moved to another parent schematic', async () => {
+    const { run } = rejectedPcbDelete({ schematics: [schematic('s2')] });
+    const out = await run(deleteP1);
+    expect(out.writeOutcome).toBe('unknown');
+    expect(out.readBack).toMatchObject({ present: true, affectedPreserved: false });
+  });
+
+  it('is not_applied only when every nested relation reads back unchanged', async () => {
+    const { run } = rejectedPcbDelete({ schematics: [schematic('s1')] });
+    const out = await run(deleteP1);
+    expect(out).toMatchObject({ writeOutcome: 'not_applied', errorCode: 'NATIVE_DELETE_FAILED' });
+    expect(out.readBack).toMatchObject({ affectedPreserved: true });
+  });
+
+  it('is unknown when a document became a possible counterpart after the delete', async () => {
+    const extra = { uuid: 's9', name: 'Other', parentBoardName: 'B1', page: [] };
+    const { run } = rejectedPcbDelete({ schematics: [schematic(), extra] });
+    const out = await run(deleteP1);
+    expect(out.writeOutcome).toBe('unknown');
+    expect(out.readBack).toMatchObject({ affectedPreserved: false });
+  });
+
+  it('never treats an unobservable relationship value as unchanged', async () => {
+    const unobservable = schematic('s1', { parentProjectUuid: 'ERROR: getter threw' });
+    let deleted = false;
+    const { run } = setup({
+      ...common,
+      'DMT_Pcb.getAllPcbsInfo': () => [linkedPcb],
+      'DMT_Schematic.getAllSchematicsInfo': () => [unobservable],
+      'DMT_Pcb.deletePcb': () => {
+        deleted = true;
+        return false;
+      },
+    });
+    const out = await run(deleteP1);
+    expect(deleted).toBe(true);
+    expect(out.writeOutcome).toBe('unknown');
+  });
+
+  it('is unknown when board members swapped roles under a rejected board delete', async () => {
+    const board = {
+      name: 'B1',
+      pcb: { uuid: 'p1', name: 'Module' },
+      schematic: { uuid: 's1', name: 'Module', page: [page('s1')] },
+    };
+    const swapped = {
+      name: 'B1',
+      pcb: { uuid: 's1', name: 'Module' },
+      schematic: { uuid: 'p1', name: 'Module', page: [page('s1')] },
+    };
+    const boardDelete = {
+      kind: 'board',
+      action: 'delete',
+      boardName: 'B1',
+      confirmName: 'B1',
+      ...APPLY,
+    };
+    for (const [after, outcome] of [
+      [board, 'not_applied'],
+      [swapped, 'unknown'],
+    ] as const) {
+      let deleted = false;
+      const { run } = setup({
+        ...common,
+        'DMT_Board.getAllBoardsInfo': () => [deleted ? after : board],
+        'DMT_Board.deleteBoard': () => {
+          deleted = true;
+          return false;
+        },
+      });
+      const out = await run(boardDelete);
+      expect(out.writeOutcome).toBe(outcome);
+    }
   });
 });

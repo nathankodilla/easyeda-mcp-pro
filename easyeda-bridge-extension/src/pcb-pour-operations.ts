@@ -8,6 +8,7 @@ import {
   gradeReturnedFill,
   isInnerCopperLayer,
   layerSignature,
+  signaturesBySource,
   readPouredRecords,
   readPrimitiveState,
   returnedPouredByPour,
@@ -159,7 +160,17 @@ interface RollbackReadBack {
   pourAbsent: boolean | null;
   baselineIntact: boolean | null;
   layerCopperMatchesBaseline: boolean | null;
+  /** The complete Poured inventory on every layer equals the baseline inventory. */
+  copperMatchesBaseline: boolean | null;
+  /** No Poured record is attributed to a compensated (or any non-baseline) pour. */
+  sourceCopperAbsent: boolean | null;
 }
+
+const NO_COPPER_PROOF = {
+  layerCopperMatchesBaseline: null,
+  copperMatchesBaseline: null,
+  sourceCopperAbsent: null,
+} as const;
 
 const FILL_METHODS = new Set<FillMethod>(['solid', '45grid', '90grid']);
 const MAX_POINTS = 512;
@@ -641,7 +652,7 @@ export function createPcbPourOperations(
     run: PourRun,
     checkIds: readonly string[],
   ): Promise<RollbackReadBack> {
-    const none = { pourAbsent: null, baselineIntact: null, layerCopperMatchesBaseline: null };
+    const none = { pourAbsent: null, baselineIntact: null, ...NO_COPPER_PROOF };
     if (!(await held(run))) return none;
     const ids = await readIds(run.classes.pour);
     if (ids === TIMED_OUT) {
@@ -650,12 +661,31 @@ export function createPcbPourOperations(
     }
     const records = await readPouredRecords(run.classes.poured, readState);
     if (records === TIMED_OUT) noteTimeout(run, 'readback');
-    const layer = run.request.layer;
     return {
       ...idProof(run, ids, checkIds),
-      layerCopperMatchesBaseline: Array.isArray(records)
-        ? layerSignature(records, layer) === layerSignature(run.baselinePoured, layer)
-        : null,
+      ...(Array.isArray(records) ? copperProof(run, records, checkIds) : NO_COPPER_PROOF),
+    };
+  }
+
+  /** Copper restoration over the complete inventory of every layer: rebuilt copper may land on
+   * another layer than the pour's, so the requested layer alone never proves restoration. */
+  function copperProof(
+    run: PourRun,
+    records: readonly PouredRecord[],
+    checkIds: readonly string[],
+  ): Omit<RollbackReadBack, 'pourAbsent' | 'baselineIntact'> {
+    const layer = run.request.layer;
+    const all = (list: readonly PouredRecord[]) =>
+      JSON.stringify([...signaturesBySource(list)].sort(([a], [b]) => a.localeCompare(b)));
+    return {
+      layerCopperMatchesBaseline:
+        layerSignature(records, layer) === layerSignature(run.baselinePoured, layer),
+      copperMatchesBaseline: all(records) === all(run.baselinePoured),
+      sourceCopperAbsent: records.every(
+        (record) =>
+          record.pourId === undefined ||
+          (!checkIds.includes(record.pourId) && run.baselineIds.has(record.pourId)),
+      ),
     };
   }
 
@@ -664,7 +694,7 @@ export function createPcbPourOperations(
     const read = (await held(run)) ? await readIds(run.classes.pour) : undefined;
     if (read === TIMED_OUT) noteTimeout(run, 'inventory');
     const proof = idProof(run, idSet(read), checkIds);
-    run.rollbackReadBack = { ...proof, layerCopperMatchesBaseline: null };
+    run.rollbackReadBack = { ...proof, ...NO_COPPER_PROOF };
     run.rollback = run.rollbackReadBack.pourAbsent === true ? 'partial' : 'failed';
     return stopUnknown(run);
   }
@@ -712,6 +742,8 @@ export function createPcbPourOperations(
     const restored =
       proof.baselineIntact === true &&
       proof.layerCopperMatchesBaseline === true &&
+      proof.copperMatchesBaseline === true &&
+      proof.sourceCopperAbsent === true &&
       run.group.state !== 'dangling';
     if (proof.pourAbsent !== true) run.rollback = 'failed';
     else run.rollback = restored ? 'compensated' : 'partial';

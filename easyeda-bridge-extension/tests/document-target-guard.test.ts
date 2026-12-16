@@ -10,6 +10,14 @@ function makeDispatcher(focusedUuid: string, type = 3) {
   const getBomFile = vi.fn(async () => new Blob(['pcb bom'], { type: 'text/csv' }));
   const getGerberFile = vi.fn(async () => new Blob(['gerber']));
   const getPickAndPlaceFile = vi.fn(async () => new Blob(['placement']));
+  const getOpenDatabaseDoublePlusFile = vi.fn(async () => new Blob(['odb archive']));
+  const get3DFile = vi.fn(async () => new Blob(['step model']));
+  const getPdfFile = vi.fn(async () => new Blob(['%PDF-1.4 board']));
+  const getNetlistFile = vi.fn(async () => new Blob(['netlist']));
+  const getDxfFile = vi.fn(async () => new Blob(['dxf outline']));
+  const getPngFile = vi.fn(async () => new Blob(['png image']));
+  const getExportDocumentFile = vi.fn(async () => new Blob(['%PDF-1.4 schematic']));
+  const getSvgFile = vi.fn(async () => new Blob(['<svg/>']));
   const mutateTrack = vi.fn(async () => ({ getState_PrimitiveId: () => 'new-track' }));
   const deleteLine = vi.fn(async () => true);
   const autoRouting = vi.fn(async () => ({ success: true }));
@@ -33,7 +41,18 @@ function makeDispatcher(focusedUuid: string, type = 3) {
     DMT_Schematic: {
       getCurrentSchematicPageInfo: async () => ({ uuid: focusedUuid, name: 'Schematic page' }),
     },
-    PCB_ManufactureData: { getBomFile, getGerberFile, getPickAndPlaceFile },
+    PCB_ManufactureData: {
+      getBomFile,
+      getGerberFile,
+      getPickAndPlaceFile,
+      getOpenDatabaseDoublePlusFile,
+      get3DFile,
+      getPdfFile,
+      getNetlistFile,
+      getDxfFile,
+      getPngFile,
+    },
+    SCH_ManufactureData: { getExportDocumentFile, getNetlistFile, getSvgFile },
     PCB_PrimitiveComponent: {
       getAll: async () => [{ getState_AddIntoBom: () => true, getState_Designator: () => 'R1' }],
     },
@@ -57,6 +76,14 @@ function makeDispatcher(focusedUuid: string, type = 3) {
     getBomFile,
     getGerberFile,
     getPickAndPlaceFile,
+    getOpenDatabaseDoublePlusFile,
+    get3DFile,
+    getPdfFile,
+    getNetlistFile,
+    getDxfFile,
+    getPngFile,
+    getExportDocumentFile,
+    getSvgFile,
     mutateTrack,
     deleteLine,
     autoRouting,
@@ -359,6 +386,69 @@ describe('target document guard #946', () => {
       code: method === 'export.pickPlace' ? 'TARGET_CONTEXT_CHANGED' : 'CONTEXT_UNAVAILABLE',
     });
     expect(runtime[nativeMethod]).toHaveBeenCalledOnce();
+  });
+
+  // Every focus-dependent export route: a wrong expectation is refused before the native export,
+  // a focus change during the export is refused, and a match returns verified evidence.
+  it.each([
+    ['export.odb', {}, 'getOpenDatabaseDoublePlusFile', 3],
+    ['board.export3d', {}, 'get3DFile', 3],
+    ['export.pdf', { what: 'board' }, 'getPdfFile', 3],
+    ['export.pdf', { what: 'schematic' }, 'getExportDocumentFile', 1],
+    ['export.netlist', { format: 'pads' }, 'getNetlistFile', 3],
+    ['export.netlist', { format: 'pads' }, 'getNetlistFile', 1],
+    ['export.designFile', { kind: 'dxf' }, 'getDxfFile', 3],
+    ['export.designFile', { kind: 'pcb_png' }, 'getPngFile', 3],
+    ['export.designFile', { kind: 'schematic_svg' }, 'getSvgFile', 1],
+  ] as const)(
+    'guards %s %o with verified target evidence',
+    async (method, extra, nativeMethod, type) => {
+      const runtime = makeDispatcher('doc-a', type);
+      const key = type === 3 ? 'expectedPcbUuid' : 'expectedSchematicPageUuid';
+      const params = { projectId: 'project-1', expectedProjectUuid: 'project-1', ...extra };
+      await expect(
+        runtime.dispatcher.dispatch(method, { ...params, [key]: 'doc-b' }),
+      ).rejects.toMatchObject({ code: 'TARGET_DOCUMENT_MISMATCH' });
+      expect(runtime[nativeMethod]).not.toHaveBeenCalled();
+      await expect(
+        runtime.dispatcher.dispatch(method, { ...params, [key]: 'doc-a' }),
+      ).resolves.toMatchObject({
+        base64: expect.any(String),
+        targetDocument: {
+          uuid: 'doc-a',
+          projectUuid: 'project-1',
+          documentType: type === 3 ? 'pcb' : 'schematic',
+        },
+      });
+      runtime[nativeMethod].mockImplementationOnce(async () => {
+        runtime.getCurrentDocumentInfo.mockResolvedValue({
+          uuid: 'doc-b',
+          documentType: type,
+          parentProjectUuid: 'project-1',
+        });
+        return new Blob(['changed target']);
+      });
+      await expect(
+        runtime.dispatcher.dispatch(method, { ...params, [key]: 'doc-a' }),
+      ).rejects.toMatchObject({
+        code: expect.stringMatching(
+          /^(TARGET_CONTEXT_CHANGED|CONTEXT_UNAVAILABLE|PROJECT_MISMATCH|DOCUMENT_NOT_FOCUSED)$/,
+        ),
+      });
+    },
+  );
+
+  it.each([
+    ['board.getStackup', { expectedSchematicPageUuid: 'doc-a' }],
+    ['export.pdf', { what: 'schematic', expectedPcbUuid: 'doc-a' }],
+    ['export.designFile', { kind: 'schematic_svg', expectedPcbUuid: 'doc-a' }],
+    ['export.designFile', { kind: 'dxf', expectedSchematicPageUuid: 'doc-a' }],
+  ] as const)('refuses a %s expectation of the wrong document kind', async (method, extra) => {
+    const runtime = makeDispatcher('doc-a', 3);
+    await expect(
+      runtime.dispatcher.dispatch(method, { projectId: 'project-1', ...extra }),
+    ).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+    expect(runtime.getCurrentDocumentInfo).not.toHaveBeenCalled();
   });
 
   it('rejects dimension evidence when focus changes during the native read', async () => {
