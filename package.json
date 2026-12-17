@@ -74,6 +74,7 @@
     "bench": "vitest bench --run",
     "test:coverage": "vitest run --coverage",
     "test:extension": "pnpm --filter @easyeda-mcp-pro/bridge-extension test",
+    "bench:live-bridge": "tsx scripts/live-bridge-bench.mts",
     "smoke:easyeda": "tsx scripts/live-easyeda-smoke.mts",
     "smoke:ngspice": "tsx scripts/live-ngspice-smoke.mts",
     "verify:extension": "pnpm --filter @easyeda-mcp-pro/bridge-extension verify",
