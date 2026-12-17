@@ -443,16 +443,29 @@ function createdIds(data: Record<string, unknown>): string[] {
     .map((item) => item.primitive_id as string);
 }
 
-function deleteArgs(projectId: string, ids: readonly string[]): Record<string, unknown> {
+/**
+ * The extension deletes schematic text only on this EasyEDA Pro runtime, one text per request
+ * (refuseUnpersistedTextDeletion). On any other runtime the bench could create text it cannot
+ * remove, so the scenario refuses to start there.
+ */
+const TEXT_DELETE_RUNTIME = '4.1.105';
+
+function deleteArgs(projectId: string, primitiveId: string): Record<string, unknown> {
   return {
     projectId,
     confirmWrite: true,
-    operations: ids.map((primitiveId, index) => ({
-      operationId: `bench-delete-${index}`,
-      action: 'delete',
-      primitiveId,
-    })),
+    operations: [{ operationId: 'bench-delete-0', action: 'delete', primitiveId }],
   };
+}
+
+function assertTextDeletable(env: BenchEnv): void {
+  const version = env.instance.bridge.easyedaVersion;
+  if (version !== TEXT_DELETE_RUNTIME) {
+    throw new Error(
+      `Skipped: the extension deletes schematic text only on EasyEDA Pro ${TEXT_DELETE_RUNTIME} ` +
+        `(this is ${version ?? 'an unknown version'}), so created text could not be cleaned up.`,
+    );
+  }
 }
 
 async function textIdsPresent(env: BenchEnv, ids: readonly string[]): Promise<string[]> {
@@ -468,10 +481,10 @@ async function cleanUpTexts(env: BenchEnv, ids: readonly string[]): Promise<void
   let remaining: readonly string[] = ids;
   try {
     remaining = await textIdsPresent(env, ids);
-    if (remaining.length > 0) {
-      await callTool(env, 'easyeda_schematic_batch_write', deleteArgs(env.projectId, remaining));
-      remaining = await textIdsPresent(env, remaining);
+    for (const id of remaining) {
+      await callTool(env, 'easyeda_schematic_batch_write', deleteArgs(env.projectId, id));
     }
+    if (remaining.length > 0) remaining = await textIdsPresent(env, remaining);
   } catch (error) {
     env.leftovers.push(`Schematic text cleanup could not be verified: ${String(error)}`);
   }
@@ -480,6 +493,7 @@ async function cleanUpTexts(env: BenchEnv, ids: readonly string[]): Promise<void
 
 async function runSchematicTextScenario(env: BenchEnv): Promise<void> {
   await assertWritableProject(env);
+  assertTextDeletable(env);
   const count = env.options.texts;
   const created: string[] = [];
   try {
@@ -497,13 +511,18 @@ async function runSchematicTextScenario(env: BenchEnv): Promise<void> {
       const ids = createdIds(create.data);
       created.push(...ids);
       if (create.failed || ids.length === 0) break;
-      const removal = await measured(
-        env,
-        `schematic-text delete ${ids.length} (easyeda_schematic_batch_write)`,
-        'easyeda_schematic_batch_write',
-        deleteArgs(env.projectId, ids),
-      );
-      if (removal.failed) break;
+      let removalFailed = false;
+      for (const id of ids) {
+        const removal = await measured(
+          env,
+          'schematic-text delete 1 (easyeda_schematic_batch_write)',
+          'easyeda_schematic_batch_write',
+          deleteArgs(env.projectId, id),
+        );
+        removalFailed ||= removal.failed;
+        if (removalFailed) break;
+      }
+      if (removalFailed) break;
     }
   } finally {
     if (created.length > 0) await cleanUpTexts(env, created);
