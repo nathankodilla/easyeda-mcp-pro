@@ -138,6 +138,18 @@ describe('createServer', () => {
     expect(mocks.close).toHaveBeenCalledTimes(1);
   });
 
+  it('passes the result-size settings through to the tool context', async () => {
+    const instance = await createServer(
+      config({ MCP_RESULT_CONTENT: 'structured', MCP_ADVERTISE_OUTPUT_SCHEMAS: false }),
+    );
+
+    expect(instance.context.config).toMatchObject({
+      MCP_RESULT_CONTENT: 'structured',
+      MCP_ADVERTISE_OUTPUT_SCHEMAS: false,
+    });
+    await instance.shutdown();
+  });
+
   it('does not disclose environment-originated configuration in startup logs', async () => {
     const sensitiveProfile = 'PRIVATE_PROFILE_VALUE_DO_NOT_LOG';
     const instance = await createServer(
