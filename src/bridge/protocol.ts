@@ -124,6 +124,9 @@ export const BridgeResponseSchema = z.object({
     })
     .optional(),
   durationMs: z.number(),
+  /** Optional: time the extension spent executing the dispatched method, measured with a
+   *  high-resolution clock (ms, fractional). Absent from older extensions. */
+  nativeMs: z.number().nonnegative().optional(),
 });
 
 /**

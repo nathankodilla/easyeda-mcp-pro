@@ -14,3 +14,22 @@ export type {
   TimedMetricInput,
   VendorMetricsSnapshot,
 } from './metrics.js';
+export {
+  configureBridgeTraceFile,
+  createFileBridgeTraceSink,
+  isBridgeTraceEnabled,
+  setBridgeTraceSink,
+  splitBridgeTiming,
+  startBridgeCallTrace,
+  traceToolInvocation,
+} from './bridge-trace.js';
+export type {
+  BridgeCallFinish,
+  BridgeCallOutcome,
+  BridgeCallTrace,
+  BridgeCallTraceRecord,
+  BridgeTraceRecord,
+  BridgeTraceSink,
+  NativeTimingSource,
+  ToolInvocationTraceRecord,
+} from './bridge-trace.js';

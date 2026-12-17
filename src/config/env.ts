@@ -1,5 +1,5 @@
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 
 const DEFAULT_DATA_DIR = join(homedir(), '.easyeda-mcp-pro');
@@ -93,6 +93,16 @@ const EnvObjectSchema = z.object({
           .filter(Boolean)
           .every((entry) => /^mcp\.[A-Za-z0-9][A-Za-z0-9_.-]{0,119}\*?$|^mcp\.\*$/.test(entry)),
       'BRIDGE_EXTENSION_RPC_TOPICS entries must be mcp.<name> topics or mcp.<prefix>* patterns.',
+    ),
+
+  // Opt-in bridge latency trace: one JSON line per bridge call and per tool invocation is
+  // appended to this absolute path (see docs/observability-budgets.md#measuring). Empty = off.
+  BRIDGE_TRACE_FILE: z
+    .string()
+    .default('')
+    .refine(
+      (value) => value === '' || (isAbsolute(value) && !value.includes('\0')),
+      'BRIDGE_TRACE_FILE must be empty or an absolute file path.',
     ),
 
   DATA_DIR: z.string().default(DEFAULT_DATA_DIR),

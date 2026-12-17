@@ -1,4 +1,5 @@
 import { evaluateLatencyBudget, type ObservabilityCategory } from './budgets.js';
+import { traceToolInvocation } from './bridge-trace.js';
 
 export interface TimedMetricInput {
   category: ObservabilityCategory;
@@ -98,6 +99,14 @@ export class MetricsCollector {
     stats.maxDurationMs = Math.max(stats.maxDurationMs, input.durationMs);
     this.categoryStats.set(input.category, stats);
     return event;
+  }
+
+  /**
+   * Attribute the bridge calls made while fn runs to one tool invocation for the opt-in
+   * BRIDGE_TRACE_FILE trace. A pass-through (one branch) when tracing is disabled.
+   */
+  traceInvocation<T>(tool: string, fn: () => Promise<T>): Promise<T> {
+    return traceToolInvocation(tool, fn);
   }
 
   recordCache(result: 'hit' | 'miss' | 'write' | 'delete'): void {

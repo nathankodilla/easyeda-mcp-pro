@@ -18,7 +18,12 @@ import { SERVER_VERSION } from '../config/version.js';
 import { normalizeApiClassName } from './api-path-policy.js';
 import { NativeZoneHostWriterCoordinator } from './native-zone-host-writer.js';
 import { HostNativeZoneReservationService } from './host-native-zone-service.js';
-import { getGlobalMetricsCollector } from '../observability/index.js';
+import {
+  configureBridgeTraceFile,
+  getGlobalMetricsCollector,
+  startBridgeCallTrace,
+  type BridgeCallTrace,
+} from '../observability/index.js';
 import {
   BridgeListenerOwnership,
   BridgeOwnershipConflictError,
@@ -245,6 +250,8 @@ interface PendingRequest {
   startedAt: number;
   /** The request's own timeout; the stale sweep must not cut it shorter. */
   timeoutMs: number;
+  /** Present only while BRIDGE_TRACE_FILE tracing is enabled. */
+  trace?: BridgeCallTrace;
 }
 
 interface PairingEntry {
@@ -299,6 +306,7 @@ export class BridgeManager extends EventEmitter {
   constructor(config: EnvConfig, nativeZoneCoordinator = new NativeZoneHostWriterCoordinator()) {
     super();
     this.config = config;
+    configureBridgeTraceFile(config.BRIDGE_TRACE_FILE);
     this._methodRegistryHash = this.computeMethodRegistryHash();
     this.nativeZoneHostReservation = new HostNativeZoneReservationService(nativeZoneCoordinator);
   }
@@ -760,7 +768,10 @@ export class BridgeManager extends EventEmitter {
     >();
     const aggregateCap = this.config.BRIDGE_MAX_PAYLOAD_SIZE * CHUNK_AGGREGATE_MULTIPLIER;
 
-    const routeParsed = (data: { type?: string } & Record<string, unknown>): void => {
+    const routeParsed = (
+      data: { type?: string } & Record<string, unknown>,
+      bytes: number,
+    ): void => {
       if (data.type === 'handshake') {
         this.handleHandshake(ws, data);
       } else if (data.type === 'request') {
@@ -771,7 +782,7 @@ export class BridgeManager extends EventEmitter {
         // any other local client must not resolve req_N or mask a zombie.
         logger.debug({ type: data.type }, 'ignoring message from non-session bridge client');
       } else if (data.type === 'response') {
-        this.handleResponse(data as unknown as BridgeResponse);
+        this.handleResponse(data as unknown as BridgeResponse, bytes);
       } else if (data.type === 'heartbeat') {
         this._lastHeartbeatMs = Date.now();
         this.emit('heartbeat', data.timestamp);
@@ -841,7 +852,7 @@ export class BridgeManager extends EventEmitter {
       if (assembly.received === assembly.total) {
         chunkAssemblies.delete(id);
         try {
-          routeParsed(JSON.parse(assembly.chunks.join('')));
+          routeParsed(JSON.parse(assembly.chunks.join('')), assembly.bytes);
         } catch (err) {
           logger.error({ err, id }, 'failed to parse reassembled chunked payload');
         }
@@ -896,7 +907,7 @@ export class BridgeManager extends EventEmitter {
           handleChunk(data);
           return;
         }
-        routeParsed(data);
+        routeParsed(data, rawSize);
       } catch (err) {
         logger.error({ err }, 'bridge message processing error');
       }
@@ -1205,6 +1216,8 @@ export class BridgeManager extends EventEmitter {
     const startedAt = Date.now();
     const responseTimeoutMs =
       timeoutMs + this.config.BRIDGE_WAIT_FOR_EDA_MS + FOLLOWER_RESPONSE_TIMEOUT_GRACE_MS;
+    // The owner process measures native time; a follower sees only its relayed round trip.
+    const trace = startBridgeCallTrace(method, undefined, 'follower-relay');
     try {
       const result = await client.call<TResult>(
         method,
@@ -1218,6 +1231,7 @@ export class BridgeManager extends EventEmitter {
         durationMs: Date.now() - startedAt,
         ok: true,
       });
+      trace?.finish({ outcome: 'ok' });
       return result;
     } catch (error) {
       getGlobalMetricsCollector().recordTimed({
@@ -1226,6 +1240,7 @@ export class BridgeManager extends EventEmitter {
         durationMs: Date.now() - startedAt,
         ok: false,
       });
+      trace?.finish({ outcome: 'error' });
       throw error;
     }
   }
@@ -1292,10 +1307,12 @@ export class BridgeManager extends EventEmitter {
       traceparent: opts?.traceparent,
     });
     assertRpcRequestBudget(method, message, this.config.BRIDGE_MAX_PAYLOAD_SIZE);
+    const trace = startBridgeCallTrace(method, message);
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.requestMap.delete(id);
+        trace?.finish({ outcome: 'timeout' });
         getGlobalMetricsCollector().recordTimed({
           category:
             method.startsWith('export.') || method.startsWith('board.export')
@@ -1315,6 +1332,7 @@ export class BridgeManager extends EventEmitter {
         method,
         startedAt: Date.now(),
         timeoutMs,
+        trace,
       });
 
       ws.send(message);
@@ -1387,7 +1405,7 @@ export class BridgeManager extends EventEmitter {
     this.emit('disconnected', reason ?? 'unknown');
   }
 
-  private handleResponse(data: BridgeResponse): void {
+  private handleResponse(data: BridgeResponse, responseBytes: number): void {
     const entry = this.requestMap.get(data.id);
     if (!entry) {
       getLogger().warn({ requestId: data.id }, 'received response for unknown request');
@@ -1396,6 +1414,12 @@ export class BridgeManager extends EventEmitter {
 
     clearTimeout(entry.timer);
     this.requestMap.delete(data.id);
+    entry.trace?.finish({
+      outcome: data.ok ? 'ok' : 'error',
+      responseBytes,
+      nativeMs: data.nativeMs,
+      durationMs: data.durationMs,
+    });
     const durationMs = Date.now() - entry.startedAt;
     getGlobalMetricsCollector().recordTimed({
       category:
@@ -1429,6 +1453,7 @@ export class BridgeManager extends EventEmitter {
   private rejectPending(error: Error): void {
     for (const [, entry] of this.requestMap) {
       clearTimeout(entry.timer);
+      entry.trace?.finish({ outcome: 'error' });
       entry.reject(error);
     }
     this.requestMap.clear();
@@ -1535,6 +1560,7 @@ export class BridgeManager extends EventEmitter {
             'stale sweep cleaning up expired request',
           );
           clearTimeout(entry.timer);
+          entry.trace?.finish({ outcome: 'timeout' });
           entry.reject(new Error(`Bridge request "${entry.method}" expired (stale sweep)`));
           this.requestMap.delete(id);
         }

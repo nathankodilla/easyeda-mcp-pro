@@ -37,6 +37,7 @@ describe('MCP Registry environment metadata', () => {
       'BRIDGE_HOT_SWAP_CHUNK_BYTES',
       'BRIDGE_HOT_SWAP_ENABLED',
       'BRIDGE_HOT_SWAP_WATCH',
+      'BRIDGE_TRACE_FILE',
     ]);
   });
 
