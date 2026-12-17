@@ -77,6 +77,49 @@ Configure this in your client environment configuration:
 
 ---
 
+## Tool result size controls
+
+Successful tool results are returned as `structuredContent` plus the same JSON, compact (no
+indentation), in a text block, as the MCP specification recommends for clients that only read
+text. Two settings change that for clients that were explicitly tested with another shape:
+
+| Variable                       | Default | Values                       | Effect                                                                                                                                                                                                                    |
+| :----------------------------- | :------ | :--------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `MCP_RESULT_CONTENT`           | `both`  | `both`, `text`, `structured` | `text` drops `structuredContent` (and therefore stops advertising `outputSchema`, which requires it); `structured` drops the JSON text block. Error results always keep both: the code and message stay readable as text. |
+| `MCP_ADVERTISE_OUTPUT_SCHEMAS` | `true`  | boolean literal              | `false` omits `outputSchema` from `tools/list` (it is a large share of the listing). The server still validates every result strictly against the tool's output schema before returning it.                               |
+
+### List projection: `fields` and `format`
+
+Large list reads accept two optional controls: `easyeda_pcb_components`, `easyeda_pcb_tracks`,
+`easyeda_pcb_vias`, `easyeda_pcb_pours`, `easyeda_pcb_fills`, `easyeda_pcb_regions`,
+`easyeda_schematic_components`, `easyeda_schematic_wires`, `easyeda_schematic_nets` and
+`easyeda_drc_details`.
+
+- `fields`: item field names to keep, for example `["designator", "x", "y", "layer"]`. An unknown
+  name is refused with `ERR_INVALID_INPUT`, which lists the valid names; nothing is run.
+- `format: "rows"`: the list becomes `{ "columns": [...], "rows": [[...], ...] }`, one array per
+  item in column order; `null` marks a value the item does not have.
+
+Projection only reshapes the items of that one list, after the complete result has been
+validated against the tool's output schema. Every other field is returned unchanged: totals,
+paging (`offset`, `limit`, `nextOffset`, `hasMore`), `truncated`, `complete`, `not_available`,
+error and outcome fields, and `units`. Unit-bearing field names are never renamed. The advertised
+output schema of these tools accepts full items, partial items and the rows form.
+
+### Paged list reads
+
+`easyeda_schematic_nets` (default 50, max 200 nets) and `easyeda_bom_generate` (default 100, max
+500 entries) return one page: `total` / `total_entries` count the complete list, and `nextOffset`
+is the `offset` of the next page, `null` on the last one. Call again with `offset: nextOffset`
+until it is `null`. The PCB list tools, schematic components/wires and DRC details were already
+paged with `limit`/`offset`.
+
+`pnpm measure:tokens` prints the `tools/list` size per profile and the size of representative
+results (default, `fields`, `rows`) through a real MCP SDK client with fixture data; set
+`MCP_RESULT_CONTENT` / `MCP_ADVERTISE_OUTPUT_SCHEMAS` to measure the other modes.
+
+---
+
 ## Feature maturity and reserved settings
 
 A variable being accepted by the environment schema does not necessarily mean that a runtime
