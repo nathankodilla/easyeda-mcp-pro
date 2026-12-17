@@ -6,6 +6,7 @@ import {
   parseWriteMode,
   omitWriteControls,
   writePlanResponse,
+  writeModeSchema,
   type WriteMode,
 } from './transaction.js';
 import { type ToolProfile, getEnabledProfiles } from '../config/profiles.js';
@@ -147,12 +148,42 @@ const REMOTE_RELAY_CONTROL_SHAPE = {
     .describe('Approved Remote Relay action id required for write, export, and destructive calls.'),
 };
 
-function registeredInputSchema(tool: ToolDefinition, context: ToolContext): z.ZodType {
-  if (context.config.MCP_BRIDGE_BACKEND !== 'remote_relay') return tool.inputSchema;
-  if (tool.inputSchema instanceof z.ZodObject) {
-    return tool.inputSchema.safeExtend(REMOTE_RELAY_CONTROL_SHAPE);
+/**
+ * Registry-owned writeMode control. The MCP SDK validates arguments against the advertised
+ * schema before the registry sees them, so a tool whose own schema lacks writeMode would have it
+ * stripped (or rejected by a strict schema) and a requested preview would silently become an
+ * apply. Every tool with a side effect therefore advertises writeMode, and the registry answers
+ * any non-apply writeMode before the handler runs.
+ */
+const WRITE_MODE_CONTROL_SHAPE = {
+  writeMode: writeModeSchema
+    .optional()
+    .describe('plan/preview/verify: return a plan and execute nothing. apply (default): execute.'),
+};
+
+function hasSideEffect(tool: ToolDefinition): boolean {
+  return tool.confirmWrite || sideEffectForTool(tool) !== 'read-only';
+}
+
+function declaresWriteMode(tool: ToolDefinition): boolean {
+  return tool.inputSchema instanceof z.ZodObject && 'writeMode' in tool.inputSchema.shape;
+}
+
+function withControls(schema: z.ZodType, shape: z.ZodRawShape): z.ZodType {
+  return schema instanceof z.ZodObject
+    ? schema.safeExtend(shape)
+    : z.intersection(schema, z.object(shape));
+}
+
+export function registeredInputSchema(tool: ToolDefinition, context: ToolContext): z.ZodType {
+  let schema: z.ZodType = tool.inputSchema;
+  if (hasSideEffect(tool) && !declaresWriteMode(tool)) {
+    schema = withControls(schema, WRITE_MODE_CONTROL_SHAPE);
   }
-  return z.intersection(tool.inputSchema, z.object(REMOTE_RELAY_CONTROL_SHAPE));
+  if (context.config.MCP_BRIDGE_BACKEND === 'remote_relay') {
+    schema = withControls(schema, REMOTE_RELAY_CONTROL_SHAPE);
+  }
+  return schema;
 }
 
 type RemoteGatewayFailure = Extract<RemoteGatewayToolResult, { ok: false }>;
@@ -498,10 +529,21 @@ function omitRemoteRelayControls(input: unknown): unknown {
   return domainInput;
 }
 
-function domainInputForTool(context: ToolContext, input: unknown): unknown {
+function omitRegistryWriteMode(tool: ToolDefinition, input: unknown): unknown {
+  if (declaresWriteMode(tool) || !isPlainRecord(input) || !('writeMode' in input)) return input;
+  const { writeMode: _writeMode, ...domainInput } = input;
+  return domainInput;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function domainInputForTool(context: ToolContext, input: unknown, tool: ToolDefinition): unknown {
+  const withoutWriteMode = omitRegistryWriteMode(tool, input);
   return context.config.MCP_BRIDGE_BACKEND === 'remote_relay'
-    ? omitRemoteRelayControls(input)
-    : input;
+    ? omitRemoteRelayControls(withoutWriteMode)
+    : withoutWriteMode;
 }
 
 export function sideEffectForTool(tool: ToolDefinition): ToolSideEffect {
@@ -945,8 +987,10 @@ function writePlanningResponse(
   writeMode: WriteMode,
   requiredScopes: string[],
 ) {
-  if (!tool.confirmWrite || writeMode === 'apply') return undefined;
-  const domainInput = rawRecord(domainInputForTool(context, raw));
+  if (writeMode === 'apply') return undefined;
+  if (!tool.confirmWrite)
+    return hasSideEffect(tool) ? noPreviewResponse(tool, writeMode) : undefined;
+  const domainInput = rawRecord(domainInputForTool(context, raw, tool));
   const parsedPlan = tool.inputSchema.safeParse({ ...domainInput, confirmWrite: true });
   if (!parsedPlan.success) {
     return structuredErrorResponse({
@@ -956,6 +1000,20 @@ function writePlanningResponse(
     });
   }
   return writePlanResponse(tool, writeMode, omitWriteControls(parsedPlan.data), requiredScopes);
+}
+
+/** A side-effecting tool without a confirmWrite plan path never runs for a non-apply writeMode. */
+function noPreviewResponse(tool: ToolDefinition, writeMode: WriteMode) {
+  return structuredErrorResponse({
+    errorCode: ErrorCodes.INVALID_INPUT,
+    message: `Tool "${tool.name}" has no ${writeMode} mode; nothing was executed. Omit writeMode or use writeMode="apply" to run it.`,
+    details: {
+      toolName: tool.name,
+      writeMode,
+      executed: false,
+      sideEffect: sideEffectForTool(tool),
+    },
+  });
 }
 
 function confirmWriteResponse(tool: ToolDefinition, raw: Record<string, unknown>) {
@@ -1210,7 +1268,7 @@ export async function handleRegisteredToolCall(
     const confirmError = confirmWriteResponse(tool, raw);
     if (confirmError) return confirmError;
 
-    const parsed = tool.inputSchema.parse(domainInputForTool(context, input) ?? {});
+    const parsed = tool.inputSchema.parse(domainInputForTool(context, input, tool) ?? {});
     const refusal = tool.preflightRefusal?.(context, parsed);
     if (refusal !== undefined) return formatToolSuccess(tool, refusal);
     const result = await executeToolWithMetrics(context, tool, raw, extra, parsed);

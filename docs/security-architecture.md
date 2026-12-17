@@ -152,6 +152,8 @@ Mutation tools also support a registry-level write transaction flow through `wri
 - `writeMode=apply` is the default execution mode and still requires `confirmWrite=true`.
 - `writeMode=verify` returns a non-mutating verification checkpoint; callers should follow it with read-only diagnostics after applying a change.
 
+The registry adds `writeMode` to the advertised input schema of every tool with a side effect, because the MCP SDK validates arguments against that schema before the registry runs: without it, a requested preview would be stripped (or rejected by a strict schema) and could execute as an apply. Side-effecting tools without a `confirmWrite` plan path (exports, focus and selection changes) refuse a non-apply `writeMode` and execute nothing. `tests/unit/tools/write-mode-preview.test.ts` exercises this through a real SDK client and server.
+
 The safe sequence for agents is: plan → preview → user confirmation → apply with `confirmWrite=true` → verify with read-only checks.
 
 ### Agent schematic write safety loop
