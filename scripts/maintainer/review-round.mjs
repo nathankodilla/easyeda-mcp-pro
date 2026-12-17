@@ -114,11 +114,14 @@ const git = async (args) => {
   return { ...result, output: result.output.trim() };
 };
 
-const tailErrors = (text, limit = 25) => {
-  const lines = text.split(/\r?\n/).filter((line) => line.trim() !== '');
-  const interesting = lines.filter((line) => /error|fail|✗|×|exceeds|ERR_|FAILED/i.test(line));
-  return (interesting.length > 0 ? interesting : lines).slice(-limit).join('\n');
-};
+// Drops pnpm/lifecycle boilerplate so the summary shows the actual failure.
+const BOILERPLATE = /^\s*(?:\$ |\[?ELIFECYCLE|Runtime preflight passed|>|\s*$)/;
+const tailErrors = (text, limit = 20) =>
+  text
+    .split(/\r?\n/)
+    .filter((line) => !BOILERPLATE.test(line))
+    .slice(-limit)
+    .join('\n');
 
 const formatSeconds = (ms) => `${Math.round(ms / 1000)}s`;
 
@@ -203,44 +206,54 @@ const pushBranch = async () => {
   return result.code === 0;
 };
 
+const GATE_STEPS = [
+  ['docs-capability', 'pnpm', ['generate:capability-docs']],
+  ['docs-tools', 'pnpm', ['generate:tools-doc']],
+  ['verify', 'pnpm', ['verify']],
+  ['build-extension', 'pnpm', ['build:extension']],
+  ['verify-extension', 'pnpm', ['verify:extension']],
+];
+
+const runGateSteps = async (summary, logDir, skip) => {
+  for (const [name, command, args] of GATE_STEPS) {
+    if (skip.has(name)) continue;
+    if (!(await step(summary, logDir, name, command, args))) return false;
+  }
+  return true;
+};
+
+const runSizeCheck = async (summary, logDir, rebase) => {
+  if (await step(summary, logDir, 'size', 'pnpm', ['check:extension-size'])) return true;
+  if (!rebase) return false;
+  summary.budgetChanges = rebaseBudget();
+  console.log(`budget rebased: ${summary.budgetChanges.join('; ') || 'no change'}`);
+  return step(summary, logDir, 'size-rebased', 'pnpm', ['check:extension-size']);
+};
+
+/** Runs every gate; server.json (rewritten by packaging steps) is restored afterwards. */
+const runAllChecks = async (summary, logDir, flags) => {
+  const skip = new Set(typeof flags.skip === 'string' ? flags.skip.split(',') : []);
+  const serverJson = join(ROOT, 'server.json');
+  const serverJsonBefore = existsSync(serverJson) ? readFileSync(serverJson) : null;
+  try {
+    if (!(await runGateSteps(summary, logDir, skip))) return false;
+    return (
+      skip.has('size') || (await runSizeCheck(summary, logDir, Boolean(flags['rebase-budget'])))
+    );
+  } finally {
+    if (serverJsonBefore) writeFileSync(serverJson, serverJsonBefore);
+  }
+};
+
 const runGates = async (flags) => {
   const logDir = makeLogDir(flags);
-  const skip = new Set(typeof flags.skip === 'string' ? flags.skip.split(',') : []);
   const summary = {
     command: 'gates',
     head: (await git(['rev-parse', '--short', 'HEAD'])).output,
     steps: [],
     budgetChanges: [],
   };
-  const serverJson = join(ROOT, 'server.json');
-  const serverJsonBefore = existsSync(serverJson) ? readFileSync(serverJson) : null;
-  let passed = true;
-  try {
-    const steps = [
-      ['docs-capability', 'pnpm', ['generate:capability-docs']],
-      ['docs-tools', 'pnpm', ['generate:tools-doc']],
-      ['verify', 'pnpm', ['verify']],
-      ['build-extension', 'pnpm', ['build:extension']],
-      ['verify-extension', 'pnpm', ['verify:extension']],
-    ];
-    for (const [name, command, args] of steps) {
-      if (skip.has(name)) continue;
-      if (!(await step(summary, logDir, name, command, args))) {
-        passed = false;
-        break;
-      }
-    }
-    if (passed && !skip.has('size')) {
-      passed = await step(summary, logDir, 'size', 'pnpm', ['check:extension-size']);
-      if (!passed && flags['rebase-budget']) {
-        summary.budgetChanges = rebaseBudget();
-        console.log(`budget rebased: ${summary.budgetChanges.join('; ') || 'no change'}`);
-        passed = await step(summary, logDir, 'size-rebased', 'pnpm', ['check:extension-size']);
-      }
-    }
-  } finally {
-    if (serverJsonBefore) writeFileSync(serverJson, serverJsonBefore);
-  }
+  let passed = await runAllChecks(summary, logDir, flags);
   if (passed && flags.commit) passed = await commitGenerated(summary);
   if (passed && flags.push) passed = await pushBranch();
   summary.passed = passed;
