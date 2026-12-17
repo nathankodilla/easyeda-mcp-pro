@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import { z } from 'zod';
 import { type ToolDefinition, type ToolContext } from './types.js';
 import { type EnvConfig } from '../config/env.js';
+import { pageInputShape, pageOutputShape, pageParams, slicePage } from './list-page.js';
 
 function bomEntryCount(result: unknown): number {
   if (Array.isArray(result)) return result.length;
@@ -25,6 +26,8 @@ function physicalBomQuantity(entry: { quantity?: unknown }): number {
 }
 
 const INLINE_BOM_MAX_BYTES = 256 * 1024;
+const BOM_PAGE_DEFAULT = 100;
+const BOM_PAGE_MAX = 500;
 const BOM_COLUMNS = [
   'reference',
   'value',
@@ -157,13 +160,14 @@ function registerBomCoreTools(
     name: 'easyeda_bom_generate',
     title: 'Generate BOM',
     description:
-      'Generate a bill of materials for the project with grouping and formatting options.',
+      'Generate a bill of materials for the project with grouping and formatting options. ' +
+      'Entries are paged: limit (default 100, max 500) and offset; total_entries counts all entries and nextOffset (null on the last page) is the offset of the next page.',
     profile: 'core',
     evidence: ['official-docs'],
     risk: 'low',
     confirmWrite: false,
     group: 'bom',
-    version: '1.0.0',
+    version: '1.1.0',
     annotations: {
       readOnlyHint: true,
       idempotentHint: true,
@@ -172,6 +176,7 @@ function registerBomCoreTools(
       projectId: z.string(),
       format: z.enum(['csv', 'json', 'xlsx']).default('json'),
       groupBy: z.enum(['value', 'lcsc', 'footprint']).default('value'),
+      ...pageInputShape(BOM_PAGE_DEFAULT, BOM_PAGE_MAX),
     }),
     outputSchema: z.object({
       project_id: z.string(),
@@ -189,6 +194,7 @@ function registerBomCoreTools(
         }),
       ),
       total_entries: z.number().int().nonnegative(),
+      ...pageOutputShape,
       not_available: z.boolean().optional(),
       error_code: z.string().optional(),
       error: z.string().optional(),
@@ -199,6 +205,7 @@ function registerBomCoreTools(
         format: string;
         groupBy: string;
       };
+      const { limit, offset } = pageParams(params, BOM_PAGE_DEFAULT, BOM_PAGE_MAX);
       try {
         const result = await ctx.bridge.call('bom.generate', { projectId, format, groupBy });
         const entries = result as Array<{
@@ -211,11 +218,12 @@ function registerBomCoreTools(
           mpn?: string;
         }>;
         const validEntries = (entries ?? []).filter((entry) => entry.reference?.trim());
+        const { page, ...paging } = slicePage(validEntries, offset, limit);
         return {
           project_id: projectId,
           format,
           group_by: groupBy,
-          entries: validEntries.map((e) => ({
+          entries: page.map((e) => ({
             reference: e.reference ?? '',
             value: e.value ?? '',
             footprint: e.footprint ?? '',
@@ -225,6 +233,7 @@ function registerBomCoreTools(
             mpn: e.mpn,
           })),
           total_entries: validEntries.length,
+          ...paging,
         };
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -234,6 +243,9 @@ function registerBomCoreTools(
           group_by: groupBy,
           entries: [],
           total_entries: 0,
+          offset,
+          limit,
+          nextOffset: null,
           not_available: true,
           ...(message.startsWith('BOM_IDENTITY_AMBIGUOUS:')
             ? {

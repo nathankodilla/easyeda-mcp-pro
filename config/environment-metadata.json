@@ -72,6 +72,21 @@
       "status": "experimental"
     },
     {
+      "name": "MCP_RESULT_CONTENT",
+      "description": "Successful tool result representation: both (structuredContent plus compact JSON text, default), text, or structured. Change only for a client tested with that mode.",
+      "format": "string",
+      "defaultSource": "runtime",
+      "status": "active",
+      "choices": ["both", "text", "structured"]
+    },
+    {
+      "name": "MCP_ADVERTISE_OUTPUT_SCHEMAS",
+      "description": "Advertise tool outputSchemas in tools/list (default true); strict server-side output validation always runs.",
+      "format": "boolean",
+      "defaultSource": "runtime",
+      "status": "active"
+    },
+    {
       "name": "TRANSPORT",
       "description": "Server transport mode (stdio or http)",
       "format": "string",

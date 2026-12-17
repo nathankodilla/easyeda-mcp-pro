@@ -36,15 +36,11 @@ export const TARGET_CONTROL_SHAPE = {
     .trim()
     .min(1)
     .optional()
-    .describe(
-      'Run against this schematic page or PCB of the open project: it is focused for the call (its tab may stay open), then the previous tab is re-activated.',
-    ),
+    .describe('Run on this schematic page or PCB of the open project (focused for the call).'),
   restoreFocus: z
     .boolean()
     .optional()
-    .describe(
-      'With targetDocumentUuid: re-activate the previously focused tab afterwards (default true).',
-    ),
+    .describe('With targetDocumentUuid: re-activate the previous tab afterwards (default true).'),
 };
 
 export const DOCUMENT_TARGET_RESULT = z.object({
