@@ -646,6 +646,23 @@ describe('extension loader lifecycle source', () => {
     );
   });
 
+  it('returns the native execution time of each dispatched request in the response envelope', async () => {
+    HarnessSocket.localBehavior = 'success';
+    const { extension } = await loadExtension({ withWebSocket: true });
+    await extension.connect();
+    const socket = HarnessSocket.instances[0];
+    // performance.now() is read once before and once after dispatch, per request.
+    const clock = [1000, 1012.3456, 2000, 2000.25];
+    vi.stubGlobal('performance', { now: () => clock.shift() ?? 5000 });
+
+    const ok = await sendLocalRequest(socket, 'timed-ok', 'system.loaderStatus');
+    expect(ok).toMatchObject({ id: 'timed-ok', ok: true, nativeMs: 12.346 });
+    expect(ok.durationMs).toEqual(expect.any(Number));
+
+    const failed = await sendLocalRequest(socket, 'timed-error', 'no.such.method');
+    expect(failed).toMatchObject({ id: 'timed-error', ok: false, nativeMs: 0.25 });
+  });
+
   it('stops automatic scanning when another editor owns the local bridge, then allows explicit Connect', async () => {
     HarnessSocket.localBehavior = 'pending';
     const { extension, toasts } = await loadExtension({ autoConnect: true, withWebSocket: true });

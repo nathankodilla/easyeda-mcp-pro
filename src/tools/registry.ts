@@ -1085,9 +1085,9 @@ async function executeToolWithMetrics(
         ready.assertBindingCurrent?.();
         return runToolHandler(ready.context, tool, parsed);
       });
-    const resultWithTarget = lockMode
-      ? await withDocumentFocusLock(ready.commandGroupScope ?? 'local', lockMode, run)
-      : await run();
+    const resultWithTarget = await getGlobalMetricsCollector().traceInvocation(tool.name, () =>
+      lockMode ? withDocumentFocusLock(ready.commandGroupScope ?? 'local', lockMode, run) : run(),
+    );
     assertNoTerminalRelayFailure(prepared);
     getGlobalMetricsCollector().recordTimed({
       category: categoryForTool(tool),

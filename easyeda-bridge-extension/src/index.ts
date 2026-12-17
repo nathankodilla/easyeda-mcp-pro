@@ -170,6 +170,8 @@ interface BridgeResponse {
     data?: unknown;
   };
   durationMs: number;
+  /** High-resolution dispatch time (ms) so the server can split native from transport cost. */
+  nativeMs?: number;
 }
 
 interface SocketHandle {
@@ -1277,8 +1279,16 @@ function bridgeErrorMessage(error: unknown): string {
   return String(error);
 }
 
+/** Milliseconds since `start` (from `monotonicMs`), rounded to µs; falls back to Date.now. */
+function monotonicMs(start = 0): number {
+  const clock = (globalThis as { performance?: { now?: () => number } }).performance;
+  const now = typeof clock?.now === 'function' ? clock.now() : Date.now();
+  return Math.round((now - start) * 1000) / 1000;
+}
+
 async function handleRequest(message: BridgeRequest): Promise<void> {
   const startedAt = Date.now();
+  const nativeStartedAt = monotonicMs();
   try {
     // Loader-level methods (hot swap, loader status) are handled before the
     // dispatcher so a broken pushed dispatcher can always be replaced.
@@ -1292,6 +1302,7 @@ async function handleRequest(message: BridgeRequest): Promise<void> {
       ok: true,
       result: result as JsonValue,
       durationMs: Date.now() - startedAt,
+      nativeMs: monotonicMs(nativeStartedAt),
     });
   } catch (error) {
     const record = isRecord(error) ? error : {};
@@ -1306,6 +1317,7 @@ async function handleRequest(message: BridgeRequest): Promise<void> {
         data: record.data,
       },
       durationMs: Date.now() - startedAt,
+      nativeMs: monotonicMs(nativeStartedAt),
     };
     send(response as unknown as JsonValue);
   }

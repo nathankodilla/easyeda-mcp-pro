@@ -15,6 +15,11 @@
       "name": "BRIDGE_HOT_SWAP_CHUNK_BYTES",
       "classification": "development-only",
       "reason": "Development-only hot-swap transfer chunk size used only by the local dispatcher loop."
+    },
+    {
+      "name": "BRIDGE_TRACE_FILE",
+      "classification": "development-only",
+      "reason": "Opt-in bridge latency trace path (JSON Lines of per-call native/transport timing) for local measurement; off by default and not a public installation setting."
     }
   ],
   "variables": [
