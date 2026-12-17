@@ -102,6 +102,7 @@
     "test:coverage:ci": "node -e \"require('node:fs').mkdirSync('reports',{recursive:true})\" && vitest run --coverage --reporter=default --reporter=junit --outputFile.junit=reports/server.junit.xml",
     "test:extension:ci": "node -e \"require('node:fs').mkdirSync('reports',{recursive:true})\" && pnpm --filter @easyeda-mcp-pro/bridge-extension exec vitest run --coverage --reporter=default --reporter=junit --outputFile.junit=../reports/extension.junit.xml",
     "check:extension-size": "node scripts/check-extension-size-budget.mjs",
+    "round": "node scripts/maintainer/review-round.mjs",
     "validate:codecov": "curl --fail-with-body --silent --show-error --retry 3 --retry-all-errors --data-binary @codecov.yml https://codecov.io/validate",
     "runtime:check": "node scripts/check-runtime.mjs --require-pnpm",
     "preverify": "pnpm runtime:check",
