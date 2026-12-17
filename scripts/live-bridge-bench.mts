@@ -34,6 +34,12 @@ import {
   type ParsedBridgeTrace,
   type RunSample,
 } from '../src/observability/bridge-trace-summary.ts';
+import {
+  listProjectPcbs,
+  listProjectSchematicPages,
+  readCurrentProjectUuid,
+  readFocusedDocument,
+} from '../src/tools/document-targeting.ts';
 
 const READ_SCENARIOS = [
   'project-list',
@@ -74,7 +80,13 @@ interface BenchEnv {
   samples: Map<string, RunSample[]>;
   errors: Map<string, string>;
   leftovers: string[];
+  /** Domain of the document the bench focused last (focus switches are never timed). */
+  focusedDomain?: DocumentDomain;
+  /** Document UUID focused before the bench switched documents ('' when none). */
+  originalFocus?: string;
 }
+
+type DocumentDomain = 'pcb' | 'schematic';
 
 let interrupted = false;
 
@@ -271,9 +283,9 @@ function readScenarioCall(env: BenchEnv, name: string): [string, Record<string, 
     case 'pcb-tracks':
       return ['easyeda_pcb_tracks', { projectId: env.projectId, limit: 200 }];
     case 'schematic-components':
-      return ['easyeda_schematic_components', { projectId: 'active', limit: 500 }];
+      return ['easyeda_schematic_components', { projectId: env.projectId, limit: 500 }];
     case 'schematic-nets':
-      return ['easyeda_schematic_nets', { projectId: 'active' }];
+      return ['easyeda_schematic_nets', { projectId: env.projectId }];
     default:
       return ['easyeda_drc_details', { source: 'last', limit: 100, offset: 0 }];
   }
@@ -431,9 +443,9 @@ function createdIds(data: Record<string, unknown>): string[] {
     .map((item) => item.primitive_id as string);
 }
 
-function deleteArgs(ids: readonly string[]): Record<string, unknown> {
+function deleteArgs(projectId: string, ids: readonly string[]): Record<string, unknown> {
   return {
-    projectId: 'active',
+    projectId,
     confirmWrite: true,
     operations: ids.map((primitiveId, index) => ({
       operationId: `bench-delete-${index}`,
@@ -457,7 +469,7 @@ async function cleanUpTexts(env: BenchEnv, ids: readonly string[]): Promise<void
   try {
     remaining = await textIdsPresent(env, ids);
     if (remaining.length > 0) {
-      await callTool(env, 'easyeda_schematic_batch_write', deleteArgs(remaining));
+      await callTool(env, 'easyeda_schematic_batch_write', deleteArgs(env.projectId, remaining));
       remaining = await textIdsPresent(env, remaining);
     }
   } catch (error) {
@@ -477,7 +489,7 @@ async function runSchematicTextScenario(env: BenchEnv): Promise<void> {
         `schematic-text create ${count} (easyeda_schematic_batch_write)`,
         'easyeda_schematic_batch_write',
         {
-          projectId: 'active',
+          projectId: env.projectId,
           confirmWrite: true,
           operations: textOperations(`MCP_BENCH_${Date.now()}`, count),
         },
@@ -489,7 +501,7 @@ async function runSchematicTextScenario(env: BenchEnv): Promise<void> {
         env,
         `schematic-text delete ${ids.length} (easyeda_schematic_batch_write)`,
         'easyeda_schematic_batch_write',
-        deleteArgs(ids),
+        deleteArgs(env.projectId, ids),
       );
       if (removal.failed) break;
     }
@@ -498,8 +510,52 @@ async function runSchematicTextScenario(env: BenchEnv): Promise<void> {
   }
 }
 
+function scenarioDomain(name: string): DocumentDomain | undefined {
+  if (name.startsWith('pcb-')) return 'pcb';
+  if (name.startsWith('schematic-')) return 'schematic';
+  return undefined;
+}
+
+async function activateDocument(env: BenchEnv, documentId: string): Promise<void> {
+  const { failed, message } = await callTool(env, 'easyeda_document_activate', {
+    projectId: env.projectId,
+    documentId,
+  });
+  if (failed) throw new Error(`Could not focus document ${documentId}: ${message ?? 'failed'}`);
+}
+
+/**
+ * PCB and schematic tools read the focused document, so focus the project's first PCB or
+ * schematic page before a scenario of that domain. Untimed: measured() skips its trace lines.
+ */
+async function focusDomain(env: BenchEnv, domain: DocumentDomain): Promise<void> {
+  if (env.focusedDomain === domain) return;
+  const ctx = env.instance.context;
+  env.originalFocus ??= (await readFocusedDocument(ctx))?.uuid ?? '';
+  const projectUuid = (await readCurrentProjectUuid(ctx)) ?? env.projectId;
+  const documents =
+    domain === 'pcb'
+      ? await listProjectPcbs(ctx, projectUuid)
+      : await listProjectSchematicPages(ctx);
+  const target = documents[0];
+  if (target === undefined) throw new Error(`The open project has no ${domain} document.`);
+  console.error(`Focusing ${domain} document "${target.name}" (untimed)...`);
+  await activateDocument(env, target.uuid);
+  env.focusedDomain = domain;
+}
+
+async function restoreOriginalFocus(env: BenchEnv): Promise<void> {
+  if (!env.originalFocus || env.focusedDomain === undefined) return;
+  await activateDocument(env, env.originalFocus).catch((error: unknown) => {
+    const reason = error instanceof Error ? error.message : String(error);
+    console.error(`WARNING: could not re-focus the original tab: ${reason}`);
+  });
+}
+
 async function runScenario(env: BenchEnv, name: string): Promise<void> {
   try {
+    const domain = scenarioDomain(name);
+    if (domain !== undefined) await focusDomain(env, domain);
     if (name === 'pcb-place-batch') await runPcbPlaceScenario(env);
     else if (name === 'schematic-text') await runSchematicTextScenario(env);
     else await runReadScenario(env, name);
@@ -588,6 +644,7 @@ async function bench(options: BenchOptions): Promise<number> {
       console.error(`Running ${name}...`);
       await runScenario(env, name);
     }
+    await restoreOriginalFocus(env);
     env.cursor.readNew();
     report(env, tracePath);
   } finally {
