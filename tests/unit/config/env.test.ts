@@ -190,6 +190,7 @@ describe('EnvSchema', () => {
       .map(([key]) => key);
 
     expect(booleanKeys).toEqual([
+      'MCP_ADVERTISE_OUTPUT_SCHEMAS',
       'HTTP_AUTH_DISABLED',
       'MCP_TASKS_ENABLED',
       'MCP_APPS_ENABLED',

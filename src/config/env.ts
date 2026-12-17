@@ -48,6 +48,11 @@ const EnvObjectSchema = z.object({
   MCP_PROTOCOL_VERSION: z.string().default('2025-11-25'),
   MCP_BRIDGE_BACKEND: z.enum(['local_bridge', 'remote_relay']).default('local_bridge'),
   MCP_REMOTE_SESSION_ID: z.string().default(''),
+  // Wire representation of successful tool results: both (structuredContent + compact JSON
+  // text, MCP-recommended), text, or structured. Only for clients explicitly tested otherwise.
+  MCP_RESULT_CONTENT: z.enum(['both', 'text', 'structured']).default('both'),
+  // Advertise tool outputSchemas in tools/list. Internal strict output validation always runs.
+  MCP_ADVERTISE_OUTPUT_SCHEMAS: envBoolean().default(true),
 
   TRANSPORT: z.enum(['stdio', 'http']).default('stdio'),
   HTTP_HOST: z.string().default('127.0.0.1'),

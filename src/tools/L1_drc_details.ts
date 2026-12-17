@@ -433,6 +433,7 @@ const drcDetailsTool: ToolDefinition<typeof inputSchema, typeof outputSchema> = 
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   inputSchema,
   outputSchema,
+  listProjection: { listKey: 'violations' },
   handler: async (ctx, input) => handleDrcDetails(ctx, input),
 };
 

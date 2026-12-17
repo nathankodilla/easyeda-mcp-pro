@@ -1,7 +1,10 @@
 import type { McpServer } from '@modelcontextprotocol/server';
 import { type ToolDefinition, type ToolContext, type ToolSideEffect } from './types.js';
 import {
+  advertisesOutputSchemas,
+  applyResultContentMode,
   registeredOutputSchema,
+  resultContentModeFor,
   getRawInput,
   parseWriteMode,
   omitWriteControls,
@@ -42,6 +45,17 @@ import {
 } from './document-scope.js';
 import { isDocumentFocusBusyError, withDocumentFocusLock } from './document-focus-lock.js';
 import { isPcbWriterRefusedError } from './pcb-writer-admission.js';
+import {
+  LIST_PROJECTION_CONTROL_SHAPE,
+  assertListProjectionDeclaration,
+  isListProjectable,
+  isListProjectionError,
+  omitListProjectionControls,
+  parseListProjection,
+  projectListResult,
+  withListProjectionOutput,
+  type ListProjectionRequest,
+} from './list-projection.js';
 
 // ── Structured error codes ────────────────────────────────────────────────
 
@@ -74,15 +88,13 @@ const DOCUMENT_TARGET_CONTROLS = {
     .trim()
     .min(1)
     .optional()
-    .describe('Expected focused PCB document UUID; reject a different focused PCB before a write.'),
+    .describe('Refuse the write unless this PCB is focused.'),
   expectedSchematicPageUuid: z
     .string()
     .trim()
     .min(1)
     .optional()
-    .describe(
-      'Expected focused schematic page UUID; reject a different focused page before a write.',
-    ),
+    .describe('Refuse the write unless this schematic page is focused.'),
 };
 
 function isDocumentWriteTool(tool: ToolDefinition): boolean {
@@ -183,7 +195,17 @@ export function registeredInputSchema(tool: ToolDefinition, context: ToolContext
   if (context.config.MCP_BRIDGE_BACKEND === 'remote_relay') {
     schema = withControls(schema, REMOTE_RELAY_CONTROL_SHAPE);
   }
+  if (isListProjectable(tool)) schema = withControls(schema, LIST_PROJECTION_CONTROL_SHAPE);
   return schema;
+}
+
+/** Advertised output schema, or undefined when output schemas are not advertised. */
+export function advertisedOutputSchema(
+  tool: ToolDefinition,
+  context: ToolContext,
+): z.ZodType | undefined {
+  if (!advertisesOutputSchemas(context.config)) return undefined;
+  return withListProjectionOutput(tool, registeredOutputSchema(tool));
 }
 
 type RemoteGatewayFailure = Extract<RemoteGatewayToolResult, { ok: false }>;
@@ -540,7 +562,7 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function domainInputForTool(context: ToolContext, input: unknown, tool: ToolDefinition): unknown {
-  const withoutWriteMode = omitRegistryWriteMode(tool, input);
+  const withoutWriteMode = omitRegistryWriteMode(tool, omitListProjectionControls(tool, input));
   return context.config.MCP_BRIDGE_BACKEND === 'remote_relay'
     ? omitRemoteRelayControls(withoutWriteMode)
     : withoutWriteMode;
@@ -1087,7 +1109,15 @@ async function executeToolWithMetrics(
   }
 }
 
-function formatToolSuccess(tool: ToolDefinition, result: unknown) {
+/**
+ * Validate the complete result strictly against the tool's own outputSchema, then project the
+ * declared list if requested. The text block carries the same JSON, compact.
+ */
+function formatToolSuccess(
+  tool: ToolDefinition,
+  result: unknown,
+  projection?: ListProjectionRequest,
+) {
   const output = tool.outputSchema.safeParse(result);
   if (!output.success) {
     return structuredErrorResponse({
@@ -1098,10 +1128,13 @@ function formatToolSuccess(tool: ToolDefinition, result: unknown) {
   }
 
   const images = tool.imageContent?.(output.data) ?? [];
-  const responseData =
+  const responseData = projectListResult(
+    tool,
     images.length > 0 && tool.imageContentOmitFields?.length
       ? omitFields(output.data, tool.imageContentOmitFields)
-      : output.data;
+      : output.data,
+    projection,
+  );
   const structuredContent =
     typeof responseData === 'object' && responseData !== null
       ? (responseData as Record<string, unknown>)
@@ -1109,7 +1142,7 @@ function formatToolSuccess(tool: ToolDefinition, result: unknown) {
   return {
     structuredContent,
     content: [
-      { type: 'text' as const, text: JSON.stringify(responseData, null, 2) },
+      { type: 'text' as const, text: JSON.stringify(responseData) },
       ...images.map((image) => ({
         type: 'image' as const,
         data: image.data,
@@ -1262,6 +1295,11 @@ export async function handleRegisteredToolCall(
     const scopeError = forbiddenScopeResponse(context, tool, requiredScopes);
     if (scopeError) return scopeError;
 
+    const projection = parseListProjection(tool, raw);
+    if (isListProjectionError(projection)) {
+      return structuredErrorResponse({ errorCode: ErrorCodes.INVALID_INPUT, ...projection });
+    }
+
     const planned = writePlanningResponse(context, tool, raw, writeMode, requiredScopes);
     if (planned) return planned;
 
@@ -1270,9 +1308,9 @@ export async function handleRegisteredToolCall(
 
     const parsed = tool.inputSchema.parse(domainInputForTool(context, input, tool) ?? {});
     const refusal = tool.preflightRefusal?.(context, parsed);
-    if (refusal !== undefined) return formatToolSuccess(tool, refusal);
+    if (refusal !== undefined) return formatToolSuccess(tool, refusal, projection);
     const result = await executeToolWithMetrics(context, tool, raw, extra, parsed);
-    return formatToolSuccess(tool, result);
+    return formatToolSuccess(tool, result, projection);
   } catch (err) {
     return toolFailureResponse(tool, context, err);
   }
@@ -1309,7 +1347,9 @@ export class ToolRegistry {
     if (this.tools.has(definition.name)) {
       throw new Error(`Tool "${definition.name}" is already registered.`);
     }
-    this.tools.set(definition.name, withDocumentControls(definition as unknown as ToolDefinition));
+    const tool = withDocumentControls(definition as unknown as ToolDefinition);
+    assertListProjectionDeclaration(tool);
+    this.tools.set(definition.name, tool);
   }
 
   get(name: string): ToolDefinition | undefined {
@@ -1330,23 +1370,30 @@ export class ToolRegistry {
    *    - confirmWrite gate  (rejects calls that omit the required acknowledgment)
    *    - structured error codes
    *    - bridge‑disconnected friendly error interception
+   *    - MCP_RESULT_CONTENT / MCP_ADVERTISE_OUTPUT_SCHEMAS wire shaping
    */
   registerAllOnServer(server: McpServer, context: ToolContext): void {
     const hostedMetadata = hostedOAuthMetadataUrl(context);
+    const contentMode = resultContentModeFor(context.config);
     for (const tool of this.getEnabledTools()) {
+      const outputSchema = advertisedOutputSchema(tool, context);
       server.registerTool(
         tool.name,
         {
           title: tool.title,
           description: tool.description,
           inputSchema: registeredInputSchema(tool, context),
-          outputSchema: registeredOutputSchema(tool),
+          ...(outputSchema ? { outputSchema } : {}),
           annotations: tool.annotations,
           ...(hostedMetadata
             ? { _meta: { securitySchemes: [{ type: 'oauth2', scopes: hostedOAuthScopes(tool) }] } }
             : {}),
         },
-        async (input: unknown, ctx: unknown) => handleRegisteredToolCall(tool, context, input, ctx),
+        async (input: unknown, ctx: unknown) =>
+          applyResultContentMode(
+            await handleRegisteredToolCall(tool, context, input, ctx),
+            contentMode,
+          ),
       );
     }
   }

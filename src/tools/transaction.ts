@@ -91,8 +91,49 @@ export function writePlanResponse(
   const structuredContent = writePlanOutputSchema.parse({ success: true, transaction });
   return {
     structuredContent,
-    content: [{ type: 'text' as const, text: JSON.stringify(structuredContent, null, 2) }],
+    content: [{ type: 'text' as const, text: JSON.stringify(structuredContent) }],
   };
+}
+
+// ── Result content representation ────────────────────────────────────────────
+
+/**
+ * Which representations a successful tool result carries on the wire (MCP_RESULT_CONTENT).
+ * `both` (default): structuredContent plus the same JSON, compact, in a text block, as the MCP
+ * spec recommends for clients that read only text. `text`: text block only (the output schema
+ * is then not advertised, because a declared outputSchema requires structuredContent).
+ * `structured`: structuredContent only. Error results always keep both.
+ */
+export const resultContentModeSchema = z.enum(['both', 'text', 'structured']);
+export type ResultContentMode = z.infer<typeof resultContentModeSchema>;
+
+export function resultContentModeFor(config: Record<string, unknown>): ResultContentMode {
+  const value = config.MCP_RESULT_CONTENT;
+  return value === undefined ? 'both' : resultContentModeSchema.parse(value);
+}
+
+/** Advertised outputSchema: on unless disabled, and never without structuredContent. */
+export function advertisesOutputSchemas(config: Record<string, unknown>): boolean {
+  return config.MCP_ADVERTISE_OUTPUT_SCHEMAS !== false && resultContentModeFor(config) !== 'text';
+}
+
+interface ToolResultEnvelope {
+  isError?: boolean;
+  structuredContent?: Record<string, unknown>;
+  content: Array<{ type: string }>;
+}
+
+/** Shape a successful result for the wire; error results are returned unchanged. */
+export function applyResultContentMode<T extends ToolResultEnvelope>(
+  result: T,
+  mode: ResultContentMode,
+): T {
+  if (mode === 'both' || result.isError === true) return result;
+  if (mode === 'text') {
+    const { structuredContent: _structuredContent, ...textOnly } = result;
+    return textOnly as T;
+  }
+  return { ...result, content: result.content.filter((block) => block.type !== 'text') };
 }
 
 const openConfirmWriteOutputSchema = z.object({}).passthrough();

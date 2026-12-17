@@ -17,6 +17,7 @@ import {
   withSchematicReadScope,
 } from './schematic-read-scope.js';
 import { formatSchematicSheetInfo } from './schematic-sheet-info.js';
+import { pageInputShape, pageOutputShape, pageParams, slicePage } from './list-page.js';
 import {
   collisionScanErrorMessage,
   scanSheetForPinCollisionsDetailed,
@@ -227,6 +228,88 @@ function componentCountFromReadback(result: unknown): number | undefined {
   return undefined;
 }
 
+const NETS_PAGE_DEFAULT = 50;
+const NETS_PAGE_MAX = 200;
+
+const schematicNetSchema = z.object({
+  net_name: z.string(),
+  raw_net_name: z.string(),
+  canonical_net_name: z.string(),
+  net_kind: z.enum(['signal', 'power', 'ground', 'power-flag', 'unnamed']),
+  normalization_rules: z.array(z.string()),
+  imported_alias: z.boolean(),
+  node_count: z.number().int().nonnegative(),
+  nodes: z.array(
+    z.object({
+      component_ref: z.string(),
+      pin: z.string(),
+    }),
+  ),
+});
+
+type BridgeNet = { netName?: string; nodes?: Array<{ component?: string; pin?: string }> };
+
+function schematicNetEntry(net: BridgeNet) {
+  const normalized = normalizeNetName(net.netName ?? '');
+  return {
+    net_name: net.netName ?? '',
+    raw_net_name: normalized.rawNetName,
+    canonical_net_name: normalized.canonicalNetName,
+    net_kind: normalized.kind,
+    normalization_rules: normalized.rules,
+    imported_alias: normalized.imported,
+    node_count: net.nodes?.length ?? 0,
+    nodes: (net.nodes ?? []).map((node) => ({
+      component_ref: node.component ?? '',
+      pin: node.pin ?? '',
+    })),
+  };
+}
+
+/** Reads every net (the bridge has no paging), then returns one page of normalized nets. */
+async function listSchematicNets(ctx: ToolContext, params: unknown) {
+  const { projectId } = params as { projectId: string };
+  const { limit, offset } = pageParams(params, NETS_PAGE_DEFAULT, NETS_PAGE_MAX);
+  const { scope, pageUuid } = schematicReadScopeInputSchema.parse(params);
+  try {
+    assertSchematicReadScopeSupported(
+      scope,
+      pageUuid,
+      ['focused'],
+      'schematic.listNets',
+      'page-aware-net-read',
+    );
+    const observation = await readStable(
+      () =>
+        ctx.bridge.call('schematic.listNets', {
+          projectId,
+          ...schematicReadBridgeParams(scope, pageUuid),
+        }),
+      stableReadOptions,
+    );
+    const nets = (observation.value as BridgeNet[] | undefined) ?? [];
+    const { page, ...paging } = slicePage(nets, offset, limit);
+    return {
+      project_id: projectId,
+      nets: page.map(schematicNetEntry),
+      total: nets.length,
+      ...paging,
+      read_consistency: { stable: observation.stable, attempts: observation.attempts },
+      ...readScopeResult(scope, 'schematic.listNets'),
+    };
+  } catch (err) {
+    return {
+      project_id: projectId,
+      nets: [],
+      total: 0,
+      offset,
+      limit,
+      nextOffset: null,
+      ...schematicReadUnavailable(err),
+    };
+  }
+}
+
 function registerSchematicReadTools(
   registry: { register: (def: ToolDefinition) => void },
   _config: EnvConfig,
@@ -235,13 +318,14 @@ function registerSchematicReadTools(
     name: 'easyeda_schematic_nets',
     title: 'List schematic nets',
     description:
-      'List nets from the current schematic context. Explicit focused scope is supported; page/all_pages scopes fail closed on EasyEDA Pro 3.2.149.',
+      'List nets from the current schematic context, paged: limit (default 50, max 200) and offset; total counts all nets and nextOffset (null on the last page) is the offset of the next page. ' +
+      'Explicit focused scope is supported; page/all_pages scopes fail closed on EasyEDA Pro 3.2.149.',
     profile: 'core',
     evidence: ['official-docs'],
     risk: 'low',
     confirmWrite: false,
     group: 'schematic',
-    version: '1.0.0',
+    version: '1.1.0',
     annotations: {
       readOnlyHint: true,
       idempotentHint: true,
@@ -249,28 +333,14 @@ function registerSchematicReadTools(
     inputSchema: withSchematicReadScope(
       z.object({
         projectId: z.string().describe('The project/schematic ID'),
+        ...pageInputShape(NETS_PAGE_DEFAULT, NETS_PAGE_MAX),
       }),
     ),
     outputSchema: z.object({
       project_id: z.string(),
-      nets: z.array(
-        z.object({
-          net_name: z.string(),
-          raw_net_name: z.string(),
-          canonical_net_name: z.string(),
-          net_kind: z.enum(['signal', 'power', 'ground', 'power-flag', 'unnamed']),
-          normalization_rules: z.array(z.string()),
-          imported_alias: z.boolean(),
-          node_count: z.number().int().nonnegative(),
-          nodes: z.array(
-            z.object({
-              component_ref: z.string(),
-              pin: z.string(),
-            }),
-          ),
-        }),
-      ),
+      nets: z.array(schematicNetSchema),
       total: z.number().int().nonnegative(),
+      ...pageOutputShape,
       read_consistency: readConsistencySchema.optional(),
       read_scope: readScopeOutputSchema.optional(),
       not_available: z.boolean().optional(),
@@ -278,64 +348,8 @@ function registerSchematicReadTools(
       error_data: scopeErrorDataSchema.optional(),
       error: z.string().optional(),
     }),
-    handler: async (ctx: ToolContext, params: unknown) => {
-      const { projectId } = params as { projectId: string };
-      const { scope, pageUuid } = schematicReadScopeInputSchema.parse(params);
-      try {
-        assertSchematicReadScopeSupported(
-          scope,
-          pageUuid,
-          ['focused'],
-          'schematic.listNets',
-          'page-aware-net-read',
-        );
-        const observation = await readStable(
-          () =>
-            ctx.bridge.call('schematic.listNets', {
-              projectId,
-              ...schematicReadBridgeParams(scope, pageUuid),
-            }),
-          stableReadOptions,
-        );
-        const result = observation.value;
-        const nets = result as Array<{
-          netName?: string;
-          nodes?: Array<{ component?: string; pin?: string }>;
-        }>;
-        return {
-          project_id: projectId,
-          nets: (nets ?? []).map((n) => {
-            const normalized = normalizeNetName(n.netName ?? '');
-            return {
-              net_name: n.netName ?? '',
-              raw_net_name: normalized.rawNetName,
-              canonical_net_name: normalized.canonicalNetName,
-              net_kind: normalized.kind,
-              normalization_rules: normalized.rules,
-              imported_alias: normalized.imported,
-              node_count: n.nodes?.length ?? 0,
-              nodes: (n.nodes ?? []).map((nd) => ({
-                component_ref: nd.component ?? '',
-                pin: nd.pin ?? '',
-              })),
-            };
-          }),
-          total: nets?.length ?? 0,
-          read_consistency: {
-            stable: observation.stable,
-            attempts: observation.attempts,
-          },
-          ...readScopeResult(scope, 'schematic.listNets'),
-        };
-      } catch (err) {
-        return {
-          project_id: projectId,
-          nets: [],
-          total: 0,
-          ...schematicReadUnavailable(err),
-        };
-      }
-    },
+    listProjection: { listKey: 'nets' },
+    handler: listSchematicNets,
   });
 
   registry.register({
@@ -411,6 +425,7 @@ function registerSchematicReadTools(
       error_data: scopeErrorDataSchema.optional(),
       error: z.string().optional(),
     }),
+    listProjection: { listKey: 'components' },
     handler: async (ctx: ToolContext, params: unknown) => {
       const { projectId, limit, offset } = params as {
         projectId: string;
@@ -556,6 +571,7 @@ function registerSchematicReadTools(
       error_data: scopeErrorDataSchema.optional(),
       error: z.string().optional(),
     }),
+    listProjection: { listKey: 'wires' },
     handler: async (ctx: ToolContext, params: unknown) => {
       const { projectId, limit, offset } = params as {
         projectId: string;

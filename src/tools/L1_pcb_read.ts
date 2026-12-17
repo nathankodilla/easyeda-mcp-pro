@@ -275,6 +275,7 @@ function registerPcbListTool(
       not_available: z.boolean().optional(),
       error: z.string().optional(),
     }),
+    listProjection: { listKey: opts.listKey },
     handler: makePcbListHandler(opts.bridgeMethod, opts.listKey, opts.mapItem),
   });
 }

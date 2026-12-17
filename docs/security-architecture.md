@@ -290,6 +290,23 @@ not pin to a document (`FOCUS_RESTORE_FAILED`). These owner refusals are reporte
 
 The `ToolRegistry` enforces unique tool names at registration time — duplicate registration throws an error, preventing tool shadowing or override attacks.
 
+### 3.5 Result shaping does not weaken validation
+
+Token-saving controls change only the shape of successful results, never what is checked
+(details in the [Configuration Guide](guide/configuration.md#tool-result-size-controls)):
+
+- Every result is validated strictly against the tool's own output schema before anything else,
+  in every `MCP_RESULT_CONTENT` / `MCP_ADVERTISE_OUTPUT_SCHEMAS` mode; a mismatch is
+  `ERR_TOOL_OUTPUT_INVALID`.
+- `MCP_RESULT_CONTENT` is applied only on the MCP wire. Error results (including the Remote
+  Relay approval text that carries `remoteApprovalId`) always keep their text and structured
+  forms, and in-process callers such as Tasks always receive both.
+- `fields` / `format` projection reshapes only the items of a read tool's declared list, after
+  validation. Availability, completeness, truncation, paging, outcome and unit fields are never
+  removed, and unknown field names are refused before the tool runs. Registration refuses a
+  projection on any tool that is not read-only, so write results and their verification fields
+  are never reshaped.
+
 ---
 
 ## 4. Network Security
