@@ -79,6 +79,7 @@
     "verify:extension": "pnpm --filter @easyeda-mcp-pro/bridge-extension verify",
     "inspector": "pnpm build && npx @modelcontextprotocol/inspector node dist/index.js",
     "generate:tools-doc": "tsx scripts/generate-tools-doc.ts",
+    "measure:tokens": "tsx scripts/measure-token-surface.mts",
     "generate:compatibility": "node scripts/generate-easyeda-compatibility.mjs",
     "check:compatibility": "node scripts/generate-easyeda-compatibility.mjs --check",
     "verify:tool-coverage": "tsx scripts/verify-tool-coverage.mts",
