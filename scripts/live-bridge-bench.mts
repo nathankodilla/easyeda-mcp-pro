@@ -421,13 +421,17 @@ async function runPcbPlaceScenario(env: BenchEnv): Promise<void> {
   }
 }
 
+/**
+ * Bench text goes in the top-left of the default A4 frame (1170 x 825, bottom-left origin, title
+ * block bottom-right), ten per row, so anything left behind is visible on the sheet.
+ */
 function textOperations(tag: string, count: number): Record<string, unknown>[] {
   return Array.from({ length: count }, (_, index) => ({
     operationId: `bench-text-${index}`,
     action: 'create',
     primitiveKind: 'text',
-    x: 5000 + index * 100,
-    y: 5000,
+    x: 100 + (index % 10) * 100,
+    y: Math.max(100, 750 - Math.floor(index / 10) * 30),
     content: `${tag}_${index}`,
     color: '#000000',
     fontName: 'Arial',
