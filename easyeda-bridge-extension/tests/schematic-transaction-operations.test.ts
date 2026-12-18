@@ -1330,36 +1330,39 @@ describe('schematic transaction operations', () => {
     expect(textDelete).not.toHaveBeenCalled();
   });
 
-  it('permits one exact text ID on verified V4.1.105 with scalar native delete and fresh readback', async () => {
-    const text = { getState_PrimitiveId: () => 'text-1' };
-    let present = true;
-    const nativeDelete = vi.fn(async (id: string) => {
-      if (id !== 'text-1') return false;
-      present = false;
-      return true;
-    });
-    const { operations, textAlignCache } = createSubject(
-      {
-        SCH_PrimitiveText: {
-          get: vi.fn(async (id: string) => (id === 'text-1' && present ? text : undefined)),
-          getAll: vi.fn(async () => (present ? [text] : [])),
-          delete: nativeDelete,
+  it.each(['4.1.105', '4.1.128'])(
+    'permits one exact text ID on verified V%s with scalar native delete and fresh readback',
+    async (version) => {
+      const text = { getState_PrimitiveId: () => 'text-1' };
+      let present = true;
+      const nativeDelete = vi.fn(async (id: string) => {
+        if (id !== 'text-1') return false;
+        present = false;
+        return true;
+      });
+      const { operations, textAlignCache } = createSubject(
+        {
+          SCH_PrimitiveText: {
+            get: vi.fn(async (id: string) => (id === 'text-1' && present ? text : undefined)),
+            getAll: vi.fn(async () => (present ? [text] : [])),
+            delete: nativeDelete,
+          },
         },
-      },
-      { getEasyedaVersion: () => '4.1.105' },
-    );
-    textAlignCache.set('text-1', 7);
+        { getEasyedaVersion: () => version },
+      );
+      textAlignCache.set('text-1', 7);
 
-    await expect(operations.deletePrimitives(['text-1'])).resolves.toEqual({
-      success: true,
-      deleted: ['text-1'],
-      notFound: [],
-    });
-    expect(nativeDelete).toHaveBeenCalledExactlyOnceWith('text-1');
-    expect(textAlignCache.has('text-1')).toBe(false);
-  });
+      await expect(operations.deletePrimitives(['text-1'])).resolves.toEqual({
+        success: true,
+        deleted: ['text-1'],
+        notFound: [],
+      });
+      expect(nativeDelete).toHaveBeenCalledExactlyOnceWith('text-1');
+      expect(textAlignCache.has('text-1')).toBe(false);
+    },
+  );
 
-  it.each(['3.2.209', '4.1.104', '4.1.106', '', undefined])(
+  it.each(['3.2.209', '4.1.104', '4.1.106', '4.1.127', '4.1.129', '', undefined])(
     'refuses beta deletion on any unaccepted native runtime %s before a write',
     async (version) => {
       const nativeDelete = vi.fn().mockResolvedValue(true);
@@ -2075,16 +2078,23 @@ describe('schematic transaction operations', () => {
       return { operations, textDelete, componentDelete };
     }
 
-    it('permits exact V4 text deletion only after both component inventories prove absence', async () => {
-      const { operations, textDelete, componentDelete } = setup(['component-1'], [component]);
-      await expect(operations.deletePrimitives(['text-1'])).resolves.toEqual({
-        success: true,
-        deleted: ['text-1'],
-        notFound: [],
-      });
-      expect(textDelete).toHaveBeenCalledExactlyOnceWith('text-1');
-      expect(componentDelete).not.toHaveBeenCalled();
-    });
+    it.each(['4.1.105', '4.1.128'])(
+      'permits exact V%s text deletion only after both component inventories prove absence',
+      async (version) => {
+        const { operations, textDelete, componentDelete } = setup(
+          ['component-1'],
+          [component],
+          version,
+        );
+        await expect(operations.deletePrimitives(['text-1'])).resolves.toEqual({
+          success: true,
+          deleted: ['text-1'],
+          notFound: [],
+        });
+        expect(textDelete).toHaveBeenCalledExactlyOnceWith('text-1');
+        expect(componentDelete).not.toHaveBeenCalled();
+      },
+    );
 
     it('does not extend the fallback to an unverified runtime', async () => {
       const { operations, textDelete, componentDelete } = setup(

@@ -1252,7 +1252,7 @@ function registerSchematicWriteTools(
     name: 'easyeda_schematic_delete_primitive',
     title: 'Delete schematic primitives',
     description:
-      'Delete primitives by UUID. Single text deletion is supported only on EasyEDA Pro 4.1.105; ' +
+      'Delete primitives by UUID. Single text deletion: EasyEDA Pro 4.1.105/4.1.128 only; ' +
       'unknown versions and mixed batches fail closed. Native success does not prove persistence: ' +
       'cold reopen to verify. Use projectId + transactionId for rollback-backed deletion. ' +
       'Without transactionId, deletion is standalone.',

@@ -1221,7 +1221,7 @@ describe('Schematic Tools', () => {
   it('preserves the standalone legacy text-deletion refusal and manual recovery guidance', async () => {
     const tool = registry.get('easyeda_schematic_delete_primitive')!;
     const message =
-      'Native text deletion requires the verified EasyEDA Pro 4.1.105 single-text workflow';
+      'Native text deletion requires the verified EasyEDA Pro 4.1.105/4.1.128 single-text workflow';
     const suggestion =
       'Use the editor Delete and Save workflow on other runtimes; reopen to confirm persistence.';
     bridgeCall.mockRejectedValueOnce(

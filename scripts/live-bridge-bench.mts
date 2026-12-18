@@ -452,7 +452,7 @@ function createdIds(data: Record<string, unknown>): string[] {
  * (refuseUnpersistedTextDeletion). On any other runtime the bench could create text it cannot
  * remove, so the scenario refuses to start there.
  */
-const TEXT_DELETE_RUNTIME = '4.1.105';
+const TEXT_DELETE_RUNTIMES = new Set(['4.1.105', '4.1.128']);
 
 function deleteArgs(projectId: string, primitiveId: string): Record<string, unknown> {
   return {
@@ -464,9 +464,9 @@ function deleteArgs(projectId: string, primitiveId: string): Record<string, unkn
 
 function assertTextDeletable(env: BenchEnv): void {
   const version = env.instance.bridge.easyedaVersion;
-  if (version !== TEXT_DELETE_RUNTIME) {
+  if (version === undefined || !TEXT_DELETE_RUNTIMES.has(version)) {
     throw new Error(
-      `Skipped: the extension deletes schematic text only on EasyEDA Pro ${TEXT_DELETE_RUNTIME} ` +
+      `Skipped: the extension deletes schematic text only on EasyEDA Pro ${[...TEXT_DELETE_RUNTIMES].join(' and ')} ` +
         `(this is ${version ?? 'an unknown version'}), so created text could not be cleaned up.`,
     );
   }

@@ -131,6 +131,7 @@ const TEXT_CLASS_PATHS = ['SCH_PrimitiveText', 'sch_PrimitiveText'];
 const RECTANGLE_CLASS_PATHS = ['SCH_PrimitiveRectangle', 'sch_PrimitiveRectangle'];
 const CIRCLE_CLASS_PATHS = ['SCH_PrimitiveCircle', 'sch_PrimitiveCircle'];
 const POLYGON_CLASS_PATHS = ['SCH_PrimitivePolygon', 'sch_PrimitivePolygon'];
+const VERIFIED_TEXT_DELETE_RUNTIMES = new Set(['4.1.105', '4.1.128']);
 
 function handled(value: unknown): ModifyAttempt {
   return { handled: true, value };
@@ -1103,9 +1104,11 @@ export function createSchematicTransactionOperations(
 
   // Native 3.2.209 BETA text deletion did not survive a cold reopen. A
   // disposable 4.1.105 .eprj2 proved single-id BETA deletion + native save
-  // does survive. Never extend this evidence to other versions or batches.
+  // does survive. 4.1.128 (live, 2026-12-18) matched 4.1.105 on scalar delete,
+  // exact-ID readback, Component.get() throwing for a text ID, and native save;
+  // its cold reopen was not re-proved. Add versions only after a live probe.
   function isVerifiedV4BetaTextRuntime(): boolean {
-    return dependencies.getEasyedaVersion?.() === '4.1.105';
+    return VERIFIED_TEXT_DELETE_RUNTIMES.has(dependencies.getEasyedaVersion?.() ?? '');
   }
 
   // Probe the ENTIRE request before any unrelated primitive can be deleted.
@@ -1118,7 +1121,7 @@ export function createSchematicTransactionOperations(
         if (!isVerifiedV4BetaTextRuntime() || primitiveIds.length !== 1) {
           throw newBridgeError(
             'UNSUPPORTED_RUNTIME',
-            'Native text deletion requires the verified EasyEDA Pro 4.1.105 single-text workflow',
+            'Native text deletion requires the verified EasyEDA Pro 4.1.105/4.1.128 single-text workflow',
             'Use the editor Delete and Save workflow on other runtimes; reopen to confirm persistence.',
           );
         }
@@ -1132,7 +1135,7 @@ export function createSchematicTransactionOperations(
     if (!isVerifiedV4BetaTextRuntime()) {
       throw newBridgeError(
         'UNSUPPORTED_RUNTIME',
-        'Native text deletion is restricted to the accepted EasyEDA Pro 4.1.105 runtime',
+        'Native text deletion is restricted to the accepted EasyEDA Pro 4.1.105/4.1.128 runtimes',
         'Use the editor Delete and Save workflow on other runtimes.',
       );
     }
@@ -1158,7 +1161,7 @@ export function createSchematicTransactionOperations(
     }
   }
 
-  // V4.1.105 throws from Component.get() for an ordinary drawing primitive ID.
+  // V4.1.105/4.1.128 throw from Component.get() for an ordinary drawing primitive ID.
   // A failed lookup alone does not establish absence: require two matching complete
   // native component inventories, including markers, before considering another owner.
   async function verifiedNonComponentId(owner: any, primitiveId: string): Promise<boolean> {

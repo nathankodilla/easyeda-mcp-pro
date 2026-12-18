@@ -2980,7 +2980,7 @@
         }
       ],
       "knownLimitations": [
-        "Native text deletion is accepted ONLY for one exact ID on EasyEDA Pro 4.1.105 with focused disposable .eprj2 evidence; no broader EasyEDA version, mixed/batch delete, .eprj3 or production-project persistence guarantee.",
+        "Native text deletion is accepted ONLY for one exact ID on EasyEDA Pro 4.1.105 (focused disposable .eprj2 cold-reopen evidence) and 4.1.128 (2026-12-18 live probe: scalar delete, exact-ID readback and native save matched 4.1.105; cold reopen not re-proved); no other EasyEDA version, mixed/batch delete, .eprj3 or production-project persistence guarantee.",
         "EasyEDA Pro 3.2.209 beta text deletion previously failed cold persistence and continues to fail closed; raw SCH_PrimitiveText.delete and SCH_SourcePrimitiveText.remove via advanced API remain denied.",
         "This live record covers local MCP over private OS loopback only. Public Cloud/remote relay backend 1.16.0, cross-account isolation, remote WRITE/export and production deployment were NOT exercised or accepted; #850 remains HOLD.",
         "External desktop Windows/macOS actual editor runtimes, long-running arbitrary GUI sessions, electronics/ERC/DRC or manufacturing approval are NOT validated by this scenario.",
